@@ -1,23 +1,21 @@
-"""Formula selections execute the declared chain under verified setup."""
+"""Formula-constrained discovery over the neutral format graph."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
-from tests.catalog.test_formula_records import BASE, DIRECT, FIXTURES, FORMULA, ref
+from tests.catalog.test_formula_records import FIXTURES, fixture_catalog, ref
 from tests.test_remote_policy import FakeTransport, Resolver, response
 
-from pyxsd import pipeline_cli
-from pyxsd.associations import AssociationCompiler, AssociationSettings, HintMode
+from pyxsd import ExtensionPolicy
 from pyxsd.catalog import (
     Catalog,
     CatalogDefinitionError,
     CatalogResourcePolicy,
+    CatalogSettings,
     FetchMode,
     FileCatalogSource,
     ResourceCache,
@@ -27,53 +25,185 @@ from pyxsd.pipeline import (
     DocumentProvenance,
     FileDestination,
     FormatRef,
-    GateNode,
     Pipeline,
     PipelineDocument,
     PipelineExecutionError,
-    PipelineResource,
     Remediation,
-    ResourceBag,
-    RoutePreferences,
-    RunProvenance,
     SourceRef,
-    TransformNode,
-    ValidateNode,
 )
-from pyxsd.pipeline.presentation import RunProvenanceDTO
-from pyxsd.pipeline.routes import RoutePlanningError
+from pyxsd.pipeline.presentation import present_routes
+from pyxsd.pipeline.routes import RoutePlanningError, RoutePreferences
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
-from pyxsd.resource_policy import ResourceData, ResourcePolicyError
+from pyxsd.resource_policy import ResourcePolicyError
 from pyxsd.xdm.nodes import XdmDocument
 
 BAR = ref("format", "bar-xml")
 FOO = ref("format", "foo")
+FOO_HTML = ref("format", "foo-html")
 STYLE = ref("resource", "stylesheet")
-DIRECT_STEP = ref("transform", "bar-to-foo-direct")
-ALTERNATE = ref("implementation", "alternate")
-ALT_STEP = ref("transform", "alternate")
+A_TEMPLATE = ref("resource", "a-template")
+FORMULA = ref("formula", "bar-to-foo")
+DIRECT = ref("transform", "bar-to-foo-direct")
+ALTERNATE = ref("transform", "bar-to-foo-alternate")
+VIA_BAR_HTML = ref("transform", "bar-to-html")
+VIA_HTML_FOO = ref("transform", "html-to-foo")
+DIRECT_CLI = ref("requirement", "cli-enabled")
+ALTERNATE_ON = ref("requirement", "alternate-enabled")
+BAR_DATA = ref("requirement", "bar-data")
 ENABLE_CLI = "PYXSD_TEST_FORMULA_CLI"
-ENABLE_ALT = "PYXSD_TEST_FORMULA_ALTERNATE"
+ENABLE_ALT = "PYXSD_TEST_FORMULA_ALT"
 XML = '<bar xmlns="urn:demo:bar"><id>one</id><value>2</value></bar>'
 ASSET = b"formula asset"
 SOURCE = FormatRef("application/xml", catalog_id=BAR, representation="xdm-document")
 TARGET = FormatRef("application/vnd.demo.foo+xml", catalog_id=FOO, representation="xdm-document")
+HTML = FormatRef(
+    "application/vnd.demo.foo-html+xml", catalog_id=FOO_HTML, representation="xdm-document"
+)
 Calls = list[tuple[str, str | None, dict[str, bytes]]]
 
-CATALOG = (
-    BASE.replace('"requirement/direct-python@1"]', "]")
-    .replace('"requirement/direct-cli@1"]', '"requirement/cli-enabled@1"]')
-    .replace(
-        'stylesheet = "resource/stylesheet@1"\n\n[implementations',
-        'asset = "resource/asset@1"\nstylesheet = "resource/stylesheet@1"\n\n[implementations',
-    )
-    + f"""
+BAR_XSD = (FIXTURES / "bar.xsd").read_bytes()
+STYLESHEET = (FIXTURES / "bar-to-foo.xsl").read_bytes()
+A_TEMPLATE_BYTES = (FIXTURES / "a-template.xsl").read_bytes()
+ASSET_SHA = sha256(ASSET).hexdigest()
+
+CATALOG = f"""
+catalog_version = 1
+manifest_id = "pipeline/test_formula_routes/1"
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.bar-xsd]
+revision = "1"
+path = "bar.xsd"
+sha256 = "{sha256(BAR_XSD).hexdigest()}"
+media_type = "application/xml"
+
+[resources.stylesheet]
+revision = "1"
+path = "bar-to-foo.xsl"
+sha256 = "{sha256(STYLESHEET).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.a-template]
+revision = "1"
+path = "a-template.xsl"
+sha256 = "{sha256(A_TEMPLATE_BYTES).hexdigest()}"
+media_type = "application/xslt+xml"
+
 [resources.asset]
 revision = "1"
 path = "asset.txt"
-sha256 = "{sha256(ASSET).hexdigest()}"
+sha256 = "{ASSET_SHA}"
 media_type = "text/plain"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["bar"]
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+root_local_names = ["foo"]
+
+[formats.foo-html]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo-html+xml"
+
+[schemas.bar-schema]
+revision = "1"
+language = "xsd"
+resource = "resource/bar-xsd@1"
+namespaces = ["urn:demo:bar"]
+
+[profiles.bar-profile]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [
+  {{ id = "check-bar", kind = "validate", schema = "schema/bar-schema@1" }},
+  {{ id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" }},
+]
+bindings = ["bar"]
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.bar-to-foo-direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+settings = {{ stylesheet = "resource/stylesheet@1" }}
+resources = {{ stylesheet = "resource/stylesheet@1" }}
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  {{ transport = "in-process", requirements = [] }},
+  {{ transport = "cli", requirements = ["requirement/cli-enabled@1"] }},
+]
+
+[transforms.bar-to-foo-alternate]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  {{ transport = "in-process", requirements = ["requirement/alternate-enabled@1"] }},
+]
+
+[transforms.bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = {{ styles = "resource/a-template@1", title = "Bar", count = 3 }}
+guarantees = ["keeps-bar-ids"]
+modes = [{{ transport = "in-process", requirements = [] }}]
+
+[transforms.html-to-foo]
+revision = "1"
+input = "format/foo-html@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+guarantees = ["keeps-values"]
+modes = [
+  {{ transport = "in-process", requirements = [] }},
+  {{ transport = "cli", requirements = ["requirement/cli-enabled@1"] }},
+]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile@1"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+requirements = ["requirement/bar-data@1"]
+
+[formulas.bar-to-foo.resources]
+stylesheet = "resource/stylesheet@1"
+
+[requirements.bar-data]
+revision = "1"
+layer = "data"
+kind = "resource"
+requires = {{ resource = "resource/bar-xsd@1" }}
+setup = {{ summary = "Fetch the pinned bar schema." }}
 
 [requirements.cli-enabled]
 revision = "1"
@@ -88,32 +218,28 @@ layer = "non-python"
 kind = "service"
 requires = {{ configuration_key = "{ENABLE_ALT}" }}
 setup = {{ summary = "Configure the alternate fixture." }}
-
-[transforms.alternate]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-provider = "provider/demo@1"
-capability = "convert"
-
-[implementations.alternate]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/alternate@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [{{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}}]
 """
-)
 
 
 class Converter:
     adapter_id = "test.foo"
 
-    def __init__(self, calls: Calls, *, fail=False, in_process=True):
+    def __init__(
+        self,
+        calls: Calls,
+        *,
+        available=True,
+        in_process=True,
+        transports=None,
+        fail=False,
+        transport_error=False,
+    ):
         self.calls = calls
-        self.fail = fail
+        self.available = available
         self.in_process = in_process
-        self.available = True
+        self.transports = transports
+        self.fail = fail
+        self.transport_error = transport_error
 
     def probe(self, context):
         return ProviderProbe(
@@ -126,7 +252,11 @@ class Converter:
             None if self.available else Remediation("Restore the fixture provider."),
         )
 
-    def supports_transport(self, transport, policy):
+    def supports_transport(self, transport, policy, context=None):
+        if self.transport_error:
+            raise RuntimeError("broken transport probe")
+        if self.transports is not None:
+            return transport in self.transports
         return transport == "cli" or (transport == "in-process" and self.in_process)
 
     def transform(self, record, *, resources, context):
@@ -139,26 +269,25 @@ class Converter:
         )
         if self.fail:
             raise RuntimeError("conversion failed")
-        return SimpleNamespace(
-            adapter_id=self.adapter_id,
-            transform=lambda input, run: self.transform_document(input, run, context.output_format),
-        )
+        output_format = context.output_format
 
-    def transform_document(self, input, context, output_format):
-        return input.document.replace_xdm(
-            (XdmDocument.parse(b"<foo/>"),),
-            action_id=context.action_id,
-            format=output_format,
-        )
+        def convert(input, run):
+            return input.document.replace_xdm(
+                (XdmDocument.parse(b"<foo/>"),),
+                action_id=run.action_id,
+                format=output_format,
+            )
+
+        return SimpleNamespace(adapter_id=self.adapter_id, transform=convert)
 
 
-def formula_files():
+def formula_files(manifest=CATALOG):
     return {
-        "catalog.toml": CATALOG,
-        "input.xml": XML,
-        "bar.xsd": (FIXTURES / "bar.xsd").read_text(),
-        "bar-to-foo.xsl": (FIXTURES / "bar-to-foo.xsl").read_text(),
-        "asset.txt": ASSET.decode(),
+        "catalog.toml": manifest,
+        "bar.xsd": BAR_XSD,
+        "bar-to-foo.xsl": STYLESHEET,
+        "a-template.xsl": A_TEMPLATE_BYTES,
+        "asset.txt": ASSET,
     }
 
 
@@ -168,22 +297,48 @@ def registry(catalog, adapter):
     return providers
 
 
-@pytest.fixture
-def scene(tmp_path, monkeypatch):
+def build_scene(
+    tmp_path,
+    monkeypatch,
+    *,
+    manifest=CATALOG,
+    adapter=None,
+    files=None,
+    options=None,
+    document_xml=XML,
+    policy=None,
+):
     monkeypatch.delenv(ENABLE_ALT, raising=False)
     monkeypatch.delenv(ENABLE_CLI, raising=False)
-    for name, text in formula_files().items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
+    content = formula_files(manifest)
+    if files:
+        content.update(files)
+    for name, data in content.items():
+        path = tmp_path / name
+        if data is None:
+            if path.exists():
+                path.unlink()
+            continue
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_bytes(data)
     catalog = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
     calls: Calls = []
-    converter = Converter(calls)
+    converter = Converter(calls) if adapter is None else adapter
     providers = registry(catalog, converter)
-    pipeline = Pipeline(catalog=catalog, providers=providers)
+    pipeline_options = {} if options is None else options
+    pipeline = Pipeline(
+        catalog=catalog,
+        providers=providers,
+        resource_policy=policy,
+        **pipeline_options,
+    )
     document = PipelineDocument(
-        (XdmDocument.parse(XML.encode()),),
+        (XdmDocument.parse(document_xml.encode()),),
         SOURCE,
         provenance=DocumentProvenance(
-            SourceRef("input.xml", sha256=sha256(XML.encode()).hexdigest())
+            SourceRef("input.xml", sha256=sha256(document_xml.encode()).hexdigest())
         ),
     )
     return SimpleNamespace(
@@ -198,972 +353,498 @@ def scene(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    return build_scene(tmp_path, monkeypatch)
+
+
 def routes(scene, **kwargs):
     return scene.pipeline.routes(scene.document, scene.target, source=scene.source, **kwargs)
 
 
-def exact_candidate(scene, document, profile, transforms=(DIRECT_STEP,)):
-    return scene.pipeline._planner_required().exact(
-        transforms, source=SOURCE, document=document, profile=profile
+def load_manifest(scene, tmp_path, manifest, **kwargs):
+    updated = build_scene(tmp_path, kwargs.pop("monkeypatch"), manifest=manifest, **kwargs)
+    scene.pipeline = updated.pipeline
+    scene.catalog = updated.catalog
+    scene.providers = updated.providers
+    scene.converter = updated.converter
+    scene.calls = updated.calls
+    return updated.catalog
+
+
+def chains(result):
+    return {tuple(step.transform_id.name for step in route.steps) for route in result.available}
+
+
+def route_for(result, name):
+    return next(
+        route
+        for route in (*result.available, *result.blocked)
+        if tuple(step.transform_id.name for step in route.steps) == (name,)
     )
 
 
-def invalid_document(scene):
-    return PipelineDocument(
-        (XdmDocument.parse(XML.replace(">2<", ">invalid<").encode()),),
-        SOURCE,
-        provenance=scene.document.provenance,
-    )
+# -- neutral graph discovery ---------------------------------------------------------
 
 
-RUNNER_IMPLEMENTATION = ref("implementation", "bar-to-foo-runner")
-RUNNER_CATALOG = (
-    CATALOG
-    + """
-[implementations.bar-to-foo-runner]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/alternate@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [
-  { transport = "runner" },
-  { transport = "in-process" },
-]
-"""
-)
+def test_direct_and_indirect_routes_are_both_returned(scene):
+    result = routes(scene, formula=FORMULA)
+    assert chains(result) == {
+        ("bar-to-foo-direct",),
+        ("bar-to-html", "html-to-foo"),
+    }
+    assert route_for(result, "bar-to-foo-alternate").status == "blocked"
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+    plain = routes(scene, profile=profile)
+    assert chains(plain) == {
+        ("bar-to-foo-direct",),
+        ("bar-to-html", "html-to-foo"),
+    }
+    assert route_for(plain, "bar-to-foo-alternate").status == "blocked"
+    assert not scene.calls
 
 
-class RunnerConverter(Converter):
-    def __init__(self, calls, *, installed):
-        super().__init__(calls, in_process=installed)
-        self.installed = installed
-
-    @staticmethod
-    def _runner_ready(context):
-        return context is not None and context.paths.get("runner") == "configured"
-
-    def probe(self, context):
-        ready = self.installed or self._runner_ready(context)
-        return ProviderProbe(
-            context.provider_id,
-            ready,
-            frozenset({"convert", "render"}),
-            "test",
-            "1",
-            {},
-            None if ready else Remediation("Configure the prepared runner."),
-        )
-
-    def supports_transport(self, transport, policy, context=None):
-        if transport == "runner":
-            return self._runner_ready(context)
-        if transport == "in-process":
-            return self.installed
-        return False
+def test_formula_and_ordinary_discovery_share_one_simple_path_planner(scene, tmp_path, monkeypatch):
+    manifest = CATALOG.replace('required_bindings = ["bar"]\n', "")
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene)
+    assert chains(result) == {
+        ("bar-to-foo-direct",),
+        ("bar-to-html", "html-to-foo"),
+    }
+    assert route_for(result, "bar-to-foo-alternate").status == "blocked"
+    assert all(route.step_transports for route in result.available)
+    assert all(len(route.step_transports) == len(route.steps) for route in result.available)
 
 
-def load_manifest(scene, tmp_path, text):
-    manifest = tmp_path / "catalog.toml"
-    manifest.write_text(text, encoding="utf-8")
-    catalog = Catalog.load([FileCatalogSource(manifest)])
-    scene.pipeline = Pipeline(catalog=catalog, providers=registry(catalog, scene.converter))
-    return catalog
+def test_missing_per_edge_requirement_blocks_only_the_dependent_candidate(scene):
+    result = routes(scene, formula=FORMULA)
+    available = chains(result)
+    assert ("bar-to-foo-alternate",) not in available
+    blocked = route_for(result, "bar-to-foo-alternate")
+    assert blocked.status == "blocked"
+    assert "Configure the alternate fixture." in blocked.remediation[0].summary
+    assert not scene.calls
 
 
-@pytest.mark.parametrize("reconstruct", [False, True])
-def test_cli_formula_association_hints_never_fetch(tmp_path, monkeypatch, capsys, reconstruct):
-    for name, text in formula_files().items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
-    calls: Calls = []
-    monkeypatch.setattr(
-        pipeline_cli,
-        "_make_provider_registry",
-        lambda catalog, _: registry(catalog, Converter(calls)),
-    )
-    fetched = []
-
-    def reject_fetch(self, source, **kwargs):
-        fetched.append(source)
-        raise ResourcePolicyError("fixture transport was reached")
-
-    monkeypatch.setattr(RemoteResourcePolicy, "_fetch", reject_fetch)
-    document = tmp_path / "input.xml"
-    common = [
-        str(document),
-        "--catalog",
-        str(tmp_path / "catalog.toml"),
-        "--format",
-        BAR,
-        "--to",
-        FOO,
-        "--base-uri",
-        "https://example.invalid/input.xml",
-        "--allow-network",
-        "--json",
-    ]
-    filtered = ["pipeline", "routes", *common, "--formula", FORMULA, "--implementation", DIRECT]
-    command = filtered
-    if reconstruct:
-        assert pipeline_cli.main(filtered) == 0
-        (candidate,) = json.loads(capsys.readouterr().out)["available"]
-        command = [
-            "pipeline",
-            "run",
-            *common,
-            "--route",
-            candidate["id"],
-            "--output",
-            f"out={tmp_path / 'foo.xml'}",
-        ]
-    document.write_text(
-        '<?xml-model href="https://example.invalid/bar.xsd" '
-        'schematypens="http://www.w3.org/2001/XMLSchema"?>' + XML,
-        encoding="utf-8",
-    )
-    assert pipeline_cli.main([*command, "--hints", "additive"]) == 3
-    assert fetched == [] and calls == []
-    assert "not a catalog resource" in json.loads(capsys.readouterr().err)["error"]["message"]
-
-
-@pytest.mark.parametrize("conflict", [True, False])
-def test_formula_named_resource_cannot_be_rebound_by_transform(scene, tmp_path, conflict):
-    settings = 'settings = { require_valid = true, fidelity = "lossless", stylesheet = '
-    target = "bar-xsd" if conflict else "stylesheet"
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            settings + f'"resource/{target}@1" }}',
-        ),
-    )
-    if conflict:
-        with pytest.raises(
-            CatalogDefinitionError, match="conflicts with formula input 'stylesheet'"
-        ):
-            routes(scene, formula=FORMULA, implementation=DIRECT)
-        assert not scene.calls
-    else:
-        (selected,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-        result = scene.pipeline.run_route(selected, scene.document)
-        assert scene.calls[0][2]["stylesheet"] == (FIXTURES / "bar-to-foo.xsl").read_bytes()
-        evidence = [item for item in result.provenance.formula_resources if item[0] == "stylesheet"]
-        assert len(evidence) == 1 and evidence[0][1] == STYLE
-
-
-LEADING_PROFILE = (
-    CATALOG.replace('profile = "profile/bar-profile@1"\n', "").replace(
-        'steps = ["transform/alternate@1"]',
-        'steps = ["implementation/prepare@1", "transform/alternate@1"]',
-    )
-    + """
-[transforms.prepare]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-provider = "provider/demo@1"
-capability = "convert"
-settings = { require_valid = false }
-
-[formulas.prepare]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-profile = "profile/bar-profile@1"
-
-[implementations.prepare]
-revision = "1"
-formula = "formula/prepare@1"
-steps = ["transform/prepare@1"]
-modes = [{transport = "cli"}]
-"""
-)
-
-
-@pytest.mark.parametrize("with_profile", [False, True])
-def test_leading_nested_profile_gates_the_first_transform(
-    scene, tmp_path, monkeypatch, with_profile
-):
-    catalog = load_manifest(scene, tmp_path, LEADING_PROFILE)
+def test_missing_requirement_alternate_available_when_configured(scene, monkeypatch):
     monkeypatch.setenv(ENABLE_ALT, "yes")
-    scene.document = PipelineDocument(
-        (XdmDocument.parse(XML.replace(">2<", ">invalid<").encode()),),
-        SOURCE,
-        provenance=scene.document.provenance,
-    )
-    profile = catalog.get(ref("profile", "bar-profile")) if with_profile else None
-    (selected,) = routes(
-        scene, formula=FORMULA, implementation=ALTERNATE, profile=profile
-    ).available
-    assert scene.pipeline.run_route(selected, scene.document).validity.value == "invalid"
+    result = routes(scene, formula=FORMULA)
+    assert ("bar-to-foo-alternate",) in chains(result)
+    assert route_for(result, "bar-to-foo-alternate").status == "available"
+
+
+def test_unavailable_provider_blocks_only_its_candidate(scene):
+    scene.converter.available = False
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert {tuple(step.transform_id.name for step in route.steps) for route in result.blocked} == {
+        ("bar-to-foo-direct",),
+        ("bar-to-foo-alternate",),
+        ("bar-to-html", "html-to-foo"),
+    }
+    assert "Restore the fixture provider." in result.blocked[0].remediation[0].summary
     assert not scene.calls
 
 
-def test_intermediate_profile_cannot_validate_the_original_document(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        LEADING_PROFILE.replace(
-            'steps = ["implementation/prepare@1", "transform/alternate@1"]',
-            'steps = ["transform/prepare@1", "implementation/prepare@1", "transform/alternate@1"]',
-        ),
-    )
-    (blocked,) = routes(
-        scene,
-        formula=FORMULA,
-        implementation=ALTERNATE,
-        profile=catalog.get(ref("profile", "bar-profile")),
-    ).blocked
-    assert any("run the nested formula separately" in item.summary for item in blocked.remediation)
-    with pytest.raises(RoutePlanningError, match="requires profile"):
-        scene.pipeline.run_route(blocked, scene.document)
-    assert not scene.calls
-
-
-def test_named_validation_already_selected_by_input_gates_runs_once(scene, tmp_path):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "check-bar" }',
-        ),
-    )
-    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    assert len(candidate.gates) == 1
-    assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
-    assert len(scene.calls) == 1
-
-
-PROFILE_BIND = '{ id = "bind-bar", kind = "bind", from = "check-bar", name = "bar" },'
-
-
-@pytest.mark.parametrize("require_valid", ["true", "false", '"check-bar"'])
-def test_trailing_profile_gate_replaces_implicit_formula_input_gates(
-    scene, tmp_path, require_valid
-):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "other-check", kind = "validate", schema = "schema/bar-schema@1" },
-  { id = "unselected", kind = "validate", schema = "schema/bar-schema@1" },
-  { id = "ready", kind = "gate", require = ["other-check", "check-bar"] },
-  { id = "extra", kind = "gate", require = ["check-bar"] },""",
-        ).replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            f'settings = {{ stylesheet = "resource/stylesheet@1", require_valid = {require_valid} }}',
-        ),
-    )
-    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    transform = candidate.plan.nodes[candidate.plan.terminal]
-    assert isinstance(transform, TransformNode)
-    assert transform.gates == candidate.gates == ("ready", "ready.2")
-    assert [
-        (node.id, node.action)
-        for node in candidate.plan.nodes.values()
-        if isinstance(node, GateNode)
-    ] == [("ready", "other-check"), ("ready.2", "check-bar")]
-    assert [
-        node.id for node in candidate.plan.nodes.values() if isinstance(node, ValidateNode)
-    ] == ["check-bar", "other-check"]
-    result = scene.pipeline.run_route(candidate, scene.document)
-    assert result.validity.value == "valid"
-    assert len(result.native_reports["check-bar"]) == 1
-    assert len(scene.calls) == 1
-
-
-def test_explicit_transform_gate_blocks_beside_trailing_profile_gate(scene, tmp_path):
-    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
-    (tmp_path / "other.xsd").write_bytes(schema)
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "other-check", kind = "validate", schema = "schema/other@1" },
-  { id = "ready", kind = "gate", require = ["check-bar"] },""",
-        ).replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "other-check" }',
-        )
-        + f"""
-[resources.other]
-revision = "1"
-path = "other.xsd"
-sha256 = "{sha256(schema).hexdigest()}"
-media_type = "application/xml"
-
-[schemas.other]
-revision = "1"
-language = "xsd"
-resource = "resource/other@1"
-""",
-    )
-    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    transform = candidate.plan.nodes[candidate.plan.terminal]
-    assert isinstance(transform, TransformNode)
-    assert transform.gates == candidate.gates == ("ready", "route.transform.0.gate.other-check")
-    assert [
-        node.action for node in candidate.plan.nodes.values() if isinstance(node, GateNode)
-    ] == ["check-bar", "other-check"]
-    result = scene.pipeline.run_route(candidate, scene.document)
-    assert result.validity.value == "invalid"
-    assert result.actions["check-bar"].validity.value == "valid"
-    assert result.actions["other-check"].validity.value == "invalid"
-    assert result.actions[transform.id].status.value == "blocked"
-    assert not scene.calls
-
-
-def test_trailing_profile_gate_can_reference_a_group_and_an_independent_validation(scene, tmp_path):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            """
-  { id = "checks", kind = "group", actions = [
-    { id = "nested", kind = "validate", schema = "schema/bar-schema@1" },
-  ] },
-  { id = "ready.2", kind = "validate", schema = "schema/bar-schema@1" },
-  { id = "ready", kind = "gate", require = ["checks", "ready.2"] },""",
-        )
-        .replace('required_bindings = ["bar"]\n', "")
-        .replace('bindings = ["bar"]\n', ""),
-    )
-    (candidate,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    assert candidate.gates == ("ready", "_ready.2")
-    assert [candidate.plan.nodes[gate].action for gate in candidate.gates] == [
-        "checks",
-        "ready.2",
-    ]
-    assert scene.pipeline.run_route(candidate, scene.document).validity.value == "valid"
-
-
-@pytest.mark.parametrize(
-    ("require", "message"),
-    [
-        ('["absent"]', "available validation or group"),
-        ('["bind-bar"]', "available validation or group"),
-        ('["nested"]', "available validation or group"),
-        ("[]", "at least one name"),
-    ],
-)
-def test_trailing_profile_gate_rejects_invalid_requirements(scene, tmp_path, require, message):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + f"""
-  {{ id = "checks", kind = "group", actions = [
-    {{ id = "nested", kind = "validate", schema = "schema/bar-schema@1" }},
-  ] }},
-  {{ id = "ready", kind = "gate", require = {require} }},""",
-        ),
-    )
-    with pytest.raises(RoutePlanningError, match=message):
-        routes(scene, formula=FORMULA, implementation=DIRECT)
-    assert not scene.calls
-
-
-@pytest.mark.parametrize("gate_id", ["ready", "association-0001"])
-def test_trailing_profile_gate_does_not_share_id_with_an_association(scene, tmp_path, gate_id):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND + f'\n  {{ id = "{gate_id}", kind = "gate", require = ["check-bar"] }},',
-        ),
-    )
-    xml = (
-        '<?xml-model href="bar.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>' + XML
-    ).encode()
-    scene.document = PipelineDocument(
-        (XdmDocument.parse(xml),),
-        SOURCE,
-        provenance=DocumentProvenance(
-            SourceRef(str(tmp_path / "input.xml"), base_uri=(tmp_path / "input.xml").as_uri())
-        ),
-    )
-    program = AssociationCompiler(resource_policy=RemoteResourcePolicy()).compile(
-        scene.document, settings=AssociationSettings(hints=HintMode.DOCUMENT)
-    )
-    assert [validation.id for validation in program.validations] == ["association-0001"]
-
-    if gate_id == "association-0001":
-        with pytest.raises(
-            RoutePlanningError, match=r"association-0001.*collides with the profile"
-        ):
-            routes(scene, formula=FORMULA, implementation=DIRECT, association_program=program)
-    else:
-        (candidate,) = routes(
-            scene, formula=FORMULA, implementation=DIRECT, association_program=program
-        ).available
-        assert candidate.gates == ("ready",)
-        assert "association-0001" not in candidate.plan.nodes
-
-
-FOO_COPY = ref("transform", "foo-copy")
-
-
-def test_exact_chain_trailing_profile_gate_blocks_even_with_require_valid_false(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "other-check", kind = "validate", schema = "schema/bar-schema@1" },
-  { id = "ready", kind = "gate", require = ["check-bar", "other-check"] },""",
-        ).replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = false }',
-        ),
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ("ready", "ready.2")
-    first = candidate.plan.nodes["route.transform.0"]
-    assert isinstance(first, TransformNode) and first.gates == ("ready", "ready.2")
-    assert [candidate.plan.nodes[gate].action for gate in candidate.gates] == [
-        "check-bar",
-        "other-check",
-    ]
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "valid"
-    assert len(result.native_reports["check-bar"]) == 1
-    assert len(result.native_reports["other-check"]) == 1
-    assert len(scene.calls) == 1
-
-    invalid = invalid_document(scene)
-    blocked_candidate = exact_candidate(scene, invalid, profile)
-    assert blocked_candidate.gates == ("ready", "ready.2")
-    blocked = scene.pipeline.run_transforms(invalid, (DIRECT_STEP,), source=SOURCE, profile=profile)
-    assert blocked.validity.value == "invalid"
-    assert blocked.actions["route.transform.0"].status.value == "blocked"
-    assert blocked.actions["check-bar"].validity.value == "invalid"
-    assert blocked.actions["other-check"].validity.value == "invalid"
-    assert len(blocked.native_reports["check-bar"]) == 1
-    assert len(blocked.native_reports["other-check"]) == 1
-    assert len(scene.calls) == 1
-
-
-def test_exact_chain_trailing_profile_gate_can_name_an_optional_view(scene, tmp_path):
-    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
-    (tmp_path / "other.xsd").write_bytes(schema)
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "other-check", kind = "validate", schema = "schema/other@1", required = false },
-  { id = "ready", kind = "gate", require = ["other-check"] },""",
-        )
-        + f"""
-[resources.other]
-revision = "1"
-path = "other.xsd"
-sha256 = "{sha256(schema).hexdigest()}"
-media_type = "application/xml"
-
-[schemas.other]
-revision = "1"
-language = "xsd"
-resource = "resource/other@1"
-""",
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ("ready",)
-    assert candidate.plan.nodes["ready"].action == "other-check"
-    first = candidate.plan.nodes["route.transform.0"]
-    assert isinstance(first, TransformNode) and first.gates == ("ready",)
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "invalid"
-    assert result.actions["other-check"].validity.value == "invalid"
-    assert result.actions["route.transform.0"].status.value == "blocked"
-    assert len(result.native_reports["other-check"]) == 1
-    assert not scene.calls
-
-
-def test_exact_chain_trailing_profile_gate_can_target_a_group(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            """
-  { id = "checks", kind = "group", actions = [
-    { id = "nested", kind = "validate", schema = "schema/bar-schema@1" },
-  ] },
-  { id = "ready", kind = "gate", require = ["checks"] },""",
-        )
-        .replace('required_bindings = ["bar"]\n', "")
-        .replace('bindings = ["bar"]\n', ""),
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ("ready",)
-    assert candidate.plan.nodes["ready"].action == "checks"
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "valid"
-    assert len(scene.calls) == 1
-
-
-def test_exact_chain_explicit_gate_coexists_with_trailing_profile_gate(scene, tmp_path):
-    schema = (tmp_path / "bar.xsd").read_bytes().replace(b"xs:decimal", b"xs:boolean")
-    (tmp_path / "other.xsd").write_bytes(schema)
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "other-check", kind = "validate", schema = "schema/other@1" },
-  { id = "ready", kind = "gate", require = ["check-bar"] },""",
-        ).replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "other-check" }',
-        )
-        + f"""
-[resources.other]
-revision = "1"
-path = "other.xsd"
-sha256 = "{sha256(schema).hexdigest()}"
-media_type = "application/xml"
-
-[schemas.other]
-revision = "1"
-language = "xsd"
-resource = "resource/other@1"
-""",
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ("ready", "route.transform.0.gate.other-check")
-    first = candidate.plan.nodes["route.transform.0"]
-    assert isinstance(first, TransformNode)
-    assert first.gates == ("ready", "route.transform.0.gate.other-check")
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "invalid"
-    assert result.actions["check-bar"].validity.value == "valid"
-    assert result.actions["other-check"].validity.value == "invalid"
-    assert result.actions["route.transform.0"].status.value == "blocked"
-    assert not scene.calls
-
-
-def test_exact_chain_explicit_gate_dedupes_against_trailing_profile_gate(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "ready", kind = "gate", require = ["check-bar"] },""",
-        ).replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = "check-bar" }',
-        ),
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ("ready",)
-    assert candidate.plan.nodes["ready"].action == "check-bar"
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "valid"
-    assert len(result.native_reports["check-bar"]) == 1
-    assert len(scene.calls) == 1
-
-
-def test_exact_chain_trailing_profile_gate_applies_only_to_input_step(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            PROFILE_BIND,
-            PROFILE_BIND
-            + """
-  { id = "ready", kind = "gate", require = ["check-bar"] },""",
-        )
+def test_cycles_are_suppressed_and_search_budget_fails_explicitly(scene, tmp_path, monkeypatch):
+    manifest = (
+        CATALOG
         + """
-[transforms.foo-copy]
+[transforms.foo-to-bar]
 revision = "1"
 input = "format/foo@1"
-output = "format/foo@1"
+output = "format/bar-xml@1"
 provider = "provider/demo@1"
 capability = "convert"
-settings = { require_valid = false }
-""",
+"""
     )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    transforms = (DIRECT_STEP, FOO_COPY)
-    candidate = exact_candidate(scene, scene.document, profile, transforms)
-    assert candidate.gates == ("ready",)
-    first = candidate.plan.nodes["route.transform.0"]
-    second = candidate.plan.nodes["route.transform.1"]
-    assert isinstance(first, TransformNode) and first.gates == ("ready",)
-    assert isinstance(second, TransformNode) and second.gates == ()
-    result = scene.pipeline.run_transforms(
-        scene.document, transforms, source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "valid"
-    assert len(scene.calls) == 2
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene, formula=FORMULA)
+    assert ("bar-to-foo-direct",) in chains(result)
+    assert not any("foo-to-bar" in chain for chain in chains(result))
+    with pytest.raises(RoutePlanningError) as caught:
+        routes(scene, formula=FORMULA, preferences=RoutePreferences(max_expansions=1))
+    assert caught.value.code == "route-search-limit"
+    assert caught.value.remediation.configuration_keys == ("max_expansions",)
+    assert not scene.calls
 
 
-def test_exact_chain_without_trailing_profile_gate_keeps_require_valid_false(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "resource/stylesheet@1", require_valid = false }',
-        ),
-    )
-    profile = catalog.get(ref("profile", "bar-profile"))
-    candidate = exact_candidate(scene, scene.document, profile)
-    assert candidate.gates == ()
-    first = candidate.plan.nodes["route.transform.0"]
-    assert isinstance(first, TransformNode) and first.gates == ()
-    result = scene.pipeline.run_transforms(
-        scene.document, (DIRECT_STEP,), source=SOURCE, profile=profile
-    )
-    assert result.validity.value == "valid"
-    assert len(scene.calls) == 1
-
-
-def test_formula_route_accepts_an_inspection_program_with_the_input_profile(scene):
-    (selected,) = routes(
-        scene,
-        formula=FORMULA,
-        implementation=DIRECT,
-        association_settings=AssociationSettings(hints=HintMode.INSPECT),
-    ).available
-    assert scene.pipeline.run_route(selected, scene.document).validity.value == "valid"
-    assert len(scene.calls) == 1
-
-
-def test_stylesheet_setting_must_resolve_to_a_resource(scene, tmp_path):
-    load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            'settings = { stylesheet = "resource/stylesheet@1" }',
-            'settings = { stylesheet = "format/foo@1" }',
-        ),
-    )
-    with pytest.raises(CatalogDefinitionError, match="setting 'stylesheet' must name a resource"):
+def test_formula_constraints_reject_mismatched_ports_and_bad_selections(scene, monkeypatch):
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.routes(scene.document, SOURCE, source=SOURCE, formula=FORMULA)
+    assert caught.value.code == "formula-selection-invalid"
+    assert "does not connect" in str(caught.value)
+    with pytest.raises(RoutePlanningError) as caught:
+        routes(scene, formula=ref("formula", "missing"))
+    assert caught.value.code == "formula-selection-invalid"
+    with pytest.raises(TypeError):
         routes(scene, formula=FORMULA, implementation=DIRECT)
     assert not scene.calls
 
 
-def test_formula_listing_refuses_incompatible_ports(scene):
-    with pytest.raises(RoutePlanningError, match="does not connect the selected source and target"):
-        scene.pipeline.routes(scene.document, SOURCE, source=SOURCE, formula=FORMULA)
-
-
-def test_formula_rejects_policy_for_another_catalog(scene, tmp_path):
-    other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
-    store = scene.pipeline._catalog_policy().store
-    scene.pipeline = Pipeline(
-        catalog=scene.catalog,
-        providers=scene.providers,
-        resource_policy=CatalogResourcePolicy(other, RemoteResourcePolicy(), store=store),
+def test_formula_constraints_require_profile_bindings_and_guarantees(scene, tmp_path, monkeypatch):
+    missing_binding = CATALOG.replace(
+        'required_bindings = ["bar"]\nguarantees = ["keeps-bar-ids", "keeps-values"]',
+        'required_bindings = ["bar", "invoice"]\nguarantees = ["keeps-bar-ids", "keeps-values"]',
     )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert "belonging to the selected catalog" in blocked.remediation[0].summary
+    scene = build_scene(tmp_path, monkeypatch, manifest=missing_binding)
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert any("invoice" in item.summary for route in result.blocked for item in route.remediation)
+    missing_guarantee = CATALOG.replace(
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements = ["requirement/bar-data@1"]',
+        'guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]\nrequirements = ["requirement/bar-data@1"]',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=missing_guarantee)
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert all(
+        any("keeps-layout" in item.summary for item in route.remediation)
+        for route in result.blocked
+    )
     assert not scene.calls
 
 
-def test_formula_rejects_policy_bytes_that_disagree_with_pin(scene):
-    class DifferentCatalogBytes(CatalogResourcePolicy):
-        def read(self, source, *, base, purpose):
-            if source == ref("resource", "asset"):
-                return ResourceData(source, b"replacement bytes")
-            return super().read(source, base=base, purpose=purpose)
-
-    store = scene.pipeline._catalog_policy().store
-    scene.pipeline = Pipeline(
-        catalog=scene.catalog,
-        providers=scene.providers,
-        resource_policy=DifferentCatalogBytes(scene.catalog, RemoteResourcePolicy(), store=store),
+def test_profile_mismatch_and_guarantee_blocks_are_static(scene, tmp_path, monkeypatch):
+    manifest = (
+        CATALOG
+        + """
+[profiles.other-profile]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [{ id = "check-bar", kind = "validate", schema = "schema/bar-schema@1" }]
+"""
     )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert "policy bytes differ from the verified resource" in blocked.remediation[0].summary
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    other = scene.catalog.get(ref("profile", "other-profile"))
+    result = routes(scene, formula=FORMULA, profile=other)
+    assert result.available == ()
+    blocked = result.blocked[0]
+    assert any("requires profile" in item.summary for item in blocked.remediation)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert caught.value.code == "route-blocked"
     assert not scene.calls
 
 
-def test_formula_checks_profile_schema_without_a_shared_requirement(scene, tmp_path):
-    load_manifest(scene, tmp_path, CATALOG.replace('requirements = ["requirement/bar-data@1"]', ""))
-    (tmp_path / "bar.xsd").unlink()
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert ref("resource", "bar-xsd") in blocked.remediation[0].summary
-    assert not scene.calls
+# -- modes, resources, and guarantees -------------------------------------------------
 
 
-@pytest.mark.parametrize("method", ["probe", "supports_transport"])
-def test_formula_surfaces_provider_probe_errors_as_blocked(scene, monkeypatch, method):
-    def fail(*args):
-        raise ValueError("broken fixture probe")
+def test_mode_selection_prefers_first_available_declared_transport(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
 
-    monkeypatch.setattr(scene.converter, method, fail)
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert any("broken fixture probe" in item.summary for item in blocked.remediation)
-    assert not scene.calls
+[transforms.bar-to-foo-alternate]""",
+        """modes = [
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+  { transport = "in-process", requirements = [] },
+]
 
-
-@pytest.mark.parametrize("name", ["bin/demo-direct", "demo-direct"])
-def test_clean_formula_never_probes_declared_executables(scene, tmp_path, name):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace('executable = "demo-direct"', f'executable = "{name}"').replace(
-            'requirements = ["requirement/bar-data@1"]',
-            'requirements = ["requirement/bar-data@1", "requirement/direct-cli@1"]',
-        ),
+[transforms.bar-to-foo-alternate]""",
     )
-    scene.pipeline = Pipeline(
-        catalog=catalog, providers=registry(catalog, scene.converter), _trusted_formula_probes=False
-    )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    reason = "not a path" if "/" in name else "requires trusted-local execution"
-    assert any(reason in item.summary for item in blocked.remediation)
-    assert not scene.calls
-
-
-def test_clean_formula_reports_an_external_mode_that_can_be_checked_after_handoff(
-    scene, monkeypatch
-):
-    scene.pipeline = Pipeline(
-        catalog=scene.catalog, providers=scene.providers, _trusted_formula_probes=False
-    )
-    scene.converter.in_process = False
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    (direct,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    assert direct.step_transports == ("in-process",)
+    assert direct.transport == "in-process"
     monkeypatch.setenv(ENABLE_CLI, "yes")
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    with pytest.raises(RoutePlanningError, match="cli requires trusted-local") as error:
-        scene.pipeline.run_route(blocked, scene.document)
-    assert error.value._requires_trusted
-    assert not scene.calls
+    (direct,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    assert direct.step_transports == ("cli",)
+    assert direct.transport == "cli"
 
 
-def test_clean_formula_defers_a_trusted_requirement_on_an_in_process_mode(scene, tmp_path):
-    catalog = load_manifest(
-        scene,
-        tmp_path,
-        CATALOG.replace(
-            '{ transport = "in-process", requirements = [] }',
-            '{ transport = "in-process", requirements = ["requirement/direct-cli@1"] }',
-        ),
+def test_unsupported_transport_and_transport_check_errors_block_candidates(
+    scene, tmp_path, monkeypatch
+):
+    scene.converter.transports = {"in-process"}
+    manifest = CATALOG.replace(
+        """[transforms.bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }
+guarantees = ["keeps-bar-ids"]
+modes = [{ transport = "in-process", requirements = [] }]""",
+        """[transforms.bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }
+guarantees = ["keeps-bar-ids"]
+modes = [{ transport = "cli", requirements = [] }]""",
     )
-    scene.pipeline = Pipeline(
-        catalog=catalog, providers=registry(catalog, scene.converter), _trusted_formula_probes=False
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    scene.converter.transports = {"in-process"}
+    result = routes(scene, formula=FORMULA)
+    assert ("bar-to-html", "html-to-foo") not in chains(result)
+    blocked = next(
+        route for route in result.blocked if route.steps[0].transform_id.name == "bar-to-html"
     )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    with pytest.raises(
-        RoutePlanningError, match=r"requirement/direct-cli@1.*requires trusted-local"
-    ) as error:
-        scene.pipeline.run_route(blocked, scene.document)
-    assert error.value._requires_trusted
+    assert blocked.status == "blocked"
+    assert any("cli is unavailable" in item.summary for item in blocked.remediation)
+    scene.converter.transport_error = True
+    result = routes(scene, formula=FORMULA)
+    assert all(
+        route.status == "blocked"
+        for route in (*result.available, *result.blocked)
+        if any(step.provider_id.name == "demo" for step in route.steps)
+    )
+    assert any(
+        "could not check" in item.summary for route in result.blocked for item in route.remediation
+    )
+
+
+def test_per_step_transports_and_mixed_transport_candidate(scene, tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        """[transforms.bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }
+guarantees = ["keeps-bar-ids"]
+modes = [{ transport = "in-process", requirements = [] }]""",
+        """[transforms.bar-to-html]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "render"
+required_bindings = ["bar"]
+settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }
+guarantees = ["keeps-bar-ids"]
+modes = [{ transport = "cli", requirements = ["requirement/cli-enabled@1"] }]""",
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    monkeypatch.setenv(ENABLE_CLI, "yes")
+    result = routes(scene, formula=FORMULA)
+    indirect = next(route for route in result.available if len(route.steps) == 2)
+    assert indirect.step_transports == ("cli", "in-process")
+    assert indirect.transport is None
+    assert present_routes(result).available[0].step_transports
+    execution = scene.pipeline.run_route(indirect, scene.document)
+    assert execution.provenance.step_transports == ("cli", "in-process")
+    assert execution.provenance.transport is None
+    assert [call[1] for call in scene.calls] == ["cli", "in-process"]
+    assert scene.calls[0][2]["styles"] == A_TEMPLATE_BYTES
+    assert scene.calls[0][2]["stylesheet"] == STYLESHEET
+
+
+def test_resource_setting_is_used_while_non_resource_settings_are_skipped(scene):
+    result = routes(scene, formula=FORMULA)
+    indirect = next(route for route in result.available if len(route.steps) == 2)
+    assert indirect.status == "available"
+    execution = scene.pipeline.run_route(indirect, scene.document)
+    assert scene.calls[0][2]["styles"] == A_TEMPLATE_BYTES
+    assert "title" not in scene.calls[0][2]
+    assert "count" not in scene.calls[0][2]
+    assert execution.provenance.formula_id == FORMULA
+    assert execution.provenance.transform_ids == (
+        ref("transform", "bar-to-html"),
+        ref("transform", "html-to-foo"),
+    )
+    assert [fmt.catalog_id for fmt in execution.provenance.intermediate_formats] == [
+        BAR,
+        FOO_HTML,
+        FOO,
+    ]
+    assert ("styles", A_TEMPLATE, sha256(A_TEMPLATE_BYTES).hexdigest()) in (
+        execution.provenance.formula_resources
+    )
+    assert ("stylesheet", STYLE, sha256(STYLESHEET).hexdigest()) in (
+        execution.provenance.formula_resources
+    )
+
+
+def test_wrong_kind_and_conflicting_resources_fail_closed(scene, tmp_path, monkeypatch):
+    wrong = CATALOG.replace(
+        'settings = { stylesheet = "resource/stylesheet@1" }\nresources = { stylesheet = "resource/stylesheet@1" }',
+        'settings = { stylesheet = "format/foo@1" }\nresources = { stylesheet = "resource/stylesheet@1" }',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=wrong)
+    with pytest.raises(CatalogDefinitionError, match="setting 'stylesheet' must name a resource"):
+        routes(scene, formula=FORMULA)
+    setting_conflict = CATALOG.replace(
+        'settings = { stylesheet = "resource/stylesheet@1" }\nresources = { stylesheet = "resource/stylesheet@1" }',
+        'settings = { stylesheet = "resource/a-template@1" }\nresources = { stylesheet = "resource/stylesheet@1" }',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=setting_conflict)
+    with pytest.raises(CatalogDefinitionError, match="conflicts with formula input 'stylesheet'"):
+        routes(scene, formula=FORMULA)
+    resource_conflict = CATALOG.replace(
+        'resources = { stylesheet = "resource/stylesheet@1" }',
+        'resources = { stylesheet = "resource/a-template@1" }',
+        1,
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=resource_conflict)
+    with pytest.raises(CatalogDefinitionError, match="conflicts with formula input 'stylesheet'"):
+        routes(scene, formula=FORMULA)
+    both = CATALOG.replace(
+        'settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }',
+        'settings = { styles = "resource/stylesheet@1", title = "Bar", count = 3 }\nresources = { styles = "resource/a-template@1" }',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=both)
+    with pytest.raises(CatalogDefinitionError, match="conflicts with transform resource 'styles'"):
+        routes(scene)
+
+
+def test_formula_shared_requirement_and_resource_failures_block_visibility(
+    scene, tmp_path, monkeypatch
+):
+    manifest = CATALOG.replace(
+        'requirements = ["requirement/bar-data@1"]',
+        'requirements = ["requirement/bar-data@1", "requirement/alternate-enabled@1"]',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    blocked = result.blocked[0]
+    assert "Configure the alternate fixture." in blocked.remediation[0].summary
+    scene = build_scene(tmp_path, monkeypatch, manifest=CATALOG, files={"bar.xsd": None})
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert any(
+        ref("resource", "bar-xsd") in item.summary
+        for route in result.blocked
+        for item in route.remediation
+    )
     assert not scene.calls
 
 
-def test_formula_result_boundaries_refuse_resource_entries_without_a_digest():
-    evidence = cast(Any, (("asset", ref("resource", "asset")),))
-    with pytest.raises(TypeError, match="resource ID, digest"):
-        RunProvenance("plan", (), (), (), formula_resources=evidence)
-    with pytest.raises(TypeError, match="resource ID, digest"):
-        RunProvenanceDTO("plan", formula_resources=evidence)
-
-
-def test_two_formula_implementations_are_explicit_choices(scene, monkeypatch):
-    listed = routes(scene, formula=FORMULA)
-    (direct,) = listed.available
-    (alternate,) = listed.blocked
-    assert direct.implementation_id == DIRECT
-    assert alternate.implementation_id == ALTERNATE
-    assert "Configure the alternate fixture." in alternate.remediation[0].summary
-    assert not scene.calls
-
-    monkeypatch.setenv(ENABLE_ALT, "yes")
-    for implementation, step in ((DIRECT, DIRECT_STEP), (ALTERNATE, ALT_STEP)):
-        (selected,) = routes(scene, formula=FORMULA, implementation=implementation).available
-        result = scene.pipeline.run_route(selected, scene.document)
-        assert result.provenance.formula_id == FORMULA
-        assert result.provenance.implementation_id == implementation
-        assert result.provenance.transform_ids == (step,)
-        assert result.provenance.transport == "in-process"
-        assert ("asset", ref("resource", "asset"), sha256(ASSET).hexdigest()) in (
-            result.provenance.formula_resources
-        )
-        assert scene.calls[-1][0:2] == (step, "in-process")
-        assert scene.calls[-1][2]["asset"] == ASSET
-    assert alternate.id == selected.id
-
-
-def test_requirements_and_policy_are_checked_again_before_conversion(scene, tmp_path):
-    (selected,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    (tmp_path / "asset.txt").write_bytes(b"changed")
-    output = tmp_path / "never-written.xml"
-    with pytest.raises(RoutePlanningError, match="asset") as error:
-        scene.pipeline.run_route(
-            selected, scene.document, destinations={"out": FileDestination(output)}
-        )
-    assert error.value.code == "route-blocked"
-    assert not scene.calls and not output.exists()
-
-
-def test_formula_respects_a_policy_denial_even_for_local_pinned_content(scene):
-    class DenyAsset(RemoteResourcePolicy):
+def test_embedded_formula_resource_policy_denial_blocks_before_probe(scene, tmp_path, monkeypatch):
+    class DenyAsset(CatalogResourcePolicy):
         def read(self, source, *, base, purpose):
-            if source.endswith("/asset.txt"):
-                raise ResourcePolicyError("fixture policy denied asset")
+            if source == ref("resource", "stylesheet"):
+                raise ResourcePolicyError("fixture policy denied stylesheet")
             return super().read(source, base=base, purpose=purpose)
 
-    scene.pipeline = Pipeline(
-        catalog=scene.catalog, providers=scene.providers, resource_policy=DenyAsset()
-    )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert "fixture policy denied asset" in blocked.remediation[0].summary
-    with pytest.raises(RoutePlanningError, match="fixture policy denied asset"):
-        scene.pipeline.run_route(blocked, scene.document)
-    assert not scene.calls
-
-
-def test_formula_preflight_preserves_a_catalog_policy_override(scene):
-    class DenyCatalogAsset(CatalogResourcePolicy):
-        def read(self, source, *, base, purpose):
-            if source == ref("resource", "asset"):
-                raise ResourcePolicyError("catalog policy denied asset")
-            return super().read(source, base=base, purpose=purpose)
-
+    scene = build_scene(tmp_path, monkeypatch)
     store = scene.pipeline._catalog_policy().store
-    policy = DenyCatalogAsset(scene.catalog, RemoteResourcePolicy(), store=store)
+    policy = DenyAsset(scene.catalog, RemoteResourcePolicy(), store=store)
     scene.pipeline = Pipeline(
         catalog=scene.catalog, providers=scene.providers, resource_policy=policy
     )
-    (blocked,) = routes(scene, formula=FORMULA, implementation=DIRECT).blocked
-    assert "catalog policy denied asset" in blocked.remediation[0].summary
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert any(
+        "fixture policy denied stylesheet" in item.summary
+        for route in result.blocked
+        for item in route.remediation
+    )
+    with pytest.raises(RoutePlanningError, match="fixture policy denied stylesheet"):
+        scene.pipeline.run_route(result.blocked[0], scene.document)
     assert not scene.calls
 
 
-@pytest.mark.parametrize(
-    "selectors",
-    [
-        {"implementation": DIRECT},
-        {"formula": FOO},
-        {"formula": FORMULA, "implementation": ref("implementation", "missing")},
-        {"formula": FORMULA, "implementation": DIRECT_STEP},
-    ],
-)
-def test_invalid_formula_selections_are_refused(scene, selectors):
-    with pytest.raises(RoutePlanningError) as error:
-        routes(scene, **selectors)
-    assert error.value.code == "formula-selection-invalid"
-    assert not scene.calls
+def test_formula_rejects_policy_for_another_catalog(scene, tmp_path, monkeypatch):
+    other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    store = scene.pipeline._catalog_policy().store
+    policy = CatalogResourcePolicy(other, RemoteResourcePolicy(), store=store)
+    pipeline = Pipeline(catalog=scene.catalog, providers=scene.providers, resource_policy=policy)
+    scene.pipeline = pipeline
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert "belonging to the selected catalog" in result.blocked[0].remediation[0].summary
 
 
-def test_route_identity_binds_package_members(scene):
-    origin = scene.document.provenance.source
+# -- identity, provenance, and runtime checks ----------------------------------------
 
-    def member(uri, data, media_type="text/plain"):
-        return PipelineResource.from_bytes(uri, data, media_type=media_type, origin=origin)
 
-    def identity(members):
-        document = PipelineDocument(
-            scene.document.xdm,
-            scene.document.format,
-            provenance=scene.document.provenance,
-            resources=ResourceBag(members),
-        )
-        (selected,) = scene.pipeline.routes(
-            document,
-            scene.target,
-            source=scene.source,
-            formula=FORMULA,
-            implementation=DIRECT,
-        ).available
-        return selected.id
-
-    first = member("styles/a.css", b"a{}", media_type="text/css")
-    second = member("styles/b.css", b"b{}", media_type="text/css")
-    baseline = identity((first, second))
-    assert baseline == identity((second, first))
+def test_route_identity_is_stable_and_formula_route_has_no_implementation(scene):
+    first = routes(scene, formula=FORMULA)
+    second = routes(scene, formula=FORMULA)
+    ids = {route.id: route for route in first.available}
+    assert ids.keys() == {route.id for route in second.available}
+    selected = next(
+        route
+        for route in first.available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    )
+    assert not hasattr(selected, "implementation_id")
+    planner = scene.pipeline._planner_required()
+    gate_actions = tuple(selected.plan.nodes[gate].action for gate in selected.gates)
     assert (
-        identity((member("styles/a.css", b"a{color:red}", media_type="text/css"), second))
-        != baseline
+        planner.route_identity(
+            scene.document,
+            profile=scene.pipeline._resolve_profile(
+                scene.catalog.get(ref("profile", "bar-profile"))
+            ),
+            steps=selected.steps,
+            gate_actions=gate_actions,
+            target=scene.target,
+            formula=FORMULA,
+        )
+        == selected.id
     )
-    assert identity((first,)) != baseline
-    assert identity((member("styles/a.css", b"a{}", media_type="text/plain"), second)) != baseline
+    assert selected.id.startswith("formula-route-")
+    assert selected.formula_id == FORMULA
+    assert not hasattr(present_routes(first).available[0], "implementation_id")
 
 
-def test_formula_candidate_identity_does_not_accept_substituted_implementation(scene):
-    (selected,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    forged = replace(selected, implementation_id=ALTERNATE)
-    with pytest.raises(RoutePlanningError) as error:
+def test_formula_route_rejects_substituted_formula_or_steps(scene):
+    (selected,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    forged = replace(selected, formula_id=ref("formula", "other"))
+    with pytest.raises(RoutePlanningError) as caught:
         scene.pipeline.run_route(forged, scene.document)
-    assert error.value.code == "route-identity-mismatch"
-    assert not scene.calls
+    assert caught.value.code == "route-identity-mismatch"
+    forged_steps = replace(selected, steps=(), step_transports=())
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(forged_steps, scene.document)
+    assert caught.value.code == "route-identity-mismatch"
 
 
-def test_run_rechecks_the_provider_probe_even_with_a_cached_available_listing(scene):
-    (selected,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    scene.converter.available = False
-    with pytest.raises(RoutePlanningError, match="Restore the fixture provider"):
-        scene.pipeline.run_route(selected, scene.document)
-    assert not scene.calls
-
-
-def test_formula_expansion_respects_route_search_budget(scene):
-    with pytest.raises(RoutePlanningError) as error:
-        routes(scene, formula=FORMULA, preferences=RoutePreferences(max_expansions=1))
-    assert error.value.code == "route-search-limit"
-    assert not scene.calls
-
-
-def test_transforming_implementation_without_modes_stays_blocked(scene, tmp_path):
-    manifest = tmp_path / "catalog.toml"
-    manifest.write_text(
-        CATALOG.replace(
-            'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
-            "",
-        ),
-        encoding="utf-8",
+def test_execution_reports_formula_provenance_and_route_identity(scene):
+    (selected,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    result = scene.pipeline.run_route(selected, scene.document)
+    assert result.provenance.route_id == selected.id
+    assert result.provenance.formula_id == FORMULA
+    assert result.provenance.transform_ids == (DIRECT,)
+    assert not hasattr(result.provenance, "implementation_id")
+    assert result.provenance.step_transports == ("in-process",)
+    assert result.provenance.transport == "in-process"
+    assert [fmt.catalog_id for fmt in result.provenance.intermediate_formats] == [BAR, FOO]
+    assert ("stylesheet", STYLE, sha256(STYLESHEET).hexdigest()) in (
+        result.provenance.formula_resources
     )
-    catalog = Catalog.load([FileCatalogSource(manifest)])
-    scene.pipeline = Pipeline(catalog=catalog, providers=registry(catalog, scene.converter))
-    (blocked,) = routes(scene, formula=FORMULA, implementation=ALTERNATE).blocked
-    assert "no declared transport" in blocked.remediation[0].summary
-    assert not scene.calls
+    assert scene.calls[0][2]["stylesheet"] == STYLESHEET
 
 
-def test_probe_time_fallback_keeps_identity_and_conversion_failure_never_retries(
+def test_runtime_mode_recheck_keeps_identity_and_conversion_failure_never_retries(
     scene, monkeypatch
 ):
-    monkeypatch.setenv(ENABLE_CLI, "yes")
-    (first,) = routes(scene, formula=FORMULA, implementation=DIRECT).available
-    assert first.transport == "in-process"
+    (first,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    assert first.step_transports == ("in-process",)
     scene.converter.fail = True
     with pytest.raises(PipelineExecutionError, match="conversion failed") as error:
         scene.pipeline.run_route(first, scene.document)
@@ -1171,330 +852,184 @@ def test_probe_time_fallback_keeps_identity_and_conversion_failure_never_retries
     assert [call[1] for call in scene.calls] == ["in-process"]
     scene.converter.fail = False
     scene.converter.in_process = False
+    monkeypatch.setenv(ENABLE_CLI, "yes")
     result = scene.pipeline.run_route(first, scene.document)
     assert result.provenance.route_id == first.id
     assert result.provenance.transport == "cli"
+    assert result.provenance.step_transports == ("cli",)
     assert [call[1] for call in scene.calls] == ["in-process", "cli"]
+
+
+def test_runtime_requirement_recheck_blocks_without_fallback(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        """modes = [
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    monkeypatch.setenv(ENABLE_CLI, "yes")
+    (selected,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    assert selected.step_transports == ("cli",)
     monkeypatch.delenv(ENABLE_CLI)
-    with pytest.raises(RoutePlanningError, match="Configure the CLI fixture"):
-        scene.pipeline.run_route(first, scene.document)
-    assert len(scene.calls) == 2
-
-
-def test_cli_formula_id_reconstructs_without_repeating_filters(tmp_path, monkeypatch, capsys):
-    for name, text in formula_files().items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
-    calls: Calls = []
-    monkeypatch.setattr(
-        pipeline_cli,
-        "_make_provider_registry",
-        lambda catalog, _: registry(catalog, Converter(calls)),
-    )
-    common = [
-        str(tmp_path / "input.xml"),
-        "--catalog",
-        str(tmp_path / "catalog.toml"),
-        "--format",
-        BAR,
-        "--to",
-        FOO,
-        "--json",
-    ]
-    assert (
-        pipeline_cli.main(
-            ["pipeline", "routes", *common, "--formula", FORMULA, "--implementation", DIRECT]
-        )
-        == 0
-    )
-    (candidate,) = json.loads(capsys.readouterr().out)["available"]
-    assert candidate["formula_id"] == FORMULA
-    assert candidate["implementation_id"] == DIRECT
-    output = tmp_path / "result.xml"
-    run = ["pipeline", "run", *common, "--route", candidate["id"], "--output", f"out={output}"]
-    assert pipeline_cli.main(run) == 0
-    provenance = json.loads(capsys.readouterr().out)["result"]["provenance"]
-    assert provenance["transform_ids"] == [DIRECT_STEP]
-    assert output.is_file()
-    bad_key = "formula-route-" + "0" * 16 + "-" + candidate["id"].rsplit("-", 1)[-1]
-    assert pipeline_cli.main([*run, "--overwrite", "--route", bad_key]) == 3
-    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
-    assert pipeline_cli.main([*run, "--overwrite", "--to", BAR]) == 3
-    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
-    assert (
-        pipeline_cli.main(
-            [*run, "--overwrite", "--formula", FORMULA, "--implementation", ALTERNATE]
-        )
-        == 3
-    )
-    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
-    (tmp_path / "input.xml").write_text(XML.replace("one", "two"), encoding="utf-8")
-    assert pipeline_cli.main([*run, "--overwrite"]) == 3
-    assert json.loads(capsys.readouterr().err)["error"]["code"] == "route-unknown"
-    assert len(calls) == 1
-
-
-DELEGATED = (
-    CATALOG.replace(
-        'formula = "formula/bar-to-foo@1"\nsteps = ["transform/alternate@1"]',
-        'formula = "formula/bar-to-foo@1"\nsteps = ["implementation/finish@1"]',
-    ).replace(
-        'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
-        "",
-    )
-    + """
-[formulas.finish]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-
-[implementations.finish]
-revision = "1"
-formula = "formula/finish@1"
-steps = ["transform/alternate@1"]
-modes = [{transport = "cli"}]
-"""
-)
-
-
-MIXED = LEADING_PROFILE.replace(
-    'steps = ["implementation/prepare@1", "transform/alternate@1"]',
-    'steps = ["implementation/prepare@1", "implementation/finish@1"]',
-).replace(
-    'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
-    "",
-) + DELEGATED[DELEGATED.index("[formulas.finish]") :].replace(
-    'modes = [{transport = "cli"}]', 'modes = [{transport = "in-process"}]'
-)
-
-
-@pytest.mark.parametrize(
-    ("manifest", "expected_transport", "expected_steps"),
-    [
-        (CATALOG, "in-process", [(ALT_STEP, "in-process")]),
-        (DELEGATED, "cli", [(ALT_STEP, "cli")]),
-        (MIXED, None, [(ref("transform", "prepare"), "cli"), (ALT_STEP, "in-process")]),
-    ],
-    ids=["alternate", "delegated", "mixed"],
-)
-def test_cli_selects_alternate_and_reports_actual_transport(
-    tmp_path,
-    monkeypatch,
-    capsys,
-    manifest,
-    expected_transport,
-    expected_steps,
-):
-    monkeypatch.setenv(ENABLE_ALT, "yes")
-    files = formula_files()
-    files["catalog.toml"] = manifest
-    for name, text in files.items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
-    calls: Calls = []
-    monkeypatch.setattr(
-        pipeline_cli,
-        "_make_provider_registry",
-        lambda catalog, _: registry(catalog, Converter(calls)),
-    )
-    common = [
-        str(tmp_path / "input.xml"),
-        "--catalog",
-        str(tmp_path / "catalog.toml"),
-        "--format",
-        BAR,
-        "--to",
-        FOO,
-    ]
-    selection = ["--formula", FORMULA, "--implementation", ALTERNATE]
-    status = pipeline_cli.main(["pipeline", "routes", *common, *selection])
-    assert status == 0
-    listing = capsys.readouterr().out
-    route_id = next(
-        line.strip().split(":", 1)[0]
-        for line in listing.splitlines()
-        if line.lstrip().startswith("formula-route-")
-    )
-    assert f"implementation: {ALTERNATE}" in listing
-    output = ["--output", f"out={tmp_path / 'foo.xml'}"]
-    assert (
-        pipeline_cli.main(
-            ["pipeline", "run", *common, *selection, "--transform", ALT_STEP, *output]
-        )
-        == 2
-    )
-    assert "route filters" in capsys.readouterr().err
-    assert (
-        pipeline_cli.main(["pipeline", "run", *common, *selection, "--route", route_id, *output])
-        == 0
-    )
-    result = capsys.readouterr().out
-    assert f"implementation: {ALTERNATE}" in result
-    for text in (listing, result):
-        if expected_transport is None:
-            assert "transport:" not in text
-        else:
-            assert f"transport: {expected_transport}" in text
-    assert [call[:2] for call in calls] == expected_steps
-    assert (tmp_path / "foo.xml").is_file()
-
-
-def test_runner_mode_route_planner_skips_unsupported_transport(scene, tmp_path):
-    load_manifest(scene, tmp_path, RUNNER_CATALOG)
-    (selected,) = routes(scene, formula=FORMULA, implementation=RUNNER_IMPLEMENTATION).available
-    assert selected.transport == "in-process"
-    result = scene.pipeline.run_route(selected, scene.document)
-    assert result.provenance.transport == "in-process"
-    assert [call[1] for call in scene.calls] == ["in-process"]
-
-
-def test_prepared_runner_route_uses_configured_provider_context(scene, tmp_path):
-    manifest = tmp_path / "catalog.toml"
-    manifest.write_text(RUNNER_CATALOG, encoding="utf-8")
-    catalog = Catalog.load([FileCatalogSource(manifest)])
-    converter = RunnerConverter(scene.calls, installed=False)
-    provider_record = catalog.get(ref("provider", "demo"))
-    providers = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
-    providers.configure(provider_record, paths={"runner": "configured"})
-    providers.register(provider_record, lambda: converter)
-    scene.pipeline = Pipeline(catalog=catalog, providers=providers)
-    (selected,) = routes(scene, formula=FORMULA, implementation=RUNNER_IMPLEMENTATION).available
-    assert selected.transport == "runner"
-    result = scene.pipeline.run_route(selected, scene.document)
-    assert result.provenance.transport == "runner"
-    assert [call[1] for call in scene.calls] == ["runner"]
-
-
-def test_nested_formula_uses_the_authored_chain_and_each_steps_transport(
-    scene, tmp_path, monkeypatch
-):
-    monkeypatch.setenv(ENABLE_ALT, "yes")
-    manifest = tmp_path / "catalog.toml"
-    manifest.write_text(
-        CATALOG.replace(
-            'steps = ["transform/alternate@1"]',
-            'steps = ["implementation/prepare@1", "transform/alternate@1"]',
-        )
-        + """
-[transforms.prepare]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-provider = "provider/demo@1"
-capability = "convert"
-
-[formulas.prepare]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-resources = { nested = "resource/asset@1" }
-
-[implementations.prepare]
-revision = "1"
-formula = "formula/prepare@1"
-steps = ["transform/prepare@1"]
-modes = [{transport = "cli"}]
-""",
-        encoding="utf-8",
-    )
-    catalog = Catalog.load([FileCatalogSource(manifest)])
-    scene.pipeline = Pipeline(catalog=catalog, providers=registry(catalog, scene.converter))
-    (candidate,) = routes(scene, formula=FORMULA, implementation=ALTERNATE).available
-    result = scene.pipeline.run_route(candidate, scene.document)
-    assert result.provenance.transform_ids == (ref("transform", "prepare"), ALT_STEP)
-    assert result.provenance.step_transports == ("cli", "in-process")
-    assert scene.calls[0][2]["nested"] == ASSET
-    assert "nested" not in scene.calls[1][2]
-
-
-DELEGATED_DIRECT = (
-    CATALOG.replace(
-        'steps = ["transform/alternate@1"]',
-        'steps = ["transform/prepare@1", "implementation/finish@1"]',
-    ).replace(
-        'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
-        "",
-    )
-    + """
-[transforms.prepare]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/bar-xml@1"
-provider = "provider/demo@1"
-capability = "convert"
-settings = { require_valid = false }
-
-"""
-    + DELEGATED[DELEGATED.index("[formulas.finish]") :].replace(
-        'modes = [{transport = "cli"}]', 'modes = [{transport = "in-process"}]'
-    )
-)
-
-
-DELEGATED_DIRECT_UNAVAILABLE = DELEGATED_DIRECT.replace(
-    'modes = [{transport = "in-process"}]',
-    'modes = [{transport = "in-process", requirements = ["requirement/alternate-enabled@1"]}]',
-)
-
-
-def test_delegating_parent_does_not_inherit_unavailable_descendant_transport(scene, tmp_path):
-    load_manifest(scene, tmp_path, DELEGATED_DIRECT_UNAVAILABLE)
-    listed = routes(scene, formula=FORMULA, implementation=ALTERNATE)
-    assert listed.available == ()
-    (blocked,) = listed.blocked
-    assert any("alternate" in item.summary for item in blocked.remediation)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(selected, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert "Configure the CLI fixture." in caught.value.remediation.summary
     assert not scene.calls
 
 
-def test_delegating_parent_direct_steps_use_the_nested_transport(scene, tmp_path):
-    load_manifest(scene, tmp_path, DELEGATED_DIRECT)
-    listed = routes(scene, formula=FORMULA, implementation=ALTERNATE)
-    assert listed.available, [item.remediation for item in listed.blocked]
-    (candidate,) = listed.available
-    result = scene.pipeline.run_route(candidate, scene.document)
-    assert result.provenance.transform_ids == (ref("transform", "prepare"), ALT_STEP)
-    assert result.provenance.step_transports == ("in-process", "in-process")
-    assert [call[0] for call in scene.calls] == [ref("transform", "prepare"), ALT_STEP]
-    assert [call[1] for call in scene.calls] == ["in-process", "in-process"]
+def test_runtime_resource_recheck_blocks_before_conversion(scene, tmp_path):
+    (selected,) = [
+        route
+        for route in routes(scene, formula=FORMULA).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    (tmp_path / "bar-to-foo.xsl").write_bytes(b"changed")
+    output = tmp_path / "never-written.xml"
+    with pytest.raises(RoutePlanningError, match="stylesheet") as error:
+        scene.pipeline.run_route(
+            selected, scene.document, destinations={"out": FileDestination(output)}
+        )
+    assert error.value.code == "route-blocked"
+    assert not scene.calls and not output.exists()
 
 
-REMOTE_OUTER_STYLE = ref("resource", "remote-outer-style")
-REMOTE_NESTED_STYLE = ref("resource", "remote-nested-style")
-REMOTE_ALTERNATIVE_STYLE = ref("resource", "remote-alternative-style")
-REMOTE_URLS = {
-    str(REMOTE_OUTER_STYLE): "https://resources.example/outer.xsl",
-    str(REMOTE_NESTED_STYLE): "https://resources.example/nested.css",
-    str(REMOTE_ALTERNATIVE_STYLE): "https://resources.example/alternative.xsl",
-}
-REMOTE_URL_IDS = {url: identity for identity, url in REMOTE_URLS.items()}
-REMOTE_CONTENT = {
-    str(REMOTE_OUTER_STYLE): b"remote outer stylesheet",
-    str(REMOTE_NESTED_STYLE): b"remote nested styles",
-    str(REMOTE_ALTERNATIVE_STYLE): b"remote alternative stylesheet",
-}
-EXPECTED_SELECTED_RESOURCES = [str(REMOTE_NESTED_STYLE), str(REMOTE_OUTER_STYLE)]
-REMOTE_FORMULA = ref("formula", "remote-settings")
-REMOTE_DIRECT = ref("implementation", "remote-settings-direct")
-REMOTE_REQUIREMENT = ref("implementation", "remote-settings-requirement")
-REMOTE_OUTER_STEP = ref("transform", "remote-outer")
-REMOTE_NESTED_STEP = ref("transform", "remote-nested")
-REMOTE_SETTINGS = (
-    CATALOG
-    + f"""
-[resources.remote-outer-style]
+def test_profile_schema_resource_is_checked_for_formula_routes(tmp_path, monkeypatch):
+    manifest = CATALOG.replace('requirements = ["requirement/bar-data@1"]', "")
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene, formula=FORMULA)
+    assert ("bar-to-foo-direct",) in chains(result)
+    (tmp_path / "bar.xsd").unlink()
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert any(
+        ref("resource", "bar-xsd") in item.summary
+        for route in result.blocked
+        for item in route.remediation
+    )
+    assert not scene.calls
+
+
+def test_clean_untrusted_formula_reports_external_mode_requires_trusted(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        """modes = [
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+    )
+    scene = build_scene(
+        tmp_path, monkeypatch, manifest=manifest, options={"_trusted_formula_probes": False}
+    )
+    monkeypatch.setenv(ENABLE_CLI, "yes")
+    result = routes(scene, formula=FORMULA)
+    assert ("bar-to-html", "html-to-foo") in chains(result)
+    blocked = next(
+        route for route in result.blocked if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    )
+    assert any(
+        "cli requires trusted-local execution" in item.summary for item in blocked.remediation
+    )
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert caught.value._requires_trusted
+    assert not scene.calls
+
+
+def test_trusted_requirement_on_in_process_mode_is_deferred_when_untrusted(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        '{ transport = "in-process", requirements = [] },',
+        '{ transport = "in-process", requirements = ["requirement/cli-enabled@1"] },',
+        1,
+    ).replace(
+        'kind = "service"\nrequires = { configuration_key = "PYXSD_TEST_FORMULA_CLI" }\n'
+        'setup = { summary = "Configure the CLI fixture." }',
+        'kind = "executable"\nrequires = { executable = "demo-cli" }\n'
+        'setup = { summary = "Install the CLI fixture." }',
+    )
+    scene = build_scene(
+        tmp_path, monkeypatch, manifest=manifest, options={"_trusted_formula_probes": False}
+    )
+    result = routes(scene, formula=FORMULA)
+    blocked = next(
+        route for route in result.blocked if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    )
+    assert any("requires trusted-local execution" in item.summary for item in blocked.remediation)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert caught.value._requires_trusted
+    assert not scene.calls
+
+
+def test_invalid_executable_path_requirement_is_blocked_without_running(
+    scene, tmp_path, monkeypatch
+):
+    manifest = CATALOG.replace(
+        'kind = "service"\nrequires = { configuration_key = "PYXSD_TEST_FORMULA_CLI" }\n'
+        'setup = { summary = "Configure the CLI fixture." }',
+        'kind = "executable"\nrequires = { executable = "bin/demo-cli" }\n'
+        'setup = { summary = "Install the CLI fixture." }',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene, formula=FORMULA)
+    direct = route_for(result, "bar-to-foo-direct")
+    assert direct.status == "available"
+    # The CLI mode is never selected, so the invalid external requirement does not
+    # block the in-process edge; an explicit cli-only edge reports the problem.
+    cli_only = CATALOG.replace(
+        """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        """modes = [
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+    ).replace(
+        'kind = "service"\nrequires = { configuration_key = "PYXSD_TEST_FORMULA_CLI" }\n'
+        'setup = { summary = "Configure the CLI fixture." }',
+        'kind = "executable"\nrequires = { executable = "bin/demo-cli" }\n'
+        'setup = { summary = "Install the CLI fixture." }',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=cli_only)
+    result = routes(scene, formula=FORMULA)
+    blocked = route_for(result, "bar-to-foo-direct")
+    assert blocked.status == "blocked"
+    assert any("not a path" in item.summary for item in blocked.remediation)
+    assert not scene.calls
+
+
+def test_on_demand_route_execution_acquires_selected_formula_resources(tmp_path, monkeypatch):
+    remote_url = "https://resources.example/style.xsl"
+    remote_content = b"remote stylesheet"
+    manifest = (
+        CATALOG
+        + f"""
+[resources.remote-style]
 revision = "1"
-url = "{REMOTE_URLS[str(REMOTE_OUTER_STYLE)]}"
-sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_OUTER_STYLE)]).hexdigest()}"
-media_type = "application/xslt+xml"
-
-[resources.remote-nested-style]
-revision = "1"
-url = "{REMOTE_URLS[str(REMOTE_NESTED_STYLE)]}"
-sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_NESTED_STYLE)]).hexdigest()}"
-media_type = "text/css"
-
-[resources.remote-alternative-style]
-revision = "1"
-url = "{REMOTE_URLS[str(REMOTE_ALTERNATIVE_STYLE)]}"
-sha256 = "{sha256(REMOTE_CONTENT[str(REMOTE_ALTERNATIVE_STYLE)]).hexdigest()}"
+url = "{remote_url}"
+sha256 = "{sha256(remote_content).hexdigest()}"
 media_type = "application/xslt+xml"
 
 [formats.remote-mid]
@@ -1508,7 +1043,8 @@ input = "format/bar-xml@1"
 output = "format/remote-mid@1"
 provider = "provider/demo@1"
 capability = "convert"
-settings = {{ stylesheet = "resource/remote-outer-style@1" }}
+required_bindings = ["bar"]
+settings = {{ styles = "resource/remote-style@1" }}
 
 [transforms.remote-nested]
 revision = "1"
@@ -1516,76 +1052,27 @@ input = "format/remote-mid@1"
 output = "format/foo@1"
 provider = "provider/demo@1"
 capability = "convert"
-settings = {{ styles = "resource/remote-nested-style@1", title = "Remote" }}
-
-[transforms.remote-alternative]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-provider = "provider/demo@1"
-capability = "convert"
-settings = {{ stylesheet = "resource/remote-alternative-style@1" }}
-
-[formulas.remote-nested]
-revision = "1"
-input = "format/remote-mid@1"
-output = "format/foo@1"
-
-[formulas.remote-settings]
-revision = "1"
-input = "format/bar-xml@1"
-output = "format/foo@1"
-
-[implementations.remote-nested]
-revision = "1"
-formula = "formula/remote-nested@1"
-steps = ["transform/remote-nested@1"]
-modes = [{{ transport = "in-process", requirements = [] }}]
-
-[implementations.remote-settings-direct]
-revision = "1"
-formula = "formula/remote-settings@1"
-steps = ["transform/remote-outer@1", "implementation/remote-nested@1"]
-
-[implementations.remote-settings-requirement]
-revision = "1"
-formula = "formula/remote-settings@1"
-steps = ["transform/remote-outer@1", "transform/remote-nested@1"]
-modes = [
-  {{ transport = "in-process", requirements = ["requirement/alternate-enabled@1"] }},
-]
-
-[implementations.remote-settings-alternative]
-revision = "1"
-formula = "formula/remote-settings@1"
-steps = ["transform/remote-alternative@1"]
-modes = [{{ transport = "in-process", requirements = [] }}]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+settings = {{ styles = "resource/a-template@1" }}
 """
-)
-
-
-def remote_responses():
-    return {
-        REMOTE_URLS[identity]: response(REMOTE_URLS[identity], content)
-        for identity, content in REMOTE_CONTENT.items()
-    }
-
-
-def remote_scene(tmp_path, monkeypatch, *, mode=FetchMode.ON_DEMAND, responses=None):
+    )
     monkeypatch.delenv(ENABLE_ALT, raising=False)
     monkeypatch.delenv(ENABLE_CLI, raising=False)
-    files = formula_files()
-    files["catalog.toml"] = REMOTE_SETTINGS
-    for name, text in files.items():
-        (tmp_path / name).write_text(text, encoding="utf-8")
+    content = formula_files(manifest)
+    for name, data in content.items():
+        path = tmp_path / name
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_bytes(data)
     catalog = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
     calls: Calls = []
     converter = Converter(calls)
     providers = registry(catalog, converter)
-    transport = FakeTransport(remote_responses() if responses is None else responses)
+    transport = FakeTransport({remote_url: response(remote_url, remote_content)})
     remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
     store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
-    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=mode)
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
     pipeline = Pipeline(catalog=catalog, providers=providers, resource_policy=policy)
     document = PipelineDocument(
         (XdmDocument.parse(XML.encode()),),
@@ -1594,165 +1081,855 @@ def remote_scene(tmp_path, monkeypatch, *, mode=FetchMode.ON_DEMAND, responses=N
             SourceRef("input.xml", sha256=sha256(XML.encode()).hexdigest())
         ),
     )
-    return SimpleNamespace(
-        pipeline=pipeline,
-        document=document,
-        catalog=catalog,
-        providers=providers,
-        converter=converter,
-        calls=calls,
-        source=SOURCE,
-        target=TARGET,
-        transport=transport,
-        remote=remote,
-        store=store,
-        policy=policy,
+    listing = pipeline.routes(document, TARGET, source=SOURCE, formula=FORMULA)
+    assert not any(
+        route.steps[0].transform_id.name == "remote-outer" for route in listing.available
     )
-
-
-def requested_resource_ids(transport):
-    return [REMOTE_URL_IDS[url] for url in transport.requests]
-
-
-def test_on_demand_execution_acquires_selected_formula_resources_once(tmp_path, monkeypatch):
-    scene = remote_scene(tmp_path, monkeypatch)
-    listing = scene.pipeline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=REMOTE_DIRECT,
+    blocked = next(
+        route for route in listing.blocked if route.steps[0].transform_id.name == "remote-outer"
     )
-    assert listing.available == ()
-    (selected_route,) = listing.blocked
-    assert scene.transport.requests == []
-    assert not scene.calls
-    result = scene.pipeline.run_route(selected_route, scene.document)
-    assert result.final_document is not None
-    requested_ids = requested_resource_ids(scene.transport)
-    assert requested_ids == EXPECTED_SELECTED_RESOURCES
-    assert str(REMOTE_ALTERNATIVE_STYLE) not in requested_ids
-    assert [call[0] for call in scene.calls] == [
-        str(REMOTE_OUTER_STEP),
-        str(REMOTE_NESTED_STEP),
+    assert transport.requests == []
+    assert not calls
+    result = pipeline.run_route(blocked, document)
+    assert [call[0] for call in calls] == [
+        ref("transform", "remote-outer"),
+        ref("transform", "remote-nested"),
     ]
-    assert scene.calls[0][2]["stylesheet"] == REMOTE_CONTENT[str(REMOTE_OUTER_STYLE)]
-    assert scene.calls[1][2]["styles"] == REMOTE_CONTENT[str(REMOTE_NESTED_STYLE)]
-    assert {item[1] for item in result.provenance.formula_resources} == set(
-        EXPECTED_SELECTED_RESOURCES
+    assert calls[0][2]["styles"] == remote_content
+    assert calls[1][2]["styles"] == A_TEMPLATE_BYTES
+    assert remote_url in transport.requests
+    assert any(
+        item[1] == ref("resource", "remote-style") for item in result.provenance.formula_resources
     )
-
     offline_policy = CatalogResourcePolicy(
-        scene.catalog, scene.remote, store=scene.store, fetch_mode=FetchMode.OFFLINE
+        catalog, remote, store=store, fetch_mode=FetchMode.OFFLINE
     )
-    offline = Pipeline(
-        catalog=scene.catalog, providers=scene.providers, resource_policy=offline_policy
+    offline = Pipeline(catalog=catalog, providers=providers, resource_policy=offline_policy)
+    offline_listing = offline.routes(document, TARGET, source=SOURCE, formula=FORMULA)
+    offline_route = next(
+        route
+        for route in (*offline_listing.available, *offline_listing.blocked)
+        if route.steps[0].transform_id.name == "remote-outer"
     )
-    offline_listing = offline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=REMOTE_DIRECT,
-    )
-    (offline_route,) = offline_listing.available
-    requests = list(scene.transport.requests)
-    calls = len(scene.calls)
-    offline_result = offline.run_route(offline_route, scene.document)
-    assert offline_result.final_document is not None
-    assert scene.transport.requests == requests
-    assert len(scene.calls) == calls + 2
+    requests = list(transport.requests)
+    calls_before = len(calls)
+    assert offline.run_route(offline_route, document).final_document is not None
+    assert transport.requests == requests
+    assert len(calls) > calls_before
 
 
-def test_offline_execution_never_fetches_or_runs_adapter(tmp_path, monkeypatch):
-    scene = remote_scene(tmp_path, monkeypatch, mode=FetchMode.OFFLINE)
-    listing = scene.pipeline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=REMOTE_DIRECT,
+def test_acquisition_failure_and_another_catalog_policy_block_execution(tmp_path, monkeypatch):
+    remote_url = "https://resources.example/missing.xsl"
+    remote_content = b"remote stylesheet"
+    manifest = CATALOG.replace(
+        '[resources.a-template]\nrevision = "1"\npath = "a-template.xsl"\n'
+        f'sha256 = "{sha256(A_TEMPLATE_BYTES).hexdigest()}"\nmedia_type = "application/xslt+xml"',
+        f'[resources.remote-style]\nrevision = "1"\nurl = "{remote_url}"\n'
+        f'sha256 = "{sha256(remote_content).hexdigest()}"\nmedia_type = "application/xslt+xml"',
+    ).replace(
+        'settings = { styles = "resource/a-template@1", title = "Bar", count = 3 }',
+        'settings = { styles = "resource/remote-style@1", title = "Bar", count = 3 }',
     )
-    (blocked,) = listing.blocked
-    assert scene.transport.requests == []
-    with pytest.raises(RoutePlanningError) as error:
-        scene.pipeline.run_route(blocked, scene.document)
-    assert error.value.code == "route-blocked"
-    assert str(REMOTE_NESTED_STYLE) in error.value.remediation.summary
-    assert scene.transport.requests == []
+    content = formula_files(manifest)
+    for name, data in content.items():
+        path = tmp_path / name
+        if isinstance(data, str):
+            path.write_text(data, encoding="utf-8")
+        else:
+            path.write_bytes(data)
+    catalog = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    calls: Calls = []
+    providers = registry(catalog, Converter(calls))
+    transport = FakeTransport({})
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    policy = CatalogResourcePolicy(catalog, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    pipeline = Pipeline(catalog=catalog, providers=providers, resource_policy=policy)
+    document = PipelineDocument(
+        (XdmDocument.parse(XML.encode()),),
+        SOURCE,
+        provenance=DocumentProvenance(
+            SourceRef("input.xml", sha256=sha256(XML.encode()).hexdigest())
+        ),
+    )
+    listing = pipeline.routes(document, TARGET, source=SOURCE, formula=FORMULA)
+    indirect = next(
+        route
+        for route in listing.blocked
+        if route.steps[0].transform_id.name == "bar-to-html" and len(route.steps) == 2
+    )
+    with pytest.raises(RoutePlanningError) as caught:
+        pipeline.run_route(indirect, document)
+    assert caught.value.code == "route-blocked"
+    assert f"no fake response for {remote_url}" in caught.value.remediation.summary
+    assert not calls
+    other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
+    other_policy = CatalogResourcePolicy(other, remote, store=store, fetch_mode=FetchMode.ON_DEMAND)
+    mismatch = Pipeline(catalog=catalog, providers=providers, resource_policy=other_policy)
+    listing = mismatch.routes(document, TARGET, source=SOURCE, formula=FORMULA)
+    blocked = next(
+        route
+        for route in listing.blocked
+        if route.steps[0].transform_id.name == "bar-to-html" and len(route.steps) == 2
+    )
+    with pytest.raises(RoutePlanningError) as caught:
+        mismatch.run_route(blocked, document)
+    assert "belonging to the selected catalog" in caught.value.remediation.summary
+    assert not calls
+
+
+def test_formula_route_accepts_explicit_profile_override_with_same_base(scene):
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+    (selected,) = [
+        route
+        for route in routes(scene, formula=FORMULA, profile=profile).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    result = scene.pipeline.run_route(selected, scene.document)
+    assert result.provenance.formula_id == FORMULA
+
+
+def test_formula_without_profile_uses_caller_profile_when_supplied(scene, tmp_path, monkeypatch):
+    manifest = CATALOG.replace('profile = "profile/bar-profile@1"\n', "")
+    manifest += """
+[formulas.other]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    other = ref("formula", "other")
+    result = routes(scene, formula=other, profile=scene.catalog.get(ref("profile", "bar-profile")))
+    direct = next(
+        route
+        for route in result.available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    )
+    assert direct.status == "available"
+    execution = scene.pipeline.run_route(direct, scene.document)
+    assert execution.provenance.formula_id == other
+    result = routes(scene, formula=other)
+    assert result.available == ()
+    assert any("bar" in item.summary for route in result.blocked for item in route.remediation)
+
+
+def test_formula_gate_blocks_invalid_document_and_rematerializes_profile(scene, monkeypatch):
+    invalid_document = PipelineDocument(
+        (XdmDocument.parse(XML.replace(">2<", ">invalid<").encode()),),
+        SOURCE,
+        provenance=scene.document.provenance,
+    )
+    (selected,) = [
+        route
+        for route in scene.pipeline.routes(
+            invalid_document, scene.target, source=scene.source, formula=FORMULA
+        ).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    result = scene.pipeline.run_route(selected, invalid_document)
+    assert result.validity.value == "invalid"
     assert not scene.calls
 
 
-def test_on_demand_policy_for_another_catalog_never_fetches(tmp_path, monkeypatch):
-    scene = remote_scene(tmp_path, monkeypatch)
+# -- formula resource and extension resolution branches ------------------------------
+
+
+def test_target_alias_and_profile_dependency_group_and_kind_errors(tmp_path, monkeypatch):
+    from pyxsd.catalog.formulas import _profile_dependencies, _target
+    from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+    from pyxsd.catalog.records import ActionSpec, ProfileRecord
+
+    scene = build_scene(tmp_path, monkeypatch)
+    aliased = fixture_catalog(
+        settings=CatalogSettings(
+            aliases={"catalog:demo/profile/bar-profile": ref("profile", "bar-profile")}
+        )
+    )
+    ref_without_revision = CatalogRef("demo", CatalogKind.PROFILE, "bar-profile", None)
+    assert _target(aliased, ref_without_revision).id == CatalogId.parse(
+        ref("profile", "bar-profile")
+    )
+    grouped = ProfileRecord(
+        "demo",
+        "grouped-profile",
+        "1",
+        source_format="format/bar-xml@1",
+        actions=(
+            ActionSpec(
+                "group",
+                "group",
+                {
+                    "mode": "all",
+                    "actions": (
+                        ActionSpec("check", "validate", {"schema": "schema/bar-schema@1"}),
+                    ),
+                },
+            ),
+        ),
+    )
+    assert [str(record.id) for record in _profile_dependencies(scene.catalog, grouped)] == [
+        BAR,
+        ref("schema", "bar-schema"),
+    ]
+    wrong = ProfileRecord(
+        "demo",
+        "wrong-profile",
+        "1",
+        source_format="format/bar-xml@1",
+        actions=(ActionSpec("check", "validate", {"schema": "format/foo@1"}),),
+    )
+    with pytest.raises(CatalogDefinitionError, match="needs a schema"):
+        list(_profile_dependencies(scene.catalog, wrong))
+
+
+def test_formula_extension_selection_scoping_branches(tmp_path, monkeypatch):
+    import tomllib
+
+    from tests.catalog.test_extension_inventory import collection_entry, envelope_toml
+    from tests.catalog.test_extension_locks import KEY as EXT_KEY
+    from tests.catalog.test_extension_locks import SECOND_KEY as EXT_SECOND
+    from tests.catalog.test_extension_locks import builder as extension_builder
+
+    from pyxsd import ExtensionPolicy
+    from pyxsd.catalog import ExtensionGrant, ProfileOverlay
+    from pyxsd.catalog.formulas import (
+        _formula_extensions,
+        _profile_extensions,
+        resolve_formula,
+    )
+    from pyxsd.catalog.records import ProfileRecord
+
+    base_manifest = """
+[resources.r]
+revision = "1"
+path = "schema.xsd"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+media_type = "text/xml"
+
+[schemas.s]
+revision = "1"
+language = "xsd"
+resource = "resource/r@1"
+
+[schemas.other]
+revision = "1"
+language = "xsd"
+resource = "resource/r@1"
+
+[formats.data]
+revision = "1"
+representation = "xdm-document"
+
+[profiles.p]
+revision = "1"
+source_format = "format/data@1"
+actions = [
+  { id = "check", kind = "validate", schema = "schema/s@1" },
+  { id = "other-check", kind = "validate", schema = "schema/other@1" },
+  { id = "bind-doc", kind = "bind", from = "check", name = "doc" },
+]
+
+[profiles.empty]
+revision = "1"
+source_format = "format/data@1"
+actions = []
+
+[formulas.f]
+revision = "1"
+input = "format/data@1"
+output = "format/data@1"
+profile = "profile/p@1"
+
+[formulas.bare]
+revision = "1"
+input = "format/data@1"
+output = "format/data@1"
+"""
+
+    def make(payload):
+        directory = tmp_path / f"extensions-{len(list(tmp_path.glob('extensions-*')))}"
+        directory.mkdir()
+        path = directory / "catalog.toml"
+        path.write_text(envelope_toml(payload=payload) + base_manifest, encoding="utf-8")
+        (directory / "schema.xsd").write_text(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>', encoding="ascii"
+        )
+        source = FileCatalogSource(path)
+        base = Catalog.load([source])
+        factories = {
+            EXT_KEY: extension_builder,
+            EXT_SECOND: lambda: extension_builder(key=EXT_SECOND),
+        }
+        return Catalog.load(
+            [source],
+            extension_grants=tuple(
+                ExtensionGrant(base, key, factory=factory)
+                for key, factory in factories.items()
+                if key in base.extension_index.collections
+            ),
+        )
+
+    inventory = tomllib.loads(extension_builder().describe().to_manifest())
+    first = collection_entry(name="svg", target="schema/s@1", binding="xsd", inventory=inventory)
+    second = collection_entry(
+        name="alternate", target="schema/other@1", binding="xsd", inventory=inventory
+    )
+    catalog = make(
+        {
+            "collections": [first, second],
+            "selections": [
+                {"owner": "profile/p@1", "action": "check", "policy": {"collections": [EXT_KEY]}}
+            ],
+        }
+    )
+    profile = catalog.get(ref("profile", "p"))
+    resolved = ProfileOverlay(str(profile.id), (), overlay_id="pipeline").apply(profile)
+    assert len(_profile_extensions(catalog, resolved, None)) == 1
+    custom_overlay = ProfileOverlay(str(profile.id), (), overlay_id="custom").apply(profile)
+    assert len(_profile_extensions(catalog, custom_overlay, None)) == 1
+    assert (
+        len(_profile_extensions(catalog, resolved, ExtensionPolicy(collections=(EXT_SECOND,)))) == 2
+    )
+    assert len(_profile_extensions(catalog, resolved, ExtensionPolicy(collections=(EXT_KEY,)))) == 1
+    with pytest.raises(CatalogDefinitionError, match="no matching validation action"):
+        _profile_extensions(catalog, resolved, ExtensionPolicy(collections=("demo:missing@1",)))
+    assert _profile_extensions(catalog, resolved, "off") == ()
+    empty = catalog.get(ref("profile", "empty"))
+    empty_resolved = ProfileOverlay(str(empty.id), (), overlay_id="pipeline").apply(empty)
+    assert _profile_extensions(catalog, empty_resolved, "off") == ()
+
+    defaults_catalog = make(
+        {
+            "collections": [first, second],
+            "defaults": [{"target": "schema/s@1", "keys": [EXT_KEY]}],
+        }
+    )
+    default_profile = defaults_catalog.get(ref("profile", "p"))
+    default_resolved = ProfileOverlay(str(default_profile.id), (), overlay_id="pipeline").apply(
+        default_profile
+    )
+    assert len(_profile_extensions(defaults_catalog, default_resolved, ExtensionPolicy())) == 1
+    assert (
+        len(
+            _profile_extensions(
+                defaults_catalog, default_resolved, ExtensionPolicy(collections="defaults")
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            _profile_extensions(
+                defaults_catalog,
+                default_resolved,
+                ExtensionPolicy(collections="defaults", rule_ids=("demo:svg@1#shape",)),
+            )
+        )
+        == 1
+    )
+
+    mixed_catalog = make(
+        {
+            "collections": [first, second],
+            "selections": [
+                {"owner": "profile/p@1", "action": "check", "policy": {"collections": [EXT_KEY]}},
+                {
+                    "owner": "profile/p@1",
+                    "action": "other-check",
+                    "policy": {"collections": [EXT_SECOND]},
+                },
+            ],
+        }
+    )
+    mixed_profile = mixed_catalog.get(ref("profile", "p"))
+    mixed_resolved = ProfileOverlay(str(mixed_profile.id), (), overlay_id="pipeline").apply(
+        mixed_profile
+    )
+    assert (
+        len(
+            _profile_extensions(
+                mixed_catalog, mixed_resolved, ExtensionPolicy(collections=(EXT_KEY,))
+            )
+        )
+        == 2
+    )
+
+    no_collections = make({"collections": []})
+    no_collections_profile = no_collections.get(ref("profile", "p"))
+    no_collections_resolved = ProfileOverlay(
+        str(no_collections_profile.id), (), overlay_id="pipeline"
+    ).apply(no_collections_profile)
+    assert _profile_extensions(no_collections, no_collections_resolved, "off") == ()
+
+    # formula extension helpers directly on the fixture catalog
+    fixture = fixture_catalog()
+    resolved_formula = resolve_formula(fixture, FORMULA)
+    declared_profile = fixture.get(ref("profile", "bar-profile"))
+    assert isinstance(declared_profile, ProfileRecord)
+    assert _formula_extensions(fixture, resolved_formula, None, profile=declared_profile) == ()
+    bare_catalog = fixture_catalog(
+        extra=(
+            (
+                "bare.toml",
+                """
+[formulas.without-constraints]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+""",
+            ),
+        )
+    )
+    bare = resolve_formula(bare_catalog, ref("formula", "without-constraints"))
+    assert _formula_extensions(bare_catalog, bare, None) == ()
+    with pytest.raises(CatalogDefinitionError, match="needs a validation profile"):
+        _formula_extensions(bare_catalog, bare, ExtensionPolicy(collections=("demo:svg@1",)))
+
+
+# -- changed-line coverage: discovery, setup, facade, and presentation branches ------
+
+
+def test_policy_bytes_must_match_the_formula_resource_pin(scene, tmp_path, monkeypatch):
+    from pyxsd.resource_policy import ResourceData
+
+    class DifferentCatalogBytes(CatalogResourcePolicy):
+        def read(self, source, *, base, purpose):
+            if source == STYLE:
+                return ResourceData(source, b"replacement bytes")
+            return super().read(source, base=base, purpose=purpose)
+
+    scene = build_scene(tmp_path, monkeypatch)
+    store = scene.pipeline._catalog_policy().store
+    policy = DifferentCatalogBytes(scene.catalog, RemoteResourcePolicy(), store=store)
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog, providers=scene.providers, resource_policy=policy
+    )
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert any(
+        "policy bytes differ from the verified resource" in item.summary
+        for route in result.blocked
+        for item in route.remediation
+    )
+    assert not scene.calls
+
+
+def test_ordinary_resource_availability_is_checked_without_reading(scene, tmp_path, monkeypatch):
+    manifest = CATALOG.replace('required_bindings = ["bar"]\n', "")
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+    (tmp_path / "a-template.xsl").unlink()
+    for _ in range(2):
+        result = routes(scene, profile=profile)
+        assert not any(
+            route.steps[0].transform_id.name == "bar-to-html" for route in result.available
+        )
+        blocked = next(
+            route for route in result.blocked if route.steps[0].transform_id.name == "bar-to-html"
+        )
+        assert any("local resource file is missing" in item.summary for item in blocked.remediation)
+    from pyxsd.catalog.records import ResourceRecord
+    from pyxsd.pipeline._formula_setup import _RouteInspection
+
+    inspection = _RouteInspection(scene.pipeline._catalog_policy())
+    broken = ResourceRecord(
+        "demo",
+        "broken-local",
+        "1",
+        path="nested/outside.xsd",
+        sha256="a" * 64,
+        media_type="application/xml",
+    )
+    failures = inspection.available_resources((broken,))
+    assert failures and "broken-local" in failures[0].summary
+    assert inspection.available_resources((broken,)) == failures
+
+
+def test_formula_planning_checks_runtime_shared_requirements_and_metadata(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        'requirements = ["requirement/bar-data@1"]',
+        'requirements = ["requirement/bar-data@1", "requirement/alternate-enabled@1"]',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    result = routes(scene, formula=FORMULA)
+    blocked = route_for(result, "bar-to-foo-direct")
+    with pytest.raises(RoutePlanningError, match="Configure the alternate fixture"):
+        scene.pipeline.run_route(blocked, scene.document)
+    assert not scene.calls
+
+
+def test_unavailable_provider_and_probe_errors_recheck_at_runtime(scene, monkeypatch):
+    scene.converter.available = False
+    result = routes(scene, formula=FORMULA)
+    blocked = route_for(result, "bar-to-foo-direct")
+    with pytest.raises(RoutePlanningError, match="Restore the fixture provider"):
+        scene.pipeline.run_route(blocked, scene.document)
+    scene.converter.available = True
+    scene.providers.invalidate(scene.catalog.get(ref("provider", "demo")))
+
+    def broken_probe(context):
+        raise ValueError("broken fixture probe")
+
+    monkeypatch.setattr(scene.converter, "probe", broken_probe)
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    blocked = route_for(result, "bar-to-foo-direct")
+    assert any("broken fixture probe" in item.summary for item in blocked.remediation)
+    with pytest.raises(RoutePlanningError, match="broken fixture probe"):
+        scene.pipeline.run_route(blocked, scene.document)
+    assert not scene.calls
+
+
+def test_clean_untrusted_entry_point_absence_requires_trusted(tmp_path, monkeypatch):
+    scene = build_scene(tmp_path, monkeypatch, options={"_trusted_formula_probes": False})
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog,
+        providers=ProviderRegistry(catalog=scene.catalog, entry_points=lambda: []),
+        _trusted_formula_probes=False,
+    )
+    result = routes(scene, formula=FORMULA)
+    blocked = route_for(result, "bar-to-foo-direct")
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(blocked, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert caught.value._requires_trusted
+    assert not scene.calls
+
+
+def test_wrong_catalog_formula_and_identity_errors(scene, tmp_path):
+    from pyxsd.catalog.formulas import resolve_formula
+    from pyxsd.catalog.ids import CatalogId
+
     other = Catalog.load([FileCatalogSource(tmp_path / "catalog.toml")])
-    assert other is not scene.catalog
+    foreign = resolve_formula(other, FORMULA)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.routes(scene.document, scene.target, source=scene.source, formula=foreign)
+    assert caught.value.code == "formula-selection-invalid"
+    planner = scene.pipeline._planner_required()
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.routes(scene.document, scene.target, source=scene.source, formula=foreign)
+    assert caught.value.code == "formula-selection-invalid"
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.routes(
+            scene.document, scene.target, source=scene.source, formula=ref("formula", "missing")
+        )
+    assert caught.value.code == "formula-selection-invalid"
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.routes(scene.document, scene.source, source=scene.source, formula=FORMULA)
+    assert caught.value.code == "formula-selection-invalid"
+    same = resolve_formula(scene.catalog, FORMULA)
+    assert scene.pipeline.routes(
+        scene.document, scene.target, source=scene.source, formula=same
+    ).available
+    profile = scene.pipeline._resolve_profile(scene.catalog.get(ref("profile", "bar-profile")))
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.route_identity(
+            scene.document, profile=profile, steps=(), target=scene.target, formula=foreign
+        )
+    assert caught.value.code == "route-blocked"
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.route_identity(
+            scene.document,
+            profile=profile,
+            steps=(),
+            target=scene.target,
+            formula=ref("formula", "missing"),
+        )
+    assert caught.value.code == "route-blocked"
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.route_identity(
+            scene.document,
+            profile=profile,
+            steps=(),
+            target=scene.target,
+            formula=FORMULA,
+            extension_policy=ExtensionPolicy(collections=("demo:missing@1",)),
+        )
+    assert caught.value.code == "route-blocked"
+    with pytest.raises(RoutePlanningError) as caught:
+        planner.route_identity(
+            scene.document,
+            profile=None,
+            steps=(),
+            target=scene.target,
+            extension_policy=ExtensionPolicy(collections=("demo:svg@1",)),
+        )
+    assert caught.value.code == "route-blocked"
+    route = routes(scene, formula=FORMULA).available[0]
+    step = route.steps[0]
+    missing_transform = replace(
+        step, transform_id=CatalogId.parse("catalog:demo/transform/not-present@1")
+    )
+    # Identity computation skips absent catalog transforms once the route is otherwise valid.
+    assert planner.route_identity(
+        scene.document,
+        profile=profile,
+        steps=(missing_transform,),
+        target=scene.target,
+        formula=FORMULA,
+    )
+    not_transform = replace(step, transform_id=CatalogId.parse(BAR))
+    assert planner.route_identity(
+        scene.document,
+        profile=profile,
+        steps=(not_transform,),
+        target=scene.target,
+        formula=FORMULA,
+    )
+    synthetic = SimpleNamespace(
+        id="synthetic-route",
+        resolved_uri="https://example.invalid/style.xsl",
+        content_sha256=None,
+        enabled=True,
+        provenance=SimpleNamespace(record_id=None, final_uri=None, content_sha256=None),
+    )
+    program = SimpleNamespace(validations=(), stylesheets=(synthetic,))
+    synthetic_step = replace(
+        step,
+        transform_id=CatalogId.parse("catalog:demo/transform/synthetic-route@1"),
+    )
+    assert planner.route_identity(
+        scene.document,
+        profile=profile,
+        association_program=program,
+        steps=(synthetic_step,),
+        target=scene.target,
+        formula=FORMULA,
+    )
+    assert planner._identity(
+        scene.document,
+        profile,
+        None,
+        [],
+        [],
+        scene.target,
+        formula=None,
+        extensions="extension-evidence",
+    ).startswith("route-")
+
+
+def test_formula_route_validation_and_generic_extension_errors(scene, tmp_path, monkeypatch):
+    from pyxsd import ExtensionPolicy
+    from pyxsd.pipeline.routes import RouteCandidate
+
+    result = routes(scene, formula=FORMULA)
+    selected = route_for(result, "bar-to-foo-direct")
+    with pytest.raises(ValueError, match="step_transports"):
+        replace(selected, step_transports=())
+    with pytest.raises(TypeError, match="step_transports"):
+        replace(selected, step_transports=("",))
+    plain = routes(scene)
+    assert plain.available == ()
+    with pytest.raises(ValueError, match="step_transports"):
+        RouteCandidate(selected.id, "available", selected.plan, (selected.steps[0],))
+    generic_error = scene.pipeline.routes(
+        scene.document,
+        scene.target,
+        source=scene.source,
+        extension_policy=ExtensionPolicy(collections=("demo:svg@1",)),
+    )
+    assert generic_error.available == ()
+    assert any(
+        "needs a validation profile" in item.summary
+        for route in generic_error.blocked
+        for item in route.remediation
+    )
+    manifest = CATALOG.replace('profile = "profile/bar-profile@1"\n', "")
+    manifest = manifest.replace('required_bindings = ["bar"]\n', "")
+    manifest += """
+[formulas.no-profile]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    no_profile_formula = ref("formula", "no-profile")
+    (chosen,) = [
+        route
+        for route in routes(scene, formula=no_profile_formula).available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    ]
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(
+            chosen,
+            scene.document,
+            extension_policy=ExtensionPolicy(collections=("demo:svg@1",)),
+        )
+    assert caught.value.code == "route-blocked"
+
+
+def test_select_route_reconstructs_formula_and_generic_routes(scene, tmp_path):
+    from pyxsd.pipeline.routes import RoutePreferences
+
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+    result = routes(scene, formula=FORMULA)
+    selected = route_for(result, "bar-to-foo-direct")
+    found = scene.pipeline._select_route(
+        selected.id,
+        scene.document,
+        scene.target,
+        source=scene.source,
+        profile=None,
+        association_settings=None,
+        formula=FORMULA,
+    )
+    assert found.id == selected.id
+    scanned = scene.pipeline._select_route(
+        selected.id,
+        scene.document,
+        scene.target,
+        source=scene.source,
+        profile=None,
+        association_settings=None,
+        formula=None,
+    )
+    assert scanned.id == selected.id
+    plain = routes(scene, profile=profile)
+    generic = next(
+        route for route in plain.available if route.steps[0].transform_id.name != "bar-to-html"
+    )
+    found_generic = scene.pipeline._select_route(
+        generic.id,
+        scene.document,
+        scene.target,
+        source=scene.source,
+        profile=profile,
+        association_settings=None,
+        formula=None,
+    )
+    assert found_generic.id == generic.id
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline._select_route(
+            "route-missing",
+            scene.document,
+            scene.target,
+            source=scene.source,
+            profile=profile,
+            association_settings=None,
+            formula=None,
+        )
+    assert caught.value.code == "route-unknown"
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline._select_route(
+            "formula-route-missing",
+            scene.document,
+            scene.target,
+            source=scene.source,
+            profile=None,
+            association_settings=None,
+            formula=FORMULA,
+        )
+    assert caught.value.code == "route-unknown"
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline._select_route(
+            "formula-route-missing",
+            scene.document,
+            scene.source,
+            source=scene.source,
+            profile=None,
+            association_settings=None,
+            formula=FORMULA,
+        )
+    assert caught.value.code == "route-unknown"
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline._select_route(
+            "formula-route-missing",
+            scene.document,
+            scene.target,
+            source=scene.source,
+            profile=None,
+            association_settings=None,
+            formula=None,
+        )
+    assert caught.value.code == "route-unknown"
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline._select_route(
+            "route-missing",
+            scene.document,
+            scene.target,
+            source=scene.source,
+            profile=None,
+            association_settings=None,
+            formula=FORMULA,
+        )
+    assert caught.value.code == "route-unknown"
+    assert RoutePreferences
+
+
+def test_route_entries_rejects_an_unknown_step_without_a_draft_record(scene):
+    from pyxsd.catalog.ids import CatalogId
+    from pyxsd.pipeline.routes import RoutePlanningError
+
+    result = routes(scene, formula=FORMULA)
+    selected = next(
+        route
+        for route in result.available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
+    )
+    context = scene.pipeline._contexts[selected.id]
+    unknown = replace(
+        selected.steps[0], transform_id=CatalogId.parse("catalog:demo/transform/missing-two@1")
+    )
+    altered = replace(
+        selected,
+        steps=(selected.steps[0], unknown),
+        step_transports=("in-process", "in-process"),
+    )
+    with pytest.raises(RoutePlanningError, match="missing-two"):
+        scene.pipeline._route_entries(altered, context)
+
+
+def test_presentation_rejects_invalid_formula_resource_evidence():
+    from pyxsd.pipeline.presentation import RunProvenanceDTO
+    from pyxsd.pipeline.results import RunProvenance
+
+    evidence = (("asset", ref("resource", "asset")),)
+    with pytest.raises(TypeError, match="resource ID, digest"):
+        RunProvenance("plan", (), (), (), formula_resources=evidence)
+    with pytest.raises(TypeError, match="resource ID, digest"):
+        RunProvenanceDTO("plan", formula_resources=evidence)
+    valid = (("asset", ref("resource", "asset"), "a" * 64),)
+    assert RunProvenanceDTO("plan", formula_resources=valid).formula_resources == valid
+
+
+def test_ordinary_route_on_demand_setup_and_probe_error_branch(tmp_path, monkeypatch):
+    from pyxsd.catalog import ResourceCache, VerifiedResourceStore
+
+    manifest = CATALOG.replace('required_bindings = ["bar"]\n', "")
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
     policy = CatalogResourcePolicy(
-        other, scene.remote, store=scene.store, fetch_mode=FetchMode.ON_DEMAND
+        scene.catalog, RemoteResourcePolicy(), store=store, fetch_mode=FetchMode.ON_DEMAND
     )
     pipeline = Pipeline(catalog=scene.catalog, providers=scene.providers, resource_policy=policy)
-    listing = pipeline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=REMOTE_DIRECT,
+    scene.pipeline = pipeline
+    result = pipeline.routes(scene.document, scene.target, source=scene.source, profile=profile)
+    direct = next(
+        route
+        for route in result.available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
     )
-    (blocked,) = listing.blocked
-    with pytest.raises(RoutePlanningError) as error:
-        pipeline.run_route(blocked, scene.document)
-    assert error.value.code == "route-blocked"
-    assert "belonging to the selected catalog" in error.value.remediation.summary
-    assert scene.transport.requests == []
-    assert not scene.calls
+    assert pipeline.run_route(direct, scene.document).final_document is not None
 
-
-def test_acquisition_failure_becomes_route_remediation(tmp_path, monkeypatch):
-    missing = REMOTE_URLS[str(REMOTE_NESTED_STYLE)]
-    responses = remote_responses()
-    del responses[missing]
-    scene = remote_scene(tmp_path, monkeypatch, responses=responses)
-    listing = scene.pipeline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=REMOTE_DIRECT,
+    pipeline = Pipeline(catalog=scene.catalog, providers=scene.providers, resource_policy=policy)
+    scene.pipeline = pipeline
+    result = pipeline.routes(scene.document, scene.target, source=scene.source, profile=profile)
+    direct = next(
+        route
+        for route in result.available
+        if route.steps[0].transform_id.name == "bar-to-foo-direct"
     )
-    (blocked,) = listing.blocked
-    with pytest.raises(RoutePlanningError) as error:
-        scene.pipeline.run_route(blocked, scene.document)
-    assert error.value.code == "route-blocked"
-    assert f"no fake response for {missing}" in error.value.remediation.summary
-    assert requested_resource_ids(scene.transport) == [str(REMOTE_NESTED_STYLE)]
-    assert not scene.calls
+    scene.providers.invalidate(scene.catalog.get(ref("provider", "demo")))
 
+    def broken_probe(context):
+        raise ValueError("broken ordinary probe")
 
-@pytest.mark.parametrize(
-    ("failure", "implementation", "reason"),
-    [
-        ("provider", REMOTE_DIRECT, "Restore the fixture provider."),
-        ("requirement", REMOTE_REQUIREMENT, "Configure the alternate fixture."),
-    ],
-)
-def test_execution_after_acquisition_still_gates_blocked_routes(
-    tmp_path, monkeypatch, failure, implementation, reason
-):
-    scene = remote_scene(tmp_path, monkeypatch)
-    listing = scene.pipeline.routes(
-        scene.document,
-        scene.target,
-        source=scene.source,
-        formula=REMOTE_FORMULA,
-        implementation=implementation,
-    )
-    (blocked,) = listing.blocked
-    if failure == "provider":
-        scene.converter.available = False
-    with pytest.raises(RoutePlanningError) as error:
-        scene.pipeline.run_route(blocked, scene.document)
-    assert error.value.code == "route-blocked"
-    assert reason in error.value.remediation.summary
-    assert requested_resource_ids(scene.transport) == EXPECTED_SELECTED_RESOURCES
-    assert str(REMOTE_ALTERNATIVE_STYLE) not in requested_resource_ids(scene.transport)
+    monkeypatch.setattr(scene.converter, "probe", broken_probe)
+    scene.calls.clear()
+    from pyxsd.catalog.errors import CatalogError
+    from pyxsd.pipeline import PipelineExecutionError
+
+    with pytest.raises((PipelineExecutionError, CatalogError)):
+        pipeline.run_route(direct, scene.document)
     assert not scene.calls

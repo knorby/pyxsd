@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import gettempdir
 from typing import Literal, cast
@@ -20,7 +20,18 @@ from pyxsd.associations import HintMode
 from pyxsd.associations.model import AssociationProgram, AssociationValidation, StylesheetCandidate
 from pyxsd.catalog.cache import ResourceCache
 from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, CatalogIdentityError
-from pyxsd.catalog.formulas import _profile_extensions, _target
+from pyxsd.catalog.extension_resolution import ResolvedExtensions
+from pyxsd.catalog.formulas import (
+    ResolvedFormula,
+    _extension_dependencies,
+    _extension_requirements,
+    _formula_extensions,
+    _profile_dependencies,
+    _profile_extensions,
+    _target,
+    _transform_resources,
+    resolve_formula,
+)
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
 from pyxsd.catalog.lock import _extension_text
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
@@ -31,12 +42,13 @@ from pyxsd.catalog.records import (
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
+    SchemaRecord,
     TransformRecord,
 )
 from pyxsd.catalog.resources import VerifiedResourceStore
 from pyxsd.exceptions import PyXSDError
 from pyxsd.extension_policy import _PolicyInput
-from pyxsd.pipeline._formula_setup import _formula_route_key, _FormulaChain
+from pyxsd.pipeline._formula_setup import _RouteInspection, _select_transport, route_prefix
 from pyxsd.pipeline.actions import (
     ActionAdapterRegistry,
     _DraftAdapter,
@@ -206,8 +218,9 @@ class RouteCandidate:
     ``fidelity_rank`` is the minimum step rank (lossless 4 through lossy 1;
     unspecified fidelity ranks 0). ``loss`` is the sorted union of declared
     step loss tags and ``total_cost`` the summed step costs.
-    A formula candidate records its formula and implementation IDs and
-    the transport selected by preflight, if one represents the chain.
+    A formula candidate records its formula ID. ``step_transports`` has one
+    selected-or-fallback transport per step, and ``transport`` is set only when
+    a single distinct transport represents the whole chain.
     """
 
     id: str
@@ -221,8 +234,8 @@ class RouteCandidate:
     loss: tuple[str, ...] = ()
     total_cost: int = 0
     formula_id: str | None = None
-    implementation_id: str | None = None
     transport: str | None = None
+    step_transports: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "steps", tuple(self.steps))
@@ -230,6 +243,12 @@ class RouteCandidate:
         object.__setattr__(self, "probes", tuple(self.probes))
         object.__setattr__(self, "remediation", tuple(self.remediation))
         object.__setattr__(self, "loss", tuple(self.loss))
+        transports = tuple(self.step_transports)
+        if len(transports) != len(self.steps):
+            raise ValueError("step_transports must contain one transport for each step")
+        if any(not isinstance(name, str) or not name for name in transports):
+            raise TypeError("step_transports must contain non-empty strings")
+        object.__setattr__(self, "step_transports", transports)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +297,8 @@ class _Edge:
     required_bindings: tuple[str, ...]
     required_views: tuple[str, ...]
     require_valid: bool | str
+    resources: dict[str, ResourceRecord]
+    guarantees: tuple[str, ...] = ()
     stylesheet: StylesheetCandidate | None = None
     synthetic: StylesheetCandidate | None = None
     disabled: bool = False
@@ -297,8 +318,17 @@ class _Context:
     trailing_gates: tuple[ActionSpec, ...]
     base_error: Remediation | None
     probes: dict[CatalogId, ProviderProbe]
+    snapshots: dict[
+        tuple[str, str], tuple[ProviderProbe | None, object, object, tuple[Remediation, ...]]
+    ]
     extensions: str
     extension_error: Remediation | None
+    formula: ResolvedFormula | None
+    formula_extensions: tuple[ResolvedExtensions, ...]
+    formula_issues: tuple[Remediation, ...]
+    formula_requires_trusted: bool
+    inspection: _RouteInspection
+    trusted: bool
 
 
 def _fidelity(record: TransformRecord) -> tuple[str, int]:
@@ -442,6 +472,7 @@ class RoutePlanner:
             else resource_policy
         )
         self.actions = ActionAdapterRegistry() if actions is None else actions
+        self._static_blocked: dict[str, bool] = {}
 
     def routes(
         self,
@@ -454,28 +485,43 @@ class RoutePlanner:
         association_program: AssociationProgram | None = None,
         association_settings=None,
         extension_policy: _PolicyInput = None,
+        formula=None,
+        trusted: bool = True,
     ) -> RouteSet:
         """Enumerate ranked available and blocked routes from ``source`` to ``target``.
 
         ``source`` is an explicit format selection value. ``profile`` is a
         resolved profile or profile record. An ``association_settings``
         argument without a compiled ``association_program`` is accepted only
-        with hints off.
+        with hints off. ``formula`` constrains discovery to its ports, profile,
+        bindings, guarantees, resources, and requirements without prescribing
+        transform edges. Every simple path within the search budget is
+        returned; ranking orders available and blocked candidates without
+        removing direct or indirect alternatives.
 
         :raises RoutePlanningError: The search budget was exhausted, settings
-            require a compiled association program, or a transform record is
-            invalid.
+            require a compiled association program, a formula selection does
+            not match the ports, or a transform record is invalid.
         """
         prefs = RoutePreferences() if preferences is None else preferences
         self._require_program(association_program, association_settings)
+        self._static_blocked = {}
+        source_format = _as_format(source)
+        target_format = _as_format(target)
+        resolved_formula = None
+        if formula is not None:
+            resolved_formula = self._resolve_formula(formula, source_format, target_format)
+            if profile is None:
+                profile = resolved_formula.profile
         context = self._context(
             document,
-            _as_format(source),
+            source_format,
             profile,
             association_program,
+            formula=resolved_formula,
             extension_policy=extension_policy,
+            trusted=trusted,
         )
-        target_format = _as_format(target)
         records, matches, synthetic = self._lazy(context)
         found = self._search(context, records, matches, synthetic, target_format, prefs)
         candidates = [
@@ -486,64 +532,25 @@ class RoutePlanner:
         ]
         return _ranked_routes(candidates, prefs)
 
-    def _formula_candidate(
-        self,
-        document: PipelineDocument,
-        target: FormatRef,
-        source: FormatRef,
-        profile: ResolvedProfile | None,
-        program: AssociationProgram | None,
-        chain: _FormulaChain,
-        preferences: RoutePreferences,
-        extension_error: Remediation | None,
-    ) -> RouteCandidate:
-        context = self._context(
-            document, source, profile, program, formula=chain, extension_error=extension_error
-        )
-        # Reuse associated stylesheets only to annotate steps in the authored
-        # chain; document hints cannot introduce another transform here.
-        matches, _ = self._matches(context, self._transform_records())
-        edges = tuple(
-            self._catalog_edge(step.record, matches.get(str(step.record.id)))
-            for step in chain.steps
-        )
-        required = {
-            binding
-            for owner in chain.owners
-            for binding in chain.resolved._nodes[owner].formula.required_bindings
-        }
-        candidate = self._candidate(
-            context,
-            edges,
-            target,
-            preferences,
-            "route-definition-invalid",
-            False,
-            formula=chain,
-            required_bindings=tuple(sorted(required)),
-        )
-        issues = list(candidate.remediation)
-        for identity in chain.owners:
-            node = chain.resolved._nodes[identity]
-            declared = node.formula.profile
-            if declared is None:
-                continue
-            required_profile = _target(self.catalog, declared).id
-            if (
-                context.profile is None
-                or context.profile.base_id != required_profile
-                or identity in chain.after_input
-            ):
-                issues.append(
-                    Remediation(
-                        f"{node.formula.id} requires profile {required_profile} on its input. "
-                        "Use the formula's profile or run the nested formula separately "
-                        "with its own profile."
-                    )
-                )
-        return replace(
-            candidate, status="blocked" if issues else "available", remediation=tuple(issues)
-        )
+    def _resolve_formula(self, formula, source: FormatRef, target: FormatRef) -> ResolvedFormula:
+        try:
+            if isinstance(formula, ResolvedFormula):
+                if formula._catalog is not self.catalog:
+                    raise CatalogDefinitionError("formula was resolved from another catalog")
+                resolved = formula
+            else:
+                resolved = resolve_formula(self.catalog, formula)
+            record = resolved.formula
+            source_record = _record_format(cast(FormatRecord, _target(self.catalog, record.input)))
+            target_record = _record_format(cast(FormatRecord, _target(self.catalog, record.output)))
+        except (CatalogError, KeyError) as error:
+            raise RoutePlanningError("formula-selection-invalid", str(error)) from error
+        if not _compatible(source, source_record) or not _compatible(target, target_record):
+            raise RoutePlanningError(
+                "formula-selection-invalid",
+                f"{record.id} does not connect the selected source and target formats",
+            )
+        return resolved
 
     def exact(
         self,
@@ -691,20 +698,30 @@ class RoutePlanner:
         profile,
         program: AssociationProgram | None,
         *,
-        formula: _FormulaChain | None = None,
+        formula: ResolvedFormula | None = None,
         extension_policy: _PolicyInput = None,
-        extension_error: Remediation | None = None,
+        trusted: bool = True,
     ) -> _Context:
         effective = profile
         if program is not None and program.profile is not None:
             effective = program.profile
         resolved = self._resolve_profile(effective)
         extensions = ""
-        if extension_error is None:
-            try:
-                extensions = self._extension_identity(resolved, formula, extension_policy)
-            except CatalogDefinitionError as exc:
-                extension_error = Remediation(str(exc))
+        rows: tuple[ResolvedExtensions, ...] = ()
+        extension_error: Remediation | None = None
+        try:
+            if formula is not None:
+                rows = _formula_extensions(
+                    self.catalog, formula, extension_policy, profile=resolved
+                )
+            elif resolved is not None:
+                rows = _profile_extensions(self.catalog, resolved, extension_policy)
+            elif extension_policy is not None and extension_policy != "off":
+                raise CatalogDefinitionError("extension selection needs a validation profile")
+            extensions = _extension_text(self.catalog, rows)
+        except CatalogDefinitionError as exc:
+            extension_error = Remediation(str(exc))
+            rows = ()
         profile_actions = _flatten(resolved.actions) if resolved is not None else {}
         base_nodes: dict[str, PlanNode] = {}
         bindings: dict[str, str] = {}
@@ -764,6 +781,13 @@ class RoutePlanner:
         base_nodes = {
             node_id: node for node_id, node in base_nodes.items() if not isinstance(node, SinkNode)
         }
+        inspection = _RouteInspection(self.resource_policy)
+        formula_issues: tuple[Remediation, ...] = ()
+        formula_requires_trusted = False
+        if formula is not None and extension_error is None:
+            formula_issues, formula_requires_trusted = self._formula_issues(
+                formula, rows, inspection, trusted
+            )
         return _Context(
             document,
             source,
@@ -776,18 +800,59 @@ class RoutePlanner:
             trailing_gates,
             base_error,
             {},
+            {},
             extensions,
             extension_error,
+            formula,
+            rows,
+            formula_issues,
+            formula_requires_trusted,
+            inspection,
+            trusted,
         )
+
+    def _formula_issues(
+        self,
+        formula: ResolvedFormula,
+        extensions: Sequence[ResolvedExtensions],
+        inspection: _RouteInspection,
+        trusted: bool,
+    ) -> tuple[tuple[Remediation, ...], bool]:
+        if self.resource_policy.catalog is not self.catalog:
+            return (Remediation("Use a resource policy belonging to the selected catalog."),), False
+        requirements = list(formula.requirements.values())
+        requirements.extend(_extension_requirements(self.catalog, tuple(extensions)))
+        blocked, needs_trusted = inspection.requirements(
+            requirements, formula.formula.id, trusted=trusted
+        )
+        failures = list(blocked)
+        only_trusted = needs_trusted if blocked else True
+        resources = list(formula.resources.values())
+        if formula.profile is not None:
+            for record in _profile_dependencies(self.catalog, formula.profile):
+                if isinstance(record, SchemaRecord):
+                    resources.append(cast(ResourceRecord, _target(self.catalog, record.resource)))
+        resources.extend(
+            record
+            for record in _extension_dependencies(self.catalog, tuple(extensions))
+            if isinstance(record, ResourceRecord)
+        )
+        unique_resources = list({record.id: record for record in resources}.values())
+        resource_failures = inspection.resources(unique_resources)
+        if resource_failures:
+            failures.extend(resource_failures)
+            only_trusted = False
+        unique = tuple(dict.fromkeys(failures))
+        return unique, bool(unique) and only_trusted
 
     def _extension_identity(
         self,
         profile: ResolvedProfile | None,
-        formula: _FormulaChain | None,
+        formula: ResolvedFormula | None,
         extension_policy: _PolicyInput,
     ) -> str:
         if formula is not None:
-            rows = formula.extensions
+            rows = _formula_extensions(self.catalog, formula, extension_policy, profile=profile)
         elif profile is not None:
             rows = _profile_extensions(self.catalog, profile, extension_policy)
         else:
@@ -828,10 +893,14 @@ class RoutePlanner:
         return None
 
     def _catalog_edge(
-        self, record: TransformRecord, stylesheet: StylesheetCandidate | None
+        self,
+        record: TransformRecord,
+        stylesheet: StylesheetCandidate | None,
+        named: dict[str, ResourceRecord] | None = None,
     ) -> _Edge:
         fidelity, rank = _fidelity(record)
         provider = cast(ProviderRecord, self.catalog.resolve(record.provider))
+        resources = _transform_resources(self.catalog, record, named or {})
         return _Edge(
             record.id,
             provider.id,
@@ -846,6 +915,8 @@ class RoutePlanner:
             tuple(record.required_bindings),
             _required_views(record),
             _require_valid(record),
+            resources,
+            tuple(record.guarantees),
             stylesheet=stylesheet,
             provider_record=provider,
         )
@@ -899,6 +970,8 @@ class RoutePlanner:
             (),
             (),
             True,
+            {},
+            (),
             stylesheet=candidate,
             synthetic=candidate,
             disabled=not candidate.enabled,
@@ -944,8 +1017,9 @@ class RoutePlanner:
         # plus any wanted synthetic stylesheet edges from the same program,
         # so a synthetic transform ID returned by routes() replays exactly.
         records, matches, synthetic = self._lazy(context)
+        named = dict(context.formula.resources) if context.formula is not None else {}
         catalog = [
-            self._catalog_edge(record, matches.get(str(record.id)))
+            self._catalog_edge(record, matches.get(str(record.id)), named)
             for record in records
             if str(record.id) in wanted
         ]
@@ -981,7 +1055,8 @@ class RoutePlanner:
                 return None
             edge = built.get(key)
             if edge is None:
-                edge = self._catalog_edge(item, matches.get(key))
+                named = dict(context.formula.resources) if context.formula is not None else {}
+                edge = self._catalog_edge(item, matches.get(key), named)
                 built[key] = edge
             return edge
 
@@ -1085,14 +1160,39 @@ class RoutePlanner:
             nodes[gate_id] = GateNode(gate_id, action)
         return tuple(gates.values()), tuple(gates)
 
-    def _probe(self, context: _Context, edge: _Edge) -> ProviderProbe | None:
+    def _edge_execution(self, context: _Context, edge: _Edge):
         if edge.provider_record is None:
-            return None
-        probe = context.probes.get(edge.provider_id)
-        if probe is None:
-            probe = self.providers.probe(edge.provider_id)
-            context.probes[edge.provider_id] = probe
-        return probe
+            return None, None, None, ()
+        key = (str(edge.provider_id), edge.capability)
+        cached = context.snapshots.get(key)
+        if cached is not None:
+            return cached
+        issues: list[Remediation] = []
+        probe = None
+        provider_context = None
+        adapter = None
+        try:
+            probe, provider_context, adapter = self.providers._execution_snapshot(
+                edge.provider_record, edge.capability
+            )
+        except CatalogError as error:
+            issues.append(Remediation(f"{edge.provider_id}: {error}"))
+        else:
+            if not probe.available:
+                issues.append(cast(Remediation, probe.remediation))
+            elif edge.capability not in probe.capabilities:
+                issues.append(
+                    Remediation(
+                        f"Provider {edge.provider_id} does not provide "
+                        f"{edge.capability!r}; select a provider that supports this capability.",
+                        adapter_id=str(edge.provider_id),
+                        capabilities=(edge.capability,),
+                    )
+                )
+                adapter = None
+        result = (probe, provider_context, adapter, tuple(issues))
+        context.snapshots[key] = result
+        return result
 
     def _candidate(
         self,
@@ -1102,28 +1202,30 @@ class RoutePlanner:
         preferences: RoutePreferences,
         invalid_code: str,
         target_mismatch: bool,
-        *,
-        formula: _FormulaChain | None = None,
-        required_bindings: tuple[str, ...] = (),
     ) -> RouteCandidate:
         nodes: dict[str, PlanNode] = dict(context.base_nodes)
         used = set(nodes) | {gate.id for gate in context.trailing_gates}
         steps: list[RouteStep] = []
         probes: list[ProviderProbe] = []
         seen_providers: set[CatalogId] = set()
-        step_probes: list[ProviderProbe | None] = []
         gate_nodes: list[str] = []
         gate_actions: list[str] = []
         missing_bindings: list[str] = []
         missing_views: list[str] = []
+        dynamic_remediations: list[Remediation] = []
+        step_transports: list[str] = []
+        formula = context.formula
+        skip_dynamic = context.extension_error is not None or (
+            bool(context.formula_issues) and not context.formula_requires_trusted
+        )
         source_node = "input"
         current = context.source
         for index, edge in enumerate(path):
             step_id = _unique(used, f"route.transform.{index}")
             binding_nodes: list[str] = []
             bindings = (
-                (*required_bindings, *edge.required_bindings)
-                if index == 0
+                (*formula.formula.required_bindings, *edge.required_bindings)
+                if index == 0 and formula is not None
                 else edge.required_bindings
             )
             for name in bindings:
@@ -1148,24 +1250,63 @@ class RoutePlanner:
                 context,
                 invalid_code,
                 formula_input=(
-                    index == 0
-                    and formula is not None
-                    and formula.input_profile(self.catalog) is not None
+                    index == 0 and formula is not None and formula.formula.profile is not None
                 ),
                 input_step=index == 0,
             )
             gate_nodes.extend(gates)
             gate_actions.extend(actions)
-            probe = (
-                self._probe(context, edge)
-                if (formula is None and context.extension_error is None)
-                else None
-            )
-            step_probes.append(probe)
-            if probe is not None and edge.provider_id not in seen_providers:
-                seen_providers.add(edge.provider_id)
-                probes.append(probe)
-            adapter = ProviderTransform(
+            if edge.synthetic is not None:
+                transport = "in-process"
+            else:
+                transport = edge.record.modes[0].transport if edge.record.modes else "in-process"
+            if not skip_dynamic:
+                probe, provider_context, adapter, execution_issues = self._edge_execution(
+                    context, edge
+                )
+                if probe is not None and edge.provider_id not in seen_providers:
+                    seen_providers.add(edge.provider_id)
+                    probes.append(probe)
+                dynamic_remediations.extend(execution_issues)
+                if edge.provider_record is None and edge.synthetic is not None:
+                    candidate = edge.synthetic
+                    dynamic_remediations.append(
+                        Remediation(
+                            f"no catalog provider declares capability {_XSLT_CAPABILITY!r} "
+                            f"for stylesheet candidate {candidate.id}",
+                            capabilities=(_XSLT_CAPABILITY,),
+                        )
+                    )
+                if edge.resources:
+                    if formula is None:
+                        dynamic_remediations.extend(
+                            context.inspection.available_resources(edge.resources.values())
+                        )
+                    else:
+                        dynamic_remediations.extend(
+                            context.inspection.resources(edge.resources.values())
+                        )
+                if edge.synthetic is None:
+                    available = (
+                        ((probe, provider_context, adapter),)
+                        if adapter is not None
+                        and probe is not None
+                        and provider_context is not None
+                        else ()
+                    )
+                    owner = formula.formula.id if formula is not None else edge.transform_id
+                    selected, failures, _needs_trusted = _select_transport(
+                        edge.record,
+                        available,
+                        context.inspection,
+                        owner=owner,
+                        trusted=context.trusted,
+                    )
+                    if failures:
+                        dynamic_remediations.extend(failures)
+                    transport = selected
+            step_transports.append(transport)
+            adapter_transform = ProviderTransform(
                 self.providers,
                 edge.record,
                 execution_context=ProviderExecutionContext(
@@ -1177,7 +1318,7 @@ class RoutePlanner:
             nodes[step_id] = TransformNode(
                 step_id,
                 source_node,
-                adapter,
+                adapter_transform,
                 gates=gates,
                 bindings=tuple(binding_nodes),
                 views=tuple(view_nodes),
@@ -1200,13 +1341,13 @@ class RoutePlanner:
             source_node = step_id
         plan = ProcessingPlan(_prune(nodes, source_node), source_node)
         loss = tuple(sorted({tag for step in steps for tag in step.loss}))
-        remediations: list[Remediation] = []
+        static_remediations: list[Remediation] = []
         for edge in path:
             if edge.disabled and edge.synthetic is not None:
-                remediations.append(self._disabled_remediation(edge.synthetic))
+                static_remediations.append(self._disabled_remediation(edge.synthetic))
         if target_mismatch:
             candidate = cast(StylesheetCandidate, path[-1].synthetic)
-            remediations.append(
+            static_remediations.append(
                 Remediation(
                     f"stylesheet candidate {candidate.id} produces generic application/xml, "
                     f"which does not establish target {_format_key(target)}",
@@ -1214,9 +1355,9 @@ class RoutePlanner:
                 )
             )
         if context.base_error is not None:
-            remediations.append(context.base_error)
+            static_remediations.append(context.base_error)
         if context.extension_error is not None:
-            remediations.append(context.extension_error)
+            static_remediations.append(context.extension_error)
         if missing_bindings or missing_views:
             parts = []
             if missing_bindings:
@@ -1225,42 +1366,36 @@ class RoutePlanner:
                 )
             if missing_views:
                 parts.append("missing required views: " + ", ".join(sorted(set(missing_views))))
-            remediations.append(Remediation("; ".join(parts)))
-        probed_edges = (
-            zip(path, step_probes, strict=True)
-            if formula is None and context.extension_error is None
-            else ()
-        )
-        for edge, probe in probed_edges:
-            if edge.provider_record is None:
-                candidate = cast(StylesheetCandidate, edge.synthetic)
-                remediations.append(
+            static_remediations.append(Remediation("; ".join(parts)))
+        if formula is not None:
+            if formula.profile is not None and (
+                context.profile is None or context.profile.base_id != formula.profile.id
+            ):
+                static_remediations.append(
                     Remediation(
-                        f"no catalog provider declares capability {_XSLT_CAPABILITY!r} "
-                        f"for stylesheet candidate {candidate.id}",
-                        capabilities=(_XSLT_CAPABILITY,),
+                        f"{formula.formula.id} requires profile {formula.profile.id} on its "
+                        "input. Use the formula's profile or run the formula separately with "
+                        "its own profile."
                     )
                 )
-            else:
-                available_probe = cast(ProviderProbe, probe)
-                if not available_probe.available:
-                    remediations.append(cast(Remediation, available_probe.remediation))
-                elif edge.capability not in available_probe.capabilities:
-                    remediations.append(
-                        Remediation(
-                            f"Provider {edge.provider_id} does not provide "
-                            f"{edge.capability!r}; select a provider that supports this capability.",
-                            adapter_id=str(edge.provider_id),
-                            capabilities=(edge.capability,),
-                        )
+            supplied = {tag for edge in path for tag in edge.guarantees}
+            missing_guarantees = sorted(
+                name for name in formula.formula.guarantees if name not in supplied
+            )
+            if missing_guarantees:
+                static_remediations.append(
+                    Remediation(
+                        "route does not provide required formula guarantees: "
+                        + ", ".join(missing_guarantees)
                     )
+                )
         unaccepted = sorted(set(loss) - preferences.accepted_loss)
         if unaccepted:
-            remediations.append(
+            static_remediations.append(
                 Remediation("route declares unaccepted loss: " + ", ".join(unaccepted))
             )
         if len(steps) > preferences.max_steps:
-            remediations.append(
+            static_remediations.append(
                 Remediation(
                     f"route has {len(steps)} steps, exceeding max_steps={preferences.max_steps}",
                     configuration_keys=("max_steps",),
@@ -1270,14 +1405,23 @@ class RoutePlanner:
             preferences.max_cost is not None
             and sum(step.cost for step in steps) > preferences.max_cost
         ):
-            remediations.append(
+            static_remediations.append(
                 Remediation(
                     f"route cost exceeds max_cost={preferences.max_cost}",
                     configuration_keys=("max_cost",),
                 )
             )
-        remediation = _dedupe(remediations)
-        candidate_id = self._route_id(context, path, gate_actions, target, formula=formula)
+        remediation = _dedupe(
+            [
+                *static_remediations,
+                *context.formula_issues,
+                *dynamic_remediations,
+            ]
+        )
+        candidate_id = self._route_id(context, path, gate_actions, target)
+        self._static_blocked[candidate_id] = bool(static_remediations)
+        transports = tuple(step_transports)
+        single_transport = transports[0] if transports and len(set(transports)) == 1 else None
         return RouteCandidate(
             candidate_id,
             "blocked" if remediation else "available",
@@ -1289,8 +1433,9 @@ class RoutePlanner:
             min(edge.fidelity_rank for edge in path),
             loss,
             sum(step.cost for step in steps),
-            formula_id=None if formula is None else formula.selection[0],
-            implementation_id=None if formula is None else formula.selection[1],
+            formula_id=None if formula is None else str(formula.formula.id),
+            transport=single_transport,
+            step_transports=transports,
         )
 
     @staticmethod
@@ -1312,7 +1457,7 @@ class RoutePlanner:
         steps: Sequence[RouteStep] = (),
         gate_actions: Sequence[str] = (),
         target,
-        _formula: _FormulaChain | None = None,
+        formula=None,
         extension_policy: _PolicyInput = None,
     ) -> str:
         """Recompute a route ID from its claimed identity inputs.
@@ -1324,14 +1469,32 @@ class RoutePlanner:
         order does not change the ID; inputs without a package omit that
         component. ``profile`` is a resolved profile or profile record,
         ``steps`` the ordered route steps, and ``target`` the selected format.
-        Provider availability and observed versions never enter the identity,
-        so a recomputation over the same inputs yields the planning-time ID.
-        ``extension_policy`` must match the selection used in planning.
+        ``formula`` is the optional formula selection constraining the route.
+        Provider availability, observed versions, and selected transports
+        never enter the identity, so a recomputation over the same inputs
+        yields the planning-time ID. ``extension_policy`` must match the
+        selection used in planning.
 
-        :raises RoutePlanningError: A transform record is invalid.
+        :raises RoutePlanningError: A transform record is invalid or a formula
+            selection cannot be resolved.
         :raises TypeError: ``profile`` or ``target`` has an unsupported type.
         """
         resolved = self._resolve_profile(profile)
+        resolved_formula = None
+        if formula is not None:
+            try:
+                if isinstance(formula, ResolvedFormula):
+                    if formula._catalog is not self.catalog:
+                        raise CatalogDefinitionError("formula was resolved from another catalog")
+                    resolved_formula = formula
+                else:
+                    resolved_formula = resolve_formula(self.catalog, formula)
+            except (CatalogError, KeyError) as error:
+                raise RoutePlanningError(
+                    "route-blocked",
+                    str(error),
+                    remediation=Remediation(str(error)),
+                ) from error
         transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]] = []
         for step in steps:
             synthetic = None
@@ -1349,7 +1512,7 @@ class RoutePlanner:
                     )
             transforms.append((step.transform_id, step.provider_id, synthetic))
         try:
-            extensions = self._extension_identity(resolved, _formula, extension_policy)
+            extensions = self._extension_identity(resolved, resolved_formula, extension_policy)
         except CatalogDefinitionError as error:
             raise RoutePlanningError(
                 "route-blocked",
@@ -1363,7 +1526,7 @@ class RoutePlanner:
             transforms,
             list(gate_actions),
             target,
-            formula=_formula,
+            formula=resolved_formula,
             extensions=extensions,
         )
 
@@ -1373,8 +1536,6 @@ class RoutePlanner:
         path: tuple[_Edge, ...],
         gate_actions: list[str],
         target: FormatRef,
-        *,
-        formula: _FormulaChain | None = None,
     ) -> str:
         transforms = [(edge.transform_id, edge.provider_id, edge.synthetic) for edge in path]
         return self._identity(
@@ -1384,9 +1545,63 @@ class RoutePlanner:
             transforms,
             gate_actions,
             target,
-            formula=formula,
+            formula=context.formula,
             extensions=context.extensions,
         )
+
+    def _formula_identity(
+        self,
+        formula: ResolvedFormula,
+        transforms: list[tuple[CatalogId, CatalogId, StylesheetCandidate | None]],
+    ) -> dict[str, object]:
+        formula_record = formula.formula
+        resources = sorted(
+            [
+                name,
+                str(record.id),
+                record.sha256,
+                record.archive_entry,
+                record.entry_sha256,
+            ]
+            for name, record in formula.resources.items()
+        )
+        step_resources: list[object] = []
+        for transform_id, _provider_id, synthetic in transforms:
+            if synthetic is not None:
+                continue
+            try:
+                record = self.catalog.get(transform_id)
+            except (CatalogError, KeyError):
+                continue
+            if not isinstance(record, TransformRecord):
+                continue
+            resolved_resources = _transform_resources(self.catalog, record, formula.resources)
+            step_resources.append(
+                [
+                    str(transform_id),
+                    sorted(
+                        [
+                            name,
+                            str(resource.id),
+                            resource.sha256,
+                            resource.archive_entry,
+                            resource.entry_sha256,
+                        ]
+                        for name, resource in resolved_resources.items()
+                    ),
+                ]
+            )
+        return {
+            "id": str(formula_record.id),
+            "input": str(_target(self.catalog, formula_record.input).id),
+            "output": str(_target(self.catalog, formula_record.output).id),
+            "profile": None if formula.profile is None else str(formula.profile.id),
+            "required_bindings": list(formula_record.required_bindings),
+            "guarantees": list(formula_record.guarantees),
+            "requirements": sorted(str(record.id) for record in formula.requirements.values()),
+            "resources": resources,
+            "transform_resources": step_resources,
+        }
 
     def _identity(
         self,
@@ -1397,7 +1612,7 @@ class RoutePlanner:
         gate_actions: Sequence[str],
         target,
         *,
-        formula: _FormulaChain | None = None,
+        formula: ResolvedFormula | None = None,
         extensions: str = "",
     ) -> str:
         source = document.provenance.source
@@ -1450,14 +1665,13 @@ class RoutePlanner:
                 [member.uri, member.sha256, member.media_type] for member in members
             ]
         if formula is not None:
-            payload["formula"] = formula.identity()
+            payload["formula"] = self._formula_identity(formula, transforms)
         if extensions:
             payload["extensions"] = extensions
         encoded = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8", errors="surrogatepass")
-        prefix = "route-" if formula is None else _formula_route_key(formula.root.id)
-        return f"{prefix}{hashlib.sha256(encoded).hexdigest()}"
+        return f"{route_prefix(formula is not None)}{hashlib.sha256(encoded).hexdigest()}"
 
     @staticmethod
     def _pis(document: PipelineDocument) -> list[list[str]]:

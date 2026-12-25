@@ -853,7 +853,7 @@ def test_run_route_identity_mismatches_are_refused(tmp_path, variant):
         candidate = route
     else:
         changed = document
-        candidate = replace(route, steps=())
+        candidate = replace(route, steps=(), step_transports=())
     with pytest.raises(RoutePlanningError) as caught:
         scene.pipeline.run_route(candidate, changed)
     assert caught.value.code == "route-identity-mismatch"

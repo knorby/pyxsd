@@ -175,10 +175,10 @@ class RunProvenance:
     intermediate formats from source through target, and the provider probes
     observed while planning and executing. Observed provider versions are
     diagnostics only; they never enter a catalog lock.
-    Formula routes also record the formula and implementation IDs, the
-    concrete transform IDs, verified ``(name, resource ID, digest)`` entries,
-    the selected transport when there is a single representative mode,
-    and the transport of each step in chain order.
+    Formula routes record the formula ID, the concrete discovered transform
+    IDs, verified ``(name, resource ID, digest)`` entries, the selected
+    transport when there is a single representative mode, and the transport of
+    each step in chain order.
     """
 
     plan_identity: str
@@ -189,7 +189,6 @@ class RunProvenance:
     intermediate_formats: tuple[FormatRef, ...] = ()
     provider_probes: tuple[_provider_base.ProviderProbe, ...] = ()
     formula_id: str | None = None
-    implementation_id: str | None = None
     transform_ids: tuple[str, ...] = ()
     formula_resources: tuple[tuple[str, str, str], ...] = ()
     transport: str | None = None
@@ -204,7 +203,7 @@ class RunProvenance:
             object.__setattr__(self, "route_id", _name(self.route_id, "route_id"))
         object.__setattr__(self, "intermediate_formats", _formats(self.intermediate_formats))
         object.__setattr__(self, "provider_probes", _probes(self.provider_probes))
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, _name(value, name))

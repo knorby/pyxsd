@@ -32,7 +32,7 @@ from pyxsd.catalog.records import (
     TransformRecord,
 )
 from pyxsd.catalog.registry import Catalog
-from pyxsd.extension_policy import _PolicyInput
+from pyxsd.extension_policy import _OFF, _PolicyInput
 
 __all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
 
@@ -187,14 +187,25 @@ def _transform_resources(
     Declared ``resources`` entries are resolved first, then only typed catalog
     resource references in settings: the ``stylesheet`` setting, and any
     string setting that names a resource record. Other settings are left to
-    the provider. Nothing is read.
+    the provider. Nothing is read. A transform resource or setting may name
+    the same resource as a pinned input, but rebinding that name to another
+    resource, or a setting that disagrees with a declared transform resource,
+    is a definition error.
 
-    :raises CatalogDefinitionError: A resource setting names a record of
-        another kind, or disagrees with a pinned input of the same name.
+    :raises CatalogDefinitionError: A resource setting or declaration names a
+        record of another kind, or two sources disagree about one name.
     """
     resources = dict(named)
+    declared: dict[str, ResourceRecord] = {}
     for name, ref in record.resources.items():
-        resources[name] = cast(ResourceRecord, _target(catalog, ref))
+        target = cast(ResourceRecord, _target(catalog, ref))
+        if name in named and named[name].id != target.id:
+            raise CatalogDefinitionError(
+                f"{record.id} resource {target.id} conflicts with formula input "
+                f"{name!r} pinned to {named[name].id}"
+            )
+        resources[name] = target
+        declared[name] = target
     for name, value in record.settings.items():
         if not isinstance(value, str):
             continue
@@ -205,15 +216,21 @@ def _transform_resources(
         ):
             continue
         ref = CatalogRef.parse(value, record.namespace)
-        target = _target(catalog, ref)
-        if not isinstance(target, ResourceRecord):
+        setting_target = _target(catalog, ref)
+        if not isinstance(setting_target, ResourceRecord):
             raise CatalogDefinitionError(f"{record.id} setting {name!r} must name a resource")
-        if name in named and named[name].id != target.id:
+        if name in named and named[name].id != setting_target.id:
             raise CatalogDefinitionError(
-                f"{record.id} setting {target.id} conflicts with formula input "
+                f"{record.id} setting {setting_target.id} conflicts with formula input "
                 f"{name!r} pinned to {named[name].id}"
             )
-        resources[name] = target
+        pinned = declared.get(name)
+        if pinned is not None and pinned.id != setting_target.id:
+            raise CatalogDefinitionError(
+                f"{record.id} setting {setting_target.id} conflicts with transform resource "
+                f"{name!r} pinned to {pinned.id}"
+            )
+        resources[name] = setting_target
     return resources
 
 
@@ -301,10 +318,6 @@ def _profile_extensions(
         raise CatalogDefinitionError(
             f"extension selection has no matching validation action for {', '.join(sorted(unmatched))}"
         )
-    if declared and not actions:
-        raise CatalogDefinitionError(
-            f"extension selection for {record.id} has no validation action"
-        )
     for action, target, binding, candidates, available, matches in resolved_actions:
         scope = ExtensionScope(ref, action.id, path)
         policy = request
@@ -353,11 +366,29 @@ def _formula_extensions(
     catalog: Catalog,
     resolved: ResolvedFormula,
     extension_policy: _PolicyInput,
+    *,
+    profile: ProfileRecord | ResolvedProfile | None = None,
 ) -> tuple[ResolvedExtensions, ...]:
-    """Resolve the formula profile's extension selections when it declares one."""
+    """Resolve the formula profile's extension selections when it declares one.
+
+    ``profile`` supplies a caller-overridden or effective profile. It replaces
+    the declared profile only when both identify the same base profile; a
+    formula without a declared profile borrows the caller profile, while an
+    active selection without any profile is invalid.
+    """
     if resolved.profile is None:
+        if profile is not None:
+            return _profile_extensions(catalog, profile, extension_policy)
+        if extension_policy is not None and _policy(extension_policy) != _OFF:
+            raise CatalogDefinitionError("extension selection needs a validation profile")
         return ()
-    return _profile_extensions(catalog, resolved.profile, extension_policy)
+    declared = resolved.profile
+    if isinstance(profile, ResolvedProfile):
+        if profile.base_id == declared.id:
+            return _profile_extensions(catalog, profile, extension_policy)
+    elif profile is not None and profile.id == declared.id:
+        return _profile_extensions(catalog, profile, extension_policy)
+    return _profile_extensions(catalog, declared, extension_policy)
 
 
 def _extension_requirements(

@@ -384,6 +384,7 @@ def _route(
         fidelity_rank=3,
         loss=("style",),
         total_cost=2,
+        step_transports=("in-process",),
     )
 
 

@@ -833,17 +833,20 @@ class RouteDTO:
     loss: tuple[str, ...] = ()
     total_cost: int = 0
     formula_id: str | None = None
-    implementation_id: str | None = None
     transport: str | None = None
+    step_transports: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("id", "status", "plan_identity", "plan_terminal"):
             object.__setattr__(self, name, _identity_text(getattr(self, name), name))
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             object.__setattr__(
                 self, name, _identity_text(getattr(self, name), name, allow_none=True)
             )
         object.__setattr__(self, "steps", _nested_tuple(self.steps, "steps", RouteStepDTO))
+        object.__setattr__(
+            self, "step_transports", _str_tuple(self.step_transports, "step_transports")
+        )
         object.__setattr__(self, "gates", _str_tuple(self.gates, "gates"))
         object.__setattr__(self, "probes", _nested_tuple(self.probes, "probes", ProviderProbeDTO))
         object.__setattr__(
@@ -1297,7 +1300,6 @@ class RunProvenanceDTO:
     intermediate_formats: tuple[FormatDTO, ...] = ()
     provider_probes: tuple[ProviderProbeDTO, ...] = ()
     formula_id: str | None = None
-    implementation_id: str | None = None
     transform_ids: tuple[str, ...] = ()
     formula_resources: tuple[tuple[str, str, str], ...] = ()
     total_formula_resources: int = 0
@@ -1329,7 +1331,7 @@ class RunProvenanceDTO:
             "provider_probes",
             _nested_tuple(self.provider_probes, "provider_probes", ProviderProbeDTO),
         )
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             object.__setattr__(
                 self, name, _identity_text(getattr(self, name), name, allow_none=True)
             )
@@ -2012,8 +2014,8 @@ def _route_dto(route: RouteCandidate) -> RouteDTO:
         loss=tuple(route.loss),
         total_cost=route.total_cost,
         formula_id=route.formula_id,
-        implementation_id=route.implementation_id,
         transport=route.transport,
+        step_transports=tuple(route.step_transports),
     )
 
 
@@ -2321,7 +2323,6 @@ def _provenance_dto(provenance: RunProvenance, limits: SurfaceLimits) -> RunProv
         intermediate_formats=tuple(_format_dto(item) for item in provenance.intermediate_formats),
         provider_probes=tuple(_probe_dto(item) for item in provenance.provider_probes),
         formula_id=provenance.formula_id,
-        implementation_id=provenance.implementation_id,
         transform_ids=provenance.transform_ids,
         formula_resources=resources,
         total_formula_resources=total_resources,
