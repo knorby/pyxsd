@@ -22,6 +22,8 @@ from pyxsd.catalog import (
     FileCatalogSource,
     ManifestReader,
     PackageCatalogSource,
+    ResourceCache,
+    ResourceLimits,
     ResourceUnavailable,
     ResourceVerificationError,
     SchemaAcquisition,
@@ -29,6 +31,7 @@ from pyxsd.catalog import (
     SchemaRecord,
     SchemaResolver,
     SchemaSource,
+    VerifiedResourceStore,
 )
 from pyxsd.extension_policy import ExtensionPolicy
 from pyxsd.remote import RemoteResourcePolicy
@@ -368,6 +371,37 @@ def test_binding_selection_validation_and_compile_mode(tmp_path, monkeypatch):
     assert SchemaBinding().to_policy() == ParseModes.NAMESPACED
 
 
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    [
+        ("strict", ParseModes.STRICT),
+        ("lax", ParseModes.LAX),
+        ("namespaced", ParseModes.NAMESPACED),
+        ("lax-namespaced", ParseModes.LAX_NAMESPACED),
+    ],
+)
+def test_binding_supports_all_presets_and_override_fields(preset, expected):
+    assert SchemaBinding(preset).to_policy() == expected
+    overrides = {
+        "invalid_value": "raw",
+        "unresolved_type": "generic",
+        "undeclared_content": "generic",
+        "whitespace": "compat",
+        "namespaces": "legacy",
+        "facets": "off",
+    }
+    policy = SchemaBinding(preset, overrides).to_policy()
+    assert policy == expected.replace(**overrides)
+    assert (
+        policy.invalid_value,
+        policy.unresolved_type,
+        policy.undeclared_content,
+        policy.whitespace,
+        policy.namespaces,
+        policy.facets,
+    ) == ("raw", "generic", "generic", "compat", "legacy", "off")
+
+
 def test_acquisition_validation_reports_exact_pointers():
     resources = resource_block("entry", path="entry.xsd", content=ENTRY_XSD)
     bad_cases = [
@@ -574,6 +608,8 @@ def test_compile_rejects_deferred_declared_extensions(tmp_path, monkeypatch):
     ).encode()
     catalog, _ = package_catalog(tmp_path, monkeypatch, manifest, embedded_files())
     source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    grammar_only = source.compile()
+    assert not grammar_only.parse(StringIO(VALID_XML)).report.has_errors
     with pytest.raises(CatalogDefinitionError, match="declared"):
         source.compile(extensions="declared")
 
@@ -659,6 +695,55 @@ def test_local_relative_dependency_must_be_declared_in_closure(tmp_path, monkeyp
         source.compile()
 
 
+def test_local_relative_parent_escape_is_rejected(tmp_path):
+    schemas = tmp_path / "schemas"
+    schemas.mkdir()
+    outside = ENTRY_XSD.replace(b"imported.xsd", b"../outside.xsd")
+    (schemas / "entry.xsd").write_bytes(outside)
+    manifest = schemas / "catalog.toml"
+    manifest.write_bytes(
+        (
+            HEADER + resource_block("entry", path="entry.xsd", content=outside) + schema_block()
+        ).encode()
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    with pytest.raises(CatalogDefinitionError, match=r"closure|declared|escape"):
+        source.compile()
+
+
+def test_catalog_id_import_outside_closure_is_rejected(tmp_path, monkeypatch):
+    catalog_id_xsd = ENTRY_XSD.replace(
+        b'schemaLocation="imported.xsd"',
+        b'schemaLocation="catalog:demo/resource/imported@1"',
+    )
+    files = {
+        "assets/entry.xsd": catalog_id_xsd,
+        "assets/imported.xsd": IMPORTED_XSD,
+    }
+    manifest = (
+        HEADER
+        + resource_block("entry", path="assets/entry.xsd", content=catalog_id_xsd)
+        + resource_block("imported", path="assets/imported.xsd", content=IMPORTED_XSD)
+        + schema_block()
+    ).encode()
+    catalog, _ = package_catalog(tmp_path, monkeypatch, manifest, files)
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    with pytest.raises(CatalogDefinitionError, match=r"closure|declared"):
+        source.compile()
+
+    manifest_with_closure = (
+        HEADER
+        + resource_block("entry", path="assets/entry.xsd", content=catalog_id_xsd)
+        + resource_block("imported", path="assets/imported.xsd", content=IMPORTED_XSD)
+        + schema_block(closure='["resource/entry@1", "resource/imported@1"]')
+    ).encode()
+    catalog, _ = package_catalog(tmp_path, monkeypatch, manifest_with_closure, files)
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache2")
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+
+
 def test_remote_relative_import_compiles_offline_from_cached_closure(tmp_path):
     imported_url = f"{ORIGIN}/schema/imported.xsd"
     manifest = tmp_path / "catalog.toml"
@@ -713,6 +798,58 @@ def test_remote_relative_dependency_must_be_declared_in_closure(tmp_path):
         source.compile()
 
 
+def test_closure_local_url_lookup_prefers_closure_record(tmp_path):
+    imported_url = f"{ORIGIN}/schema/imported.xsd"
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_bytes(
+        (
+            HEADER
+            + resource_block("entry", url=ROOT_URL, content=ENTRY_XSD)
+            + resource_block("aaa", url=imported_url, content=IMPORTED_XSD)
+            + resource_block("imported", url=imported_url, content=IMPORTED_XSD)
+            + schema_block(
+                closure='["resource/entry@1", "resource/imported@1"]',
+                acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }',
+            )
+        ).encode()
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport(
+        {
+            ROOT_URL: response(ROOT_URL, ENTRY_XSD),
+            imported_url: response(imported_url, IMPORTED_XSD),
+        }
+    )
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert transport.requests == [ROOT_URL, imported_url]
+
+
+def test_remote_unknown_relative_dependency_is_unavailable_offline(tmp_path):
+    missing_xsd = ENTRY_XSD.replace(b"imported.xsd", b"missing.xsd")
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_bytes(
+        (
+            HEADER
+            + resource_block("entry", url=ROOT_URL, content=missing_xsd)
+            + schema_block(
+                acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }'
+            )
+        ).encode()
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, missing_xsd)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    with pytest.raises(ResourceUnavailable):
+        source.compile()
+    assert transport.requests == [ROOT_URL]
+
+
 def test_remote_without_host_policy_uses_declared_limits_and_ipv6_origin(tmp_path):
     url = "https://[::1]:8443/schema.xsd"
     manifest = tmp_path / "catalog.toml"
@@ -754,6 +891,72 @@ def test_remote_closure_requires_complete_acquisition_declaration(tmp_path, acqu
         source.fetch()
     assert caught.value.remediation is not None
     assert caught.value.remediation.configuration_keys == keys
+
+
+def test_mixed_remote_and_package_closure_keeps_local_capacity(tmp_path, monkeypatch):
+    padding = b"<!--" + b"x" * 512 + b"-->"
+    entry_xsd = ENTRY_XSD.replace(b"</xs:schema>", padding + b"</xs:schema>")
+    imported_xsd = IMPORTED_XSD.replace(b"</xs:schema>", padding + b"</xs:schema>")
+    max_response = len(SIMPLE_XSD)
+    manifest = (
+        HEADER
+        + resource_block("entry", path="assets/entry.xsd", content=entry_xsd)
+        + resource_block("imported", path="assets/imported.xsd", content=imported_xsd)
+        + resource_block("remote", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(
+            closure='["resource/entry@1", "resource/imported@1", "resource/remote@1"]',
+            acquisition=f'{{ origins = ["https://a.example"], max_response_bytes = {max_response} }}',
+        )
+    ).encode()
+    files = {
+        "assets/entry.xsd": entry_xsd,
+        "assets/imported.xsd": imported_xsd,
+    }
+    catalog, _ = package_catalog(tmp_path, monkeypatch, manifest, files)
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    views = source.fetch()
+    assert [str(view.record_id) for view in views] == [
+        ENTRY_RESOURCE,
+        IMPORTED_RESOURCE,
+        "catalog:demo/resource/remote@1",
+    ]
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert transport.requests == [ROOT_URL]
+
+
+def test_mixed_remote_and_local_closure_keeps_local_capacity(tmp_path):
+    padding = b"<!--" + b"x" * 512 + b"-->"
+    entry_xsd = ENTRY_XSD.replace(b"</xs:schema>", padding + b"</xs:schema>")
+    imported_xsd = IMPORTED_XSD.replace(b"</xs:schema>", padding + b"</xs:schema>")
+    schemas = tmp_path / "schemas"
+    schemas.mkdir()
+    (schemas / "entry.xsd").write_bytes(entry_xsd)
+    (schemas / "imported.xsd").write_bytes(imported_xsd)
+    max_response = len(SIMPLE_XSD)
+    manifest = schemas / "catalog.toml"
+    manifest.write_bytes(
+        (
+            HEADER
+            + resource_block("entry", path="entry.xsd", content=entry_xsd)
+            + resource_block("imported", path="imported.xsd", content=imported_xsd)
+            + resource_block("remote", url=ROOT_URL, content=SIMPLE_XSD)
+            + schema_block(
+                closure='["resource/entry@1", "resource/imported@1", "resource/remote@1"]',
+                acquisition=f'{{ origins = ["https://a.example"], max_response_bytes = {max_response} }}',
+            )
+        ).encode()
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", remote_policy=host)
+    source.fetch()
+    schema = source.compile()
+    assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+    assert transport.requests == [ROOT_URL]
 
 
 def test_schema_source_direct_construction_is_rejected():
@@ -802,6 +1005,47 @@ def test_missing_offline_remote_bytes_never_use_network(tmp_path):
     assert not fresh_schema.parse(StringIO("<root>ok</root>")).report.has_errors
 
 
+def test_offline_compile_uses_cached_remote_bytes_without_acquisition(tmp_path):
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_bytes(
+        (
+            HEADER
+            + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD)
+            + schema_block(namespaces='["urn:demo"]')
+        ).encode()
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    cache = tmp_path / "cache"
+    store = VerifiedResourceStore(ResourceCache(cache), ResourceLimits())
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    host = RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN])
+    catalog.fetch([ENTRY_RESOURCE], store, host)
+    assert transport.requests == [ROOT_URL]
+
+    source = catalog.schema_source(SCHEMA_ID, cache_root=cache)
+    schema = source.compile()
+    assert transport.requests == [ROOT_URL]
+    assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
+
+    hosted_source = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=host)
+    hosted_schema = hosted_source.compile()
+    assert transport.requests == [ROOT_URL]
+    assert not hosted_schema.parse(StringIO("<root>ok</root>")).report.has_errors
+
+    missing_transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    missing_host = RemoteResourcePolicy(
+        transport=missing_transport, resolver=Resolver(), allowed_origins=[ORIGIN]
+    )
+    missing_source = catalog.schema_source(
+        SCHEMA_ID,
+        cache_root=tmp_path / "empty-cache",
+        remote_policy=missing_host,
+    )
+    with pytest.raises(ResourceUnavailable):
+        missing_source.compile()
+    assert missing_transport.requests == []
+
+
 def test_remote_origin_restrictions_and_host_intersection(tmp_path):
     def build(catalog_path: Path, acquisition: str | None, url: str = ROOT_URL) -> Catalog:
         schema_text = (
@@ -836,6 +1080,17 @@ def test_remote_origin_restrictions_and_host_intersection(tmp_path):
     with pytest.raises(CatalogDefinitionError, match=r"origin|policy"):
         source.fetch()
     assert transport.requests == []
+
+    catalog = build(
+        tmp_path / "empty-host.toml",
+        '{ origins = ["https://a.example"], max_response_bytes = 1024 }',
+    )
+    empty_transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    empty_host = RemoteResourcePolicy(transport=empty_transport, resolver=Resolver())
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "c2b", remote_policy=empty_host)
+    with pytest.raises(CatalogDefinitionError, match=r"origin|policy"):
+        source.fetch()
+    assert empty_transport.requests == []
 
     catalog = build(tmp_path / "missing-acquisition.toml", None)
     empty_transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})

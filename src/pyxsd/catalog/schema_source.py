@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
+from xml.etree.ElementTree import Element
 
 from pyxsd.binding import ParseModes
 from pyxsd.catalog.cache import ResourceCache, ResourceLimits, resolve_cache_root
@@ -35,6 +36,7 @@ from pyxsd.catalog.resources import (
 from pyxsd.catalog.settings import FetchMode
 from pyxsd.extension_policy import ExtensionPolicy
 from pyxsd.extensions import Extensions
+from pyxsd.namespaces import NamespaceContext
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
@@ -111,7 +113,9 @@ class SchemaSource:
         require declared acquisition origins and a response-byte limit; a
         caller-supplied remote policy narrows those origins and limits further.
         Cached verified resources are reused unless *refresh* requests retrieval
-        again. This is the only method on a source that permits network access.
+        again. Explicit calls to this method and ``compile(allow_network=True)``
+        (which fetches first) are the only source operations that may use the
+        network.
 
         :raises TypeError: *refresh* is not an exact bool.
         :raises CatalogDefinitionError: A remote origin is not declared or is
@@ -123,7 +127,7 @@ class SchemaSource:
         if type(refresh) is not bool:
             raise TypeError("refresh must be a bool")
         closure = self.closure
-        effective, limits = self._effective_remote_policy(closure)
+        effective, limits = self._effective_remote_policy(closure, require_acquisition=True)
         store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
         policy = CatalogResourcePolicy(
             self._catalog,
@@ -202,7 +206,7 @@ class SchemaSource:
         if allow_network:
             self.fetch()
         closure = self.closure
-        effective, limits = self._effective_remote_policy(closure)
+        effective, limits = self._effective_remote_policy(closure, require_acquisition=False)
         store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
         entry = cast(ResourceRecord, self._catalog.resolve(record.resource))
         policy = _SchemaResourcePolicy(
@@ -222,67 +226,87 @@ class SchemaSource:
         )
 
     def _effective_remote_policy(
-        self, closure: tuple[ResourceRecord, ...]
+        self,
+        closure: tuple[ResourceRecord, ...],
+        *,
+        require_acquisition: bool,
     ) -> tuple[RemoteResourcePolicy, ResourceLimits]:
         remote_records = [record for record in closure if record.url is not None]
         if not remote_records:
             return RemoteResourcePolicy(), ResourceLimits()
         acquisition = self._record.acquisition
-        missing = []
-        if acquisition is None:
-            missing.append(("acquisition", "acquisition"))
-        else:
-            if not acquisition.origins:
-                missing.append(("acquisition.origins", "acquisition origins"))
-            if acquisition.max_response_bytes is None:
-                missing.append(("acquisition.max_response_bytes", "max_response_bytes"))
-        if missing:
-            keys = tuple(key for key, _ in missing)
-            labels = ", ".join(label for _, label in missing)
-            message = (
-                f"schema {self._record.id} has a remote closure but no declared {labels}; "
-                "declare acquisition origins and max_response_bytes in the manifest"
-            )
-            raise ResourceUnavailable(
-                message,
-                remediation=Remediation(message, configuration_keys=keys),
-            )
-        assert acquisition is not None and acquisition.max_response_bytes is not None
-        declared = {_origin_key(origin) for origin in acquisition.origins}
+        if require_acquisition:
+            missing = []
+            if acquisition is None:
+                missing.append(("acquisition", "acquisition"))
+            else:
+                if not acquisition.origins:
+                    missing.append(("acquisition.origins", "acquisition origins"))
+                if acquisition.max_response_bytes is None:
+                    missing.append(("acquisition.max_response_bytes", "max_response_bytes"))
+            if missing:
+                keys = tuple(key for key, _ in missing)
+                labels = ", ".join(label for _, label in missing)
+                message = (
+                    f"schema {self._record.id} has a remote closure but no declared "
+                    f"{labels}; declare acquisition origins and max_response_bytes "
+                    "in the manifest"
+                )
+                raise ResourceUnavailable(
+                    message,
+                    remediation=Remediation(message, configuration_keys=keys),
+                )
+        declared = (
+            {_origin_key(origin) for origin in acquisition.origins}
+            if acquisition is not None and acquisition.origins
+            else None
+        )
         host = self._remote_policy
-        host_origins = host.allowed_origins if host is not None else None
+        host_origins = host.allowed_origins if host is not None else frozenset()
         for record in remote_records:
             assert record.url is not None
             origin = _origin_key(record.url)
-            if origin not in declared:
+            if declared is not None and origin not in declared:
                 raise CatalogDefinitionError(
                     f"resource {record.id} origin {_origin_text(origin)} is not allowed "
                     f"by schema {self._record.id} acquisition origins",
                     path=("acquisition", "origins"),
                 )
-            if host_origins and origin not in host_origins:
+            if host is not None and origin not in host_origins:
                 raise CatalogDefinitionError(
                     f"resource {record.id} origin {_origin_text(origin)} is narrowed away "
                     f"by the host remote_policy for schema {self._record.id}",
                     path=("acquisition", "origins"),
                 )
-        response_limit = acquisition.max_response_bytes
+        declared_max = acquisition.max_response_bytes if acquisition is not None else None
         if host is None:
-            effective_allowed = sorted(_origin_text(origin) for origin in declared)
-            default_limits = RemoteLimits()
-            limits = replace(
-                default_limits,
-                response_bytes=response_limit,
-                closure_bytes=max(default_limits.closure_bytes, response_limit),
+            effective_allowed = (
+                sorted(_origin_text(origin) for origin in declared) if declared is not None else []
             )
+            default_limits = RemoteLimits()
+            if declared_max is not None:
+                limits = replace(
+                    default_limits,
+                    response_bytes=declared_max,
+                    closure_bytes=max(default_limits.closure_bytes, declared_max),
+                )
+            else:
+                limits = default_limits
             effective = RemoteResourcePolicy(
                 allowed_origins=effective_allowed,
                 limits=limits,
             )
+            response_limit = declared_max
         else:
-            response_limit = min(host.limits.response_bytes, response_limit)
-            limits = replace(host.limits, response_bytes=response_limit)
-            intersection = declared & host.allowed_origins
+            if declared_max is not None:
+                response_limit = min(host.limits.response_bytes, declared_max)
+                limits = replace(host.limits, response_bytes=response_limit)
+            else:
+                response_limit = host.limits.response_bytes
+                limits = host.limits
+            intersection = (
+                host.allowed_origins if declared is None else declared & host.allowed_origins
+            )
             allowed = sorted(_origin_text(origin) for origin in intersection)
             effective = copy.copy(host)
             RemoteResourcePolicy.__init__(
@@ -295,12 +319,15 @@ class SchemaSource:
                 transport=host._transport,
                 resolver=host._resolver,
             )
+        default_source_limit = ResourceLimits().source_bytes
+        local_size = max(
+            (record.byte_size or 0 for record in closure if record.url is None),
+            default=0,
+        )
         source_bytes = max(
-            response_limit,
-            max(
-                (record.byte_size or 0 for record in closure if record.url is None),
-                default=0,
-            ),
+            default_source_limit,
+            local_size,
+            response_limit if response_limit is not None else 0,
         )
         return effective, ResourceLimits(source_bytes=source_bytes)
 
@@ -350,7 +377,9 @@ class _SchemaResourcePolicy(CatalogResourcePolicy):
 
     _package_records: dict[str, ResourceRecord]
     _local_records: dict[str, ResourceRecord]
+    _closure_records: tuple[ResourceRecord, ...]
     _closure_ids: frozenset[str]
+    _local_parse_policy: RemoteResourcePolicy
     _schema_id: object
 
     def __init__(
@@ -380,17 +409,46 @@ class _SchemaResourcePolicy(CatalogResourcePolicy):
             local_records[store.local_path(record, provenance=record.provenance)] = record
         object.__setattr__(self, "_package_records", package_records)
         object.__setattr__(self, "_local_records", local_records)
+        object.__setattr__(self, "_closure_records", closure)
         object.__setattr__(self, "_closure_ids", frozenset(str(record.id) for record in closure))
+        local_capacity = ResourceLimits().source_bytes
+        local_limits = replace(
+            policy.limits,
+            response_bytes=max(policy.limits.response_bytes, local_capacity),
+            closure_bytes=max(policy.limits.closure_bytes, local_capacity),
+        )
+        object.__setattr__(
+            self,
+            "_local_parse_policy",
+            RemoteResourcePolicy(limits=local_limits),
+        )
         object.__setattr__(self, "_schema_id", schema_id)
 
     def _declared_record(self, location: str) -> ResourceRecord | None:
-        record = super()._declared_record(location)
-        if record is not None and str(record.id) not in self._closure_ids:
+        matches = [record for record in self._closure_records if record.url == location]
+        if matches:
+            return min(matches, key=lambda record: str(record.id))
+        candidate = super()._declared_record(location)
+        if candidate is not None:
             raise CatalogDefinitionError(
-                f"resource {record.id} at {location} is not declared in schema "
+                f"resource {candidate.id} at {location} is not declared in schema "
                 f"{self._schema_id} closure"
             )
+        return None
+
+    def _source_record(self, source: str) -> ResourceRecord | None:
+        record = super()._source_record(source)
+        if record is not None and str(record.id) not in self._closure_ids:
+            raise CatalogDefinitionError(
+                f"resource {record.id} is not declared in schema {self._schema_id} closure"
+            )
         return record
+
+    def parse(self, data: ResourceData, context: NamespaceContext) -> Element:
+        source_id = data.source_id
+        if source_id.startswith("package:") or classify_resource(source_id).kind == "local":
+            return self._local_parse_policy.parse(data, context)
+        return super().parse(data, context)
 
     def read(self, source: str, *, base: str | None, purpose: ResourcePurpose) -> ResourceData:
         if base is not None:
