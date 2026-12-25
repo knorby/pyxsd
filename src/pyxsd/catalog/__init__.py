@@ -2,7 +2,8 @@
 
 A version-1 catalog manifest declares catalog records in declarative TOML and
 requires a clean package-relative logical ``manifest_id``. :func:`resolve_formula`
-checks every implementation chain of one formula without probing any tool.
+resolves one formula's ports, profile, resources, and requirements without
+probing any tool.
 Explicit sources are the default; installed entry points are enumerated only
 by :meth:`Catalog.discover`. Resolution is deterministic: canonical records
 are indexed before named overrides and aliases, so source enumeration order
@@ -75,8 +76,6 @@ __all__ = [
     "FormatRecord",
     "FormulaPreflight",
     "FormulaRecord",
-    "ImplementationMode",
-    "ImplementationRecord",
     "LayeredSettings",
     "LockChange",
     "LockUpdate",
@@ -120,6 +119,7 @@ __all__ = [
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "TransformMode",
     "TransformRecord",
     "UnsupportedCatalogEntry",
     "VerifiedGrammar",
@@ -210,8 +210,6 @@ if TYPE_CHECKING:
         CatalogRecord,
         FormatRecord,
         FormulaRecord,
-        ImplementationMode,
-        ImplementationRecord,
         ManifestProvenance,
         NativeScalar,
         NativeValue,
@@ -221,6 +219,7 @@ if TYPE_CHECKING:
         RequirementRecord,
         ResourceRecord,
         SchemaRecord,
+        TransformMode,
         TransformRecord,
         validate_archive_entry,
     )
@@ -375,8 +374,6 @@ def __getattr__(name: str) -> Any:
         "CatalogRecord",
         "FormatRecord",
         "FormulaRecord",
-        "ImplementationMode",
-        "ImplementationRecord",
         "ManifestProvenance",
         "NativeScalar",
         "NativeValue",
@@ -386,6 +383,7 @@ def __getattr__(name: str) -> Any:
         "RequirementRecord",
         "ResourceRecord",
         "SchemaRecord",
+        "TransformMode",
         "TransformRecord",
         "validate_archive_entry",
     ):

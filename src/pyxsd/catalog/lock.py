@@ -34,7 +34,6 @@ from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
     CatalogRecord,
     FormulaRecord,
-    ImplementationRecord,
     ManifestProvenance,
     ProfileRecord,
     ResourceRecord,
@@ -53,11 +52,11 @@ __all__ = ["CatalogLock", "LockChange", "LockUpdate", "LockedResolution", "selec
 
 _PLANE = "pyxsd.catalog"
 _VERSION = 1
-# Written only when a formula or implementation selection is recorded.
+# Written only when a formula selection is recorded.
 _FORMULA_VERSION = 2
 _EXTENSION_VERSION = 3
 _TOP_KEYS = ("aliases", "lock_version", "manifests", "overlay", "plane", "profile", "resources")
-_FORMULA_KEYS = ("formula", "implementation", "records", "resource_refs", "steps")
+_FORMULA_KEYS = ("formula", "records", "resource_refs")
 _V2_KEYS = (*_TOP_KEYS, *_FORMULA_KEYS)
 _EXTENSION_KEYS = (
     "target",
@@ -90,8 +89,7 @@ _Leaf = str | int | None
 _Origins = tuple[tuple[str, ...], ...]
 _ProfileSelection = str | CatalogRef | CatalogId | ProfileRecord
 _Selection = _ProfileSelection | FormulaRecord
-_ImplementationSelection = str | CatalogRef | CatalogId | ImplementationRecord
-_SELECTION_RECORDS = (ProfileRecord, FormulaRecord, ImplementationRecord)
+_SELECTION_RECORDS = (ProfileRecord, FormulaRecord)
 _T = TypeVar("_T")
 
 
@@ -126,11 +124,10 @@ class _Resource(NamedTuple):
 
 
 class _Target(NamedTuple):
-    """A resolved lock selection: a profile, or a formula with an implementation."""
+    """A resolved lock selection: a profile or a formula."""
 
     profile: ProfileRecord | None
     formula: ResolvedFormula | None
-    implementation: ImplementationRecord | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,12 +149,11 @@ class LockChange:
 class LockedResolution:
     """The selection, applied overlay, aliases and resources read from a lock.
 
-    A version-1 lock sets ``profile`` and ``overlay``. A version-2 lock sets
-    ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`, and
-    ``implementation``, which is the selected implementation or ``None``
-    when the whole declared closure is locked. Aliases are read-only and
-    resources are in canonical ID order. Obtain this value through
-    :meth:`CatalogLock.resolve`; direct construction raises :exc:`TypeError`.
+    A version-1 lock sets ``profile`` and ``overlay``. A formula lock sets
+    ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`. Aliases
+    are read-only and resources are in canonical ID order. Obtain this value
+    through :meth:`CatalogLock.resolve`; direct construction raises
+    :exc:`TypeError`.
     """
 
     profile: ProfileRecord | None
@@ -165,7 +161,6 @@ class LockedResolution:
     aliases: Mapping[str, CatalogId]
     resources: tuple[ResolvedResource, ...]
     formula: ResolvedFormula | None
-    implementation: ImplementationRecord | None
 
     def __init__(self) -> None:
         raise TypeError("obtain a LockedResolution through CatalogLock.resolve()")
@@ -192,11 +187,10 @@ class CatalogLock:
 
     The lock records resolved identities and digests. It never contains
     provider releases, executable paths or environment data. Version 1
-    records a profile selection. Version 2 records a formula and an optional
-    implementation together with its ordered step references, dependency
-    records, named resources, and content. It is written only for a formula
-    selection. Version 3 adds ordered extension evidence for profiles or
-    formula alternatives. The evidence does not authorize supplier execution.
+    records a profile selection. Version 2 records a formula together with
+    its dependency records, named resources, and content. It is written only
+    for a formula selection. Version 3 adds ordered extension evidence for
+    profiles or formulas. The evidence does not authorize supplier execution.
     Its canonical JSON text defines equality and hashing. Obtain it through
     :meth:`create`, :meth:`update` or :meth:`from_json`; direct construction
     raises :exc:`TypeError`.
@@ -209,10 +203,8 @@ class CatalogLock:
     _overlay: _Overlay | None = field(compare=False)
     _resources: Mapping[str, _Resource] = field(compare=False)
     _formula: CatalogId | None = field(compare=False)
-    _implementation: CatalogId | None = field(compare=False)
     _records: tuple[str, ...] = field(compare=False)
     _resource_refs: Mapping[str, str] = field(compare=False)
-    _steps: Mapping[str, tuple[str, ...]] = field(compare=False)
     _extensions: str = field(compare=False, repr=False)
 
     def __init__(self) -> None:
@@ -230,10 +222,8 @@ class CatalogLock:
         overlay: _Overlay | None,
         resources: dict[str, _Resource],
         formula: CatalogId | None = None,
-        implementation: CatalogId | None = None,
         records: Iterable[str] = (),
         resource_refs: Mapping[str, str] | None = None,
-        steps: Mapping[str, tuple[str, ...]] | None = None,
         extensions: str = "",
     ) -> CatalogLock:
         lock = object.__new__(cls)
@@ -243,14 +233,12 @@ class CatalogLock:
         object.__setattr__(lock, "_overlay", overlay)
         object.__setattr__(lock, "_resources", MappingProxyType(dict(sorted(resources.items()))))
         object.__setattr__(lock, "_formula", formula)
-        object.__setattr__(lock, "_implementation", implementation)
         object.__setattr__(lock, "_records", tuple(records))
         object.__setattr__(
             lock,
             "_resource_refs",
             MappingProxyType(dict(sorted((resource_refs or {}).items()))),
         )
-        object.__setattr__(lock, "_steps", MappingProxyType(dict(steps or {})))
         object.__setattr__(lock, "_extensions", extensions)
         text = json.dumps(
             lock._document(), ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True
@@ -271,12 +259,8 @@ class CatalogLock:
         if self._formula is not None:
             document.update(
                 formula=str(self._formula),
-                implementation=(
-                    None if self._implementation is None else str(self._implementation)
-                ),
                 records=list(self._records),
                 resource_refs=dict(self._resource_refs),
-                steps={key: list(value) for key, value in self._steps.items()},
             )
         if self._extensions:
             document["extensions"] = json.loads(self._extensions)
@@ -340,7 +324,7 @@ class CatalogLock:
                 resources,
                 extensions=extensions,
             )
-        formula, implementation, records, resource_refs = _read_formula_selection(data)
+        formula, records, resource_refs = _read_formula_selection(data)
         return cls._new(
             None,
             aliases,
@@ -348,10 +332,8 @@ class CatalogLock:
             None,
             resources,
             formula,
-            implementation,
             records,
             resource_refs,
-            _read_steps(data["steps"]),
             extensions,
         )
 
@@ -364,21 +346,18 @@ class CatalogLock:
         aliases: Iterable[str] = (),
         overlay: ProfileOverlay | None = None,
         resources: Iterable[ResolvedResource] = (),
-        implementation: _ImplementationSelection | None = None,
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
         """Record one resolved selection without reading resources or writing files.
 
         ``profile`` names a profile or a formula by full catalog ID or as the
-        catalog's own record. A profile cannot take ``implementation``. A
-        formula without one locks its full declared closure: every
-        implementation, the records they depend on, and all declared
-        content. With one, only that implementation and what it nests are
-        locked. Alias keys must already resolve in the catalog. Resource
-        views must already have been verified against catalog source pins,
-        belong to the locked content, and may be omitted; a locked resource
-        without a view is recorded from its catalog pins. ``extension_policy``
-        selects behavior within the catalog's workflow and host constraints.
+        catalog's own record. A formula locks its declared closure: the
+        records it depends on and all declared content. Alias keys must
+        already resolve in the catalog. Resource views must already have been
+        verified against catalog source pins, belong to the locked content,
+        and may be omitted; a locked resource without a view is recorded from
+        its catalog pins. ``extension_policy`` selects behavior within the
+        catalog's workflow and host constraints.
 
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
@@ -387,15 +366,13 @@ class CatalogLock:
             or an extension selection is invalid or incompatible.
         :raises CatalogConflict: The overlay, a resource pin or the manifest
             evidence conflicts.
-        :raises ValueError: ``implementation`` is given with a profile, does
-            not implement the formula, or a resource view is outside the
-            locked content.
+        :raises ValueError: A resource view is outside the locked content.
         """
         _check_catalog(catalog)
         keys = _alias_keys(aliases)
         _check_overlay(overlay)
         views = _views(resources)
-        target = select_lock(catalog, profile, implementation)
+        target = select_lock(catalog, profile)
         return cls._record_selection(catalog, target, keys, overlay, views, extension_policy)
 
     @classmethod
@@ -482,9 +459,8 @@ class CatalogLock:
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
         resolved = target.formula
-        implementation = target.implementation
         assert resolved is not None
-        closure = _closure(catalog, resolved, implementation, extension_policy=extension_policy)
+        closure = _closure(catalog, resolved, extension_policy=extension_policy)
         extensions = _extension_text(catalog, closure.extensions)
         indexed = _index_views(views)
         if previous is not None:
@@ -513,10 +489,8 @@ class CatalogLock:
             None,
             locked_resources,
             resolved.formula.id,
-            None if implementation is None else implementation.id,
             tuple(str(record.id) for record in closure.records),
             {name: str(record.id) for name, record in resolved.resources.items()},
-            closure.steps,
             extensions,
         )
 
@@ -576,7 +550,7 @@ class CatalogLock:
                 raise CatalogLockError(
                     "the lock does not record all extension resources", pointer="/resources"
                 )
-            target = _Target(profile, None, None)
+            target = _Target(profile, None)
         else:
             selected, target = self._check_formula(catalog, extension_policy)
             self._check_aliases(catalog)
@@ -605,33 +579,16 @@ class CatalogLock:
         )
         return record
 
-    def _selection(
-        self, catalog: Catalog, record: FormulaRecord
-    ) -> tuple[ResolvedFormula, ImplementationRecord | None]:
-        """Resolve the locked formula and check the locked implementation."""
+    def _selection(self, catalog: Catalog, record: FormulaRecord) -> ResolvedFormula:
+        """Resolve the locked formula."""
         formula = self._formula
         assert formula is not None
-        resolved = resolve_formula(catalog, record)
-        locked = self._implementation
-        if locked is None:
-            return resolved, None
-        chosen = catalog.records.get(locked)
-        if chosen is None:
-            raise CatalogLockError(
-                f"the locked implementation {locked} is not in the catalog",
-                pointer="/implementation",
-            )
-        if chosen not in resolved.implementations:
-            raise CatalogLockError(
-                f"the locked implementation {locked} does not implement the formula {formula}",
-                pointer="/implementation",
-            )
-        return resolved, chosen
+        return resolve_formula(catalog, record)
 
     def _check_formula(
         self, catalog: Catalog, extension_policy: _PolicyInput
     ) -> tuple[tuple[CatalogRecord, ...], _Target]:
-        """Check a version-2 selection and return the records it depends on."""
+        """Check a formula selection and return the records it depends on."""
         formula = self._formula
         record = None if formula is None else catalog.records.get(formula)
         if record is None:
@@ -639,15 +596,14 @@ class CatalogLock:
                 f"the locked formula {formula} is not in the catalog", pointer="/formula"
             )
         assert isinstance(record, FormulaRecord)
-        resolved, implementation = self._selection(catalog, record)
-        scope = resolved.implementations if implementation is None else (implementation,)
+        resolved = self._selection(catalog, record)
         try:
-            rows = _closure_extensions(catalog, resolved, scope, extension_policy)
+            rows = _closure_extensions(catalog, resolved, extension_policy)
         except CatalogDefinitionError as exc:
             if not self._extensions:
                 raise
             raise CatalogLockError(str(exc), pointer="/extensions") from exc
-        closure = _closure(catalog, resolved, implementation, extensions=rows)
+        closure = _closure(catalog, resolved, extensions=rows)
         self._check_extensions(catalog, rows)
         for index, identity in enumerate(self._records):
             if catalog.records.get(CatalogId.parse(identity)) is None:
@@ -706,12 +662,7 @@ class CatalogLock:
                 f"the locked resource {removed[0]} no longer contributes to this selection",
                 pointer=_pointer("/resources", removed[0]),
             )
-        if self._steps != closure.steps:
-            raise CatalogLockError(
-                "the formula selection's resolved step order differs from the lock",
-                pointer="/steps",
-            )
-        return (*closure.selections, *closure.records), _Target(None, resolved, implementation)
+        return (*closure.selections, *closure.records), _Target(None, resolved)
 
     def _check_extensions(self, catalog: Catalog, rows: tuple[ResolvedExtensions, ...]) -> None:
         _compare(
@@ -900,8 +851,8 @@ class CatalogLock:
         read is a standalone schema read. Policy refusals, unavailable
         resources and content verification errors propagate unchanged. A
         version-1 lock resolves its profile; a formula lock resolves its
-        formula and implementation without probing any installed tool.
-        ``extension_policy`` must reproduce the extension evidence recorded
+        formula without probing any installed tool. ``extension_policy`` must
+        reproduce the extension evidence recorded
         by the lock; it never grants supplier execution.
 
         :raises CatalogLockError: The lock or a read member digest does not match.
@@ -931,7 +882,6 @@ class CatalogLock:
         object.__setattr__(result, "aliases", MappingProxyType(aliases))
         object.__setattr__(result, "resources", resources)
         object.__setattr__(result, "formula", target.formula)
-        object.__setattr__(result, "implementation", target.implementation)
         return result
 
     def _read_resources(self, policy: CatalogResourcePolicy) -> tuple[ResolvedResource, ...]:
@@ -965,11 +915,11 @@ class CatalogLock:
         """Re-record the same selection and list its leaf changes.
 
         Supply the same overlay ID and current resource views. A version-1
-        lock keeps its resource IDs. A formula lock keeps its formula and
-        implementation. ``extension_policy`` may change the version and
-        pinned dependencies; supplied verified views are retained and only
-        obsolete extension dependency pins are pruned. Update preserves the
-        original lock and refreshes informational fields in the returned lock.
+        lock keeps its resource IDs. A formula lock keeps its formula.
+        ``extension_policy`` may change the version and pinned dependencies;
+        supplied verified views are retained and only obsolete extension
+        dependency pins are pruned. Update preserves the original lock and
+        refreshes informational fields in the returned lock.
 
         :raises ValueError: The overlay or resource selection differs.
         :raises TypeError: An argument has an unsupported type.
@@ -1004,7 +954,7 @@ class CatalogLock:
                 previous=self if self._extensions else None,
             )
         else:
-            target = select_lock(catalog, formula, self._implementation)
+            target = select_lock(catalog, formula)
             lock = self._record_formula(
                 catalog,
                 target,
@@ -1112,7 +1062,6 @@ def _catalog_id(
             CatalogKind.PROFILE: "the locked selection must be a profile",
             CatalogKind.RESOURCE: "locked resources must be resource records",
             CatalogKind.FORMULA: "the locked formula must be a formula record",
-            CatalogKind.IMPLEMENTATION: "the locked implementation must be an implementation record",
             CatalogKind.SCHEMA: "the locked extension target must be a schema",
             CatalogKind.REQUIREMENT: "the locked extension requirement must be a requirement record",
         }
@@ -1297,8 +1246,8 @@ def _read_origins(value: object, pointer: str) -> _Origins:
 
 def _read_formula_selection(
     data: dict[str, object],
-) -> tuple[CatalogId, CatalogId | None, tuple[str, ...], dict[str, str]]:
-    """Read the formula, implementation, record, and named-resource fields."""
+) -> tuple[CatalogId, tuple[str, ...], dict[str, str]]:
+    """Read the formula, record, and named-resource fields."""
     if data["profile"] is not None:
         raise CatalogLockError(
             "a version-2 lock records a formula selection; profile must be null",
@@ -1312,29 +1261,21 @@ def _read_formula_selection(
     if data["formula"] is None:
         raise CatalogLockError("a version-2 lock must record a formula", pointer="/formula")
     formula = _catalog_id(data["formula"], "/formula", CatalogKind.FORMULA)
-    implementation = (
-        None
-        if data["implementation"] is None
-        else _catalog_id(data["implementation"], "/implementation", CatalogKind.IMPLEMENTATION)
-    )
     return (
         formula,
-        implementation,
-        _read_records(data["records"], formula, implementation),
+        _read_records(data["records"], formula),
         _read_resource_refs(data["resource_refs"]),
     )
 
 
-def _read_records(
-    value: object, formula: CatalogId, implementation: CatalogId | None
-) -> tuple[str, ...]:
+def _read_records(value: object, formula: CatalogId) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise CatalogLockError("records must be an array", pointer="/records")
     records: set[str] = set()
     for index, item in enumerate(value):
         pointer = _pointer("/records", index)
         identity = _catalog_id(item, pointer)
-        if identity in (formula, implementation):
+        if identity == formula:
             raise CatalogLockError(
                 f"the locked records list must not repeat {identity}; it has its own field",
                 pointer=pointer,
@@ -1353,25 +1294,6 @@ def _read_resource_refs(value: object) -> dict[str, str]:
         _nonblank(name, pointer, "resource name")
         refs[name] = str(_catalog_id(data[name], pointer, CatalogKind.RESOURCE))
     return refs
-
-
-def _read_steps(value: object) -> dict[str, tuple[str, ...]]:
-    data = _object(value, "/steps")
-    steps = {}
-    for identity, chain in data.items():
-        pointer = _pointer("/steps", identity)
-        _catalog_id(identity, pointer, CatalogKind.IMPLEMENTATION)
-        if not isinstance(chain, list) or not chain:
-            raise CatalogLockError("expected a non-empty array of steps", pointer=pointer)
-        resolved = []
-        for index, item in enumerate(chain):
-            at = _pointer(pointer, index)
-            step = _catalog_id(item, at)
-            if step.kind not in (CatalogKind.TRANSFORM, CatalogKind.IMPLEMENTATION):
-                raise CatalogLockError("a step must be a transform or implementation", pointer=at)
-            resolved.append(str(step))
-        steps[identity] = tuple(resolved)
-    return steps
 
 
 def _canonical_extensions(value: object) -> str:
@@ -1544,7 +1466,7 @@ def _check_update_views(expected: Set[str], indexed: Mapping[str, ResolvedResour
 
 def _selected(
     catalog: Catalog,
-    selection: _Selection | _ImplementationSelection,
+    selection: _Selection,
     kinds: tuple[type[CatalogRecord], ...],
     requirement: str,
 ) -> CatalogRecord:
@@ -1565,49 +1487,29 @@ def _selected(
     return record
 
 
-def select_lock(
-    catalog: Catalog,
-    selection: _Selection,
-    implementation: _ImplementationSelection | None = None,
-) -> _Target:
+def select_lock(catalog: Catalog, selection: _Selection) -> _Target:
     """Resolve the records a lock selection names.
 
     ``selection`` is a profile or a formula, by full catalog ID or as the
-    catalog's own record. A profile cannot take ``implementation``. A formula
-    is resolved through :func:`~pyxsd.catalog.resolve_formula`, and a selected
-    ``implementation`` must be one of its implementations. :meth:`CatalogLock.create`
-    and :meth:`CatalogLock.update` resolve selections here, and the CLI and
-    the MCP lock tool call this before recording, so every surface reports
-    the same diagnostics for the same selection. Nothing is read or probed.
+    catalog's own record. A formula is resolved through
+    :func:`~pyxsd.catalog.resolve_formula`. :meth:`CatalogLock.create` and
+    :meth:`CatalogLock.update` resolve selections here, and the CLI and the
+    MCP lock tool call this before recording, so every surface reports the
+    same diagnostics for the same selection. Nothing is read or probed.
 
-    :raises TypeError: ``catalog``, ``selection``, or ``implementation`` has an
-        unsupported type.
+    :raises TypeError: ``catalog`` or ``selection`` has an unsupported type.
     :raises KeyError: A selected record is absent, or is a copy of one.
     :raises CatalogIdentityError: A reference is malformed.
     :raises CatalogDefinitionError: A selection has the wrong kind, or the
-        formula or one of its implementation chains does not resolve.
-    :raises ValueError: ``implementation`` is given with a profile, or does
-        not implement the formula.
+        formula does not resolve.
     """
     _check_catalog(catalog)
     record = _selected(catalog, selection, (ProfileRecord, FormulaRecord), "a profile or formula")
     if isinstance(record, ProfileRecord):
-        if implementation is not None:
-            raise ValueError(
-                f"an implementation selector requires a formula selection; {record.id} is a profile"
-            )
-        return _Target(record, None, None)
+        return _Target(record, None)
     assert isinstance(record, FormulaRecord)
     resolved = resolve_formula(catalog, record)
-    if implementation is None:
-        return _Target(None, resolved, None)
-    chosen = _selected(catalog, implementation, (ImplementationRecord,), "an implementation")
-    assert isinstance(chosen, ImplementationRecord)
-    if chosen not in resolved.implementations:
-        raise ValueError(
-            f"the implementation {chosen.id} does not implement the formula {record.id}"
-        )
-    return _Target(None, resolved, chosen)
+    return _Target(None, resolved)
 
 
 def _locked_aliases(catalog: Catalog, aliases: Iterable[str]) -> dict[str, str]:
@@ -1758,7 +1660,7 @@ def _locked_extension_resources(catalog: Catalog, extensions: str) -> set[str]:
         record = pending.pop()
         if record.id not in records:
             records[record.id] = record
-            pending.extend(_dependencies(catalog, record, {}))
+            pending.extend(_dependencies(catalog, record))
     return {
         str(identity) for identity, record in records.items() if isinstance(record, ResourceRecord)
     }

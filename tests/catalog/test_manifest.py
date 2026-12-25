@@ -406,7 +406,6 @@ def test_unknown_root_key_lists_every_accepted_key():
         "transforms",
         "providers",
         "formulas",
-        "implementations",
         "requirements",
     }
 

@@ -6,6 +6,7 @@ from urllib.parse import SplitResult
 
 import pytest
 
+import pyxsd.catalog as catalog
 import pyxsd.catalog.records as catalog_records
 from pyxsd.catalog import (
     ActionSpec,
@@ -17,15 +18,15 @@ from pyxsd.catalog import (
     CatalogRef,
     FormatRecord,
     FormulaRecord,
-    ImplementationMode,
-    ImplementationRecord,
     ManifestProvenance,
+    ManifestReader,
     PackageLocator,
     ProfileRecord,
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
     SchemaRecord,
+    TransformMode,
     TransformRecord,
     validate_archive_entry,
 )
@@ -40,7 +41,6 @@ KINDS = (
     "transform",
     "provider",
     "formula",
-    "implementation",
     "requirement",
 )
 IDENTITY = ("example.local", "record", "1")
@@ -108,6 +108,9 @@ IDENTITY = ("example.local", "record", "1")
                 "cost",
                 "required_bindings",
                 "settings",
+                "resources",
+                "guarantees",
+                "modes",
             ],
         ),
         (
@@ -135,10 +138,6 @@ IDENTITY = ("example.local", "record", "1")
                 "guarantees",
                 "requirements",
             ],
-        ),
-        (
-            ImplementationRecord,
-            ["description", "formula", "steps", "guarantees", "modes"],
         ),
         (RequirementRecord, ["description", "layer", "kind", "requires", "setup"]),
     ],
@@ -190,9 +189,18 @@ def test_manifest_record_keys_include_only_record_constructor_fields(record_type
             ("resources", "css"),
         ),
         ("formula", {"requirements": ["format/doc"]}, CatalogDefinitionError, ("requirements", 0)),
-        ("implementation", {"formula": "format/doc"}, CatalogDefinitionError, ("formula",)),
-        ("implementation", {"steps": ["profile/doc"]}, CatalogDefinitionError, ("steps", 0)),
-        ("implementation", {"steps": []}, CatalogDefinitionError, ("steps",)),
+        (
+            "transform",
+            {"resources": {"css": "format/doc"}},
+            CatalogDefinitionError,
+            ("resources", "css"),
+        ),
+        (
+            "transform",
+            {"modes": [TransformMode("cli"), TransformMode("cli")]},
+            CatalogDefinitionError,
+            ("modes", 1),
+        ),
         (
             "requirement",
             {"layer": "runtime"},
@@ -307,6 +315,9 @@ def baselines():
             cost=1.5,
             required_bindings=["model"],
             settings={"indent": 2},
+            resources={"stylesheet": "resource/css"},
+            guarantees=["preserves-lexical-values"],
+            modes=[TransformMode("cli", ["catalog:example.local/requirement/record@1"])],
         ),
         "provider": ProviderRecord(
             *IDENTITY,
@@ -335,13 +346,6 @@ def baselines():
             required_bindings=["model"],
             guarantees=["lossless"],
             requirements=["requirement/engine"],
-        ),
-        "implementation": ImplementationRecord(
-            *IDENTITY,
-            formula="formula/convert",
-            steps=["transform/a"],
-            guarantees=["lossless"],
-            modes=[ImplementationMode("cli", ["catalog:example.local/requirement/engine@1"])],
         ),
         "requirement": RequirementRecord(
             *IDENTITY,
@@ -535,8 +539,87 @@ def test_transform_preserves_labels_and_normalizes_references(baselines):
     )
     assert record.required_bindings == ("model",)
     assert record.settings == {"indent": 2}
+    assert record.resources == {
+        "stylesheet": CatalogRef.parse("catalog:example.local/resource/css")
+    }
+    assert record.guarantees == ("preserves-lexical-values",)
+    assert record.modes == (
+        TransformMode("cli", [CatalogRef.parse("catalog:example.local/requirement/record@1")]),
+    )
     assert replace(record, cost=2).cost == 2
     assert replace(record, cost=None, fidelity=None, loss=None).loss is None
+    assert replace(record, modes=[]).modes == (TransformMode("in-process"),)
+    minimal = TransformRecord(
+        *IDENTITY,
+        input="format/doc",
+        output="format/html",
+        provider="provider/renderer",
+        capability="render-html",
+    )
+    assert minimal.modes == (TransformMode("in-process"),)
+    assert minimal.resources == {} and minimal.guarantees == ()
+    with pytest.raises(FrozenInstanceError, match="requirements"):
+        minimal.modes[0].requirements = ()
+    with pytest.raises(TypeError, match="item assignment"):
+        record.resources["stylesheet"] = None
+
+
+def test_implementation_records_do_not_exist():
+    assert not hasattr(catalog, "ImplementationRecord")
+    assert not hasattr(catalog, "ImplementationMode")
+    assert "ImplementationRecord" not in catalog.__all__
+    assert "ImplementationMode" not in catalog.__all__
+    assert not hasattr(CatalogKind, "IMPLEMENTATION")
+    source = (
+        'catalog_version = 1\nmanifest_id = "demo/impl"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n\n'
+        '[implementations.legacy]\nrevision = "1"\n'
+        'formula = "formula/convert@1"\nsteps = ["transform/a@1"]\n'
+    )
+    with pytest.raises(
+        CatalogDefinitionError, match=r"unknown root key.*implementations"
+    ) as caught:
+        ManifestReader.read(source.encode(), source_id="demo.toml")
+    assert caught.value.pointer == "/implementations"
+    assert "implementations" not in str(caught.value).split("; expected keys: ")[1].split(", ")
+
+
+def test_transform_modes_require_explicit_transports_and_reject_wrong_kind_requirements():
+    mode = TransformMode("runner", ["catalog:demo/requirement/engine@1"])
+    assert mode.requirements == (CatalogRef.parse("catalog:demo/requirement/engine@1"),)
+    with pytest.raises(CatalogDefinitionError, match="transport") as caught:
+        TransformMode("stdout", ())
+    assert caught.value.path == ("transport",)
+    with pytest.raises(TypeError, match="requirements"):
+        TransformMode("cli", [object()])
+    with pytest.raises(CatalogDefinitionError, match="default_namespace") as caught:
+        TransformMode("cli", ["requirement/engine@1"])
+    assert caught.value.path == ("requirements", 0)
+    with pytest.raises(CatalogDefinitionError, match="requirement record") as caught:
+        TransformMode("cli", ["catalog:demo/format/doc@1"])
+    assert caught.value.path == ("requirements", 0)
+    with pytest.raises(CatalogDefinitionError, match="duplicate transport 'cli'") as caught:
+        TransformRecord(
+            *IDENTITY,
+            input="format/doc",
+            output="format/html",
+            provider="provider/renderer",
+            capability="render-html",
+            modes=[TransformMode("cli"), TransformMode("cli")],
+        )
+    assert caught.value.path == ("modes", 1)
+    with pytest.raises(
+        CatalogDefinitionError, match="resources must refer to a resource record"
+    ) as caught:
+        TransformRecord(
+            *IDENTITY,
+            input="format/doc",
+            output="format/html",
+            provider="provider/renderer",
+            capability="render-html",
+            resources={"stylesheet": "format/doc"},
+        )
+    assert caught.value.path == ("resources", "stylesheet")
 
 
 def test_provider_validates_open_kind_and_keeps_remediation_and_requirements(baselines):
@@ -719,6 +802,10 @@ def test_provider_checks_settings_type_before_requirement_combinations(baselines
         ("transform", "cost", "0", CatalogDefinitionError, "cost"),
         ("transform", "required_bindings", [""], CatalogDefinitionError, "required_bindings"),
         ("transform", "settings", [2], CatalogDefinitionError, "settings"),
+        ("transform", "resources", [], CatalogDefinitionError, "resources"),
+        ("transform", "guarantees", [1], CatalogDefinitionError, "guarantees"),
+        ("transform", "modes", "cli", CatalogDefinitionError, "modes"),
+        ("transform", "modes", [object()], TypeError, "modes"),
         ("provider", "kind", "Python", CatalogDefinitionError, "kind"),
         ("provider", "kind", CatalogKind.PROVIDER, TypeError, "kind"),
         ("provider", "distribution", [], CatalogDefinitionError, "distribution"),
@@ -790,8 +877,6 @@ def test_provider_checks_settings_type_before_requirement_combinations(baselines
         ("formula", "profile", 1, CatalogDefinitionError, "profile"),
         ("formula", "guarantees", [1], CatalogDefinitionError, "guarantees"),
         ("formula", "resources", {"css": 1}, CatalogDefinitionError, "resources"),
-        ("implementation", "modes", "cli", CatalogDefinitionError, "modes"),
-        ("implementation", "modes", [object()], TypeError, "modes"),
         ("requirement", "requires", [], CatalogDefinitionError, "requires"),
         ("requirement", "setup", None, TypeError, "setup"),
         ("schema", "description", 1, CatalogDefinitionError, "description"),

@@ -38,8 +38,6 @@ __all__ = [
     "CatalogRecord",
     "FormatRecord",
     "FormulaRecord",
-    "ImplementationMode",
-    "ImplementationRecord",
     "ManifestProvenance",
     "NativeInput",
     "NativeScalar",
@@ -50,6 +48,7 @@ __all__ = [
     "RequirementRecord",
     "ResourceRecord",
     "SchemaRecord",
+    "TransformMode",
     "TransformRecord",
     "validate_archive_entry",
 ]
@@ -162,6 +161,8 @@ _REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
         _ReferenceField("input", CatalogKind.FORMAT),
         _ReferenceField("output", CatalogKind.FORMAT),
         _ReferenceField("provider", CatalogKind.PROVIDER),
+        _ReferenceField("resources", CatalogKind.RESOURCE, mapping=True),
+        _ReferenceField("modes", CatalogKind.REQUIREMENT, nested="requirements"),
     ),
     CatalogKind.FORMULA: (
         _ReferenceField("input", CatalogKind.FORMAT),
@@ -169,11 +170,6 @@ _REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
         _ReferenceField("profile", CatalogKind.PROFILE),
         _ReferenceField("resources", CatalogKind.RESOURCE, mapping=True),
         _ReferenceField("requirements", CatalogKind.REQUIREMENT, array=True),
-    ),
-    CatalogKind.IMPLEMENTATION: (
-        _ReferenceField("formula", CatalogKind.FORMULA),
-        _ReferenceField("steps", (CatalogKind.TRANSFORM, CatalogKind.IMPLEMENTATION), array=True),
-        _ReferenceField("modes", CatalogKind.REQUIREMENT, nested="requirements"),
     ),
     # The two keys a requirement may reference agree with _REQUIRES below.
     CatalogKind.REQUIREMENT: (
@@ -1226,6 +1222,53 @@ class ProfileRecord(_Record):
                 )
 
 
+_Transport = Literal["in-process", "cli", "runner", "http"]
+_TRANSPORTS: tuple[_Transport, ...] = ("in-process", "cli", "runner", "http")
+
+
+@dataclass(frozen=True, slots=True)
+class TransformMode:
+    """One transport a transform declares and the requirements it needs.
+
+    ``transport`` is ``in-process``, ``cli``, ``runner``, or ``http``.
+    ``requirements`` keeps its order and takes :class:`CatalogRef` values or
+    absolute reference strings of requirements. Relative strings are parsed by
+    the owning :class:`TransformRecord`, which knows the namespace.
+
+    :raises CatalogDefinitionError: The transport is unknown or a reference
+        names another kind.
+    :raises TypeError: A value has an unsupported Python type.
+    """
+
+    transport: Literal["in-process", "cli", "runner", "http"]
+    requirements: tuple[CatalogRef, ...] = ()
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            transport: Literal["in-process", "cli", "runner", "http"],
+            requirements: Sequence[_RefInput] = (),
+        ) -> None: ...
+
+    def __post_init__(self) -> None:
+        check = _ArgumentTypes()
+        check.check("transport", self.transport, str, ("transport",))
+        check.check("requirements", self.requirements, _ArrayOf(_REF_TYPES), ("requirements",))
+        check.finish()
+        transport = next((name for name in _TRANSPORTS if str.__eq__(name, self.transport)), None)
+        if transport is None:
+            raise CatalogDefinitionError(
+                "transport must be one of in-process, cli, runner, http", path=("transport",)
+            )
+        object.__setattr__(self, "transport", transport)
+        object.__setattr__(
+            self,
+            "requirements",
+            _refs(self.requirements, None, CatalogKind.REQUIREMENT, "requirements"),
+        )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TransformRecord(_Record):
     """A capability that transforms one format into another.
@@ -1234,6 +1277,10 @@ class TransformRecord(_Record):
     each takes a :class:`CatalogRef` or a string parsed relative to this
     namespace. ``cost`` is a non-negative number excluding booleans. The
     capability and any supplied fidelity or loss text must be nonblank.
+    ``resources`` maps nonblank unique names to resources, ``guarantees``
+    lists nonblank edge properties, and ``modes`` declares each supported
+    transport at most once. An omitted or empty ``modes`` normalizes to one
+    ``in-process`` mode without requirements; no other transport is implicit.
     Bindings accept lists of nonblank strings; settings and extension tables
     accept dictionaries and lists of native data, copied and frozen.
 
@@ -1252,6 +1299,9 @@ class TransformRecord(_Record):
     cost: int | float | None = None
     required_bindings: tuple[str, ...] = ()
     settings: Mapping[str, NativeValue] = field(default_factory=dict)
+    resources: Mapping[str, CatalogRef] = field(default_factory=dict)
+    guarantees: tuple[str, ...] = ()
+    modes: tuple[TransformMode, ...] = ()
 
     if TYPE_CHECKING:
 
@@ -1270,6 +1320,9 @@ class TransformRecord(_Record):
             cost: int | float | None = None,
             required_bindings: Sequence[str] = (),
             settings: Mapping[str, NativeInput] = _EMPTY_INPUT,
+            resources: Mapping[str, _RefInput] = _EMPTY_INPUT,
+            guarantees: Sequence[str] = (),
+            modes: Sequence[TransformMode] = (),
             description: str = "",
             provenance: ManifestProvenance | None = None,
             extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
@@ -1286,8 +1339,12 @@ class TransformRecord(_Record):
             cost=(int, float, type(None)),
             required_bindings=_ArrayOf(str),
             settings=_NATIVE_TABLE,
+            resources=_TableOf(_REF_TYPES),
+            guarantees=_ArrayOf(str),
+            modes=_ArrayOf(TransformMode),
         )
         _Record.__post_init__(self)
+        object.__setattr__(self, "resources", _named(self.resources, "resources"))
         _normalize_references(self)
         object.__setattr__(
             self, "capability", _nonblank_text(self.capability, "capability", ("capability",))
@@ -1300,17 +1357,28 @@ class TransformRecord(_Record):
             self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
         )
         object.__setattr__(self, "settings", _native_table(self.settings))
+        object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
+        modes = tuple(self.modes)
+        seen: set[str] = set()
+        for index, mode in enumerate(modes):
+            if mode.transport in seen:
+                raise CatalogDefinitionError(
+                    f"modes contains duplicate transport {mode.transport!r}",
+                    path=("modes", index),
+                )
+            seen.add(mode.transport)
+        object.__setattr__(self, "modes", modes or (TransformMode("in-process"),))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FormulaRecord(_Record):
-    """A typed conversion contract that several implementations can satisfy.
+    """A typed conversion goal and its route-wide constraints.
 
     ``input`` and ``output`` refer to formats. The optional ``profile`` is the
     profile that validates the input and supplies bindings. ``resources`` maps
     nonblank, unique names to resources. ``required_bindings`` names the
     bindings the conversion needs, ``guarantees`` the properties every
-    implementation must declare, and ``requirements`` the shared requirement
+    candidate edge must supply, and ``requirements`` the shared requirement
     references. Reference strings are parsed relative to this namespace.
     Lists accept nonblank strings, and the resource table is copied into a
     read-only mapping that keeps its declaration order.
@@ -1366,120 +1434,6 @@ class FormulaRecord(_Record):
             self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
         )
         object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
-
-
-_Transport = Literal["in-process", "cli", "runner", "http"]
-_TRANSPORTS: tuple[_Transport, ...] = ("in-process", "cli", "runner", "http")
-
-
-@dataclass(frozen=True, slots=True)
-class ImplementationMode:
-    """One transport an implementation declares and the requirements it needs.
-
-    ``transport`` is ``in-process``, ``cli``, ``runner``, or ``http``.
-    ``requirements`` keeps its order and takes :class:`CatalogRef` values or
-    absolute reference strings of requirements. Relative strings are parsed by
-    the owning :class:`ImplementationRecord`, which knows the namespace.
-
-    :raises CatalogDefinitionError: The transport is unknown or a reference
-        names another kind.
-    :raises TypeError: A value has an unsupported Python type.
-    """
-
-    transport: Literal["in-process", "cli", "runner", "http"]
-    requirements: tuple[CatalogRef, ...] = ()
-
-    if TYPE_CHECKING:
-
-        def __init__(
-            self,
-            transport: Literal["in-process", "cli", "runner", "http"],
-            requirements: Sequence[_RefInput] = (),
-        ) -> None: ...
-
-    def __post_init__(self) -> None:
-        check = _ArgumentTypes()
-        check.check("transport", self.transport, str, ("transport",))
-        check.check("requirements", self.requirements, _ArrayOf(_REF_TYPES), ("requirements",))
-        check.finish()
-        transport = next((name for name in _TRANSPORTS if str.__eq__(name, self.transport)), None)
-        if transport is None:
-            raise CatalogDefinitionError(
-                "transport must be one of in-process, cli, runner, http", path=("transport",)
-            )
-        object.__setattr__(self, "transport", transport)
-        object.__setattr__(
-            self,
-            "requirements",
-            _refs(self.requirements, None, CatalogKind.REQUIREMENT, "requirements"),
-        )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ImplementationRecord(_Record):
-    """One authored way to satisfy a formula.
-
-    ``formula`` refers to the formula, and ``steps`` names at least one
-    transform or other implementation in execution order. ``guarantees`` must
-    include every guarantee of the formula and may add more. ``modes`` takes
-    constructed :class:`ImplementationMode` values in declared order, each
-    transport at most once. Reference strings are parsed relative to this
-    namespace. Chains, bindings, and nested cycles are checked when the
-    formula is resolved, not here.
-
-    :raises CatalogIdentityError: An identity part is not a valid token.
-    :raises CatalogDefinitionError: A native value violates an implementation
-        rule.
-    :raises TypeError: A value has an unsupported Python type.
-    """
-
-    _catalog_kind: ClassVar[CatalogKind] = CatalogKind.IMPLEMENTATION
-    formula: CatalogRef
-    steps: tuple[CatalogRef, ...]
-    guarantees: tuple[str, ...] = ()
-    modes: tuple[ImplementationMode, ...] = ()
-
-    if TYPE_CHECKING:
-
-        def __init__(
-            self,
-            namespace: str,
-            name: str,
-            revision: str,
-            *,
-            formula: _RefInput,
-            steps: Sequence[_RefInput],
-            guarantees: Sequence[str] = (),
-            modes: Sequence[ImplementationMode] = (),
-            description: str = "",
-            provenance: ManifestProvenance | None = None,
-            extension_data: Mapping[str, Mapping[str, NativeInput]] = _EMPTY_INPUT,
-        ) -> None: ...
-
-    def __post_init__(self) -> None:
-        self._check_record_types(
-            formula=_REF_TYPES,
-            steps=_ArrayOf(_REF_TYPES),
-            guarantees=_ArrayOf(str),
-            modes=_ArrayOf(ImplementationMode),
-        )
-        _Record.__post_init__(self)
-        _normalize_references(self)
-        if not self.steps:
-            raise CatalogDefinitionError(
-                "steps must name at least one transform or implementation", path=("steps",)
-            )
-        object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
-        modes = tuple(self.modes)
-        seen: set[str] = set()
-        for index, mode in enumerate(modes):
-            if mode.transport in seen:
-                raise CatalogDefinitionError(
-                    f"modes contains duplicate transport {mode.transport!r}",
-                    path=("modes", index),
-                )
-            seen.add(mode.transport)
-        object.__setattr__(self, "modes", modes)
 
 
 # Requirement layer -> the kinds it admits.

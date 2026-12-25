@@ -24,7 +24,8 @@ _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 class CatalogKind(Enum):
     """Record kinds and their singular identity spellings.
 
-    The last three kinds are declared by manifest version 2 only.
+    Formula and requirement kinds are excluded from legacy lock version 1
+    identities.
     """
 
     RESOURCE = "resource"
@@ -34,7 +35,6 @@ class CatalogKind(Enum):
     TRANSFORM = "transform"
     PROVIDER = "provider"
     FORMULA = "formula"
-    IMPLEMENTATION = "implementation"
     REQUIREMENT = "requirement"
 
     @property
@@ -43,7 +43,7 @@ class CatalogKind(Enum):
         return f"{self.value}s"
 
 
-_V2_KINDS = frozenset({CatalogKind.FORMULA, CatalogKind.IMPLEMENTATION, CatalogKind.REQUIREMENT})
+_V2_KINDS = frozenset({CatalogKind.FORMULA, CatalogKind.REQUIREMENT})
 
 
 def _token(

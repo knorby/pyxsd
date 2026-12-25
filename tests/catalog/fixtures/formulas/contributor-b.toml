@@ -33,11 +33,7 @@ provider = "provider/demo@1"
 capability = "convert"
 required_bindings = ["bar"]
 settings = { configuration = "resource/b-config@1" }
-
-[implementations.bar-to-foo-external]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/b-bar-to-foo@1"]
+resources = { configuration = "resource/b-config@1" }
 guarantees = ["keeps-bar-ids", "keeps-values", "external-engine"]
 modes = [
   { transport = "cli", requirements = ["requirement/b-engine@1", "requirement/b-data@1"] },

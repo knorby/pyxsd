@@ -27,8 +27,6 @@ from pyxsd.catalog.records import (
     CatalogRecord,
     FormatRecord,
     FormulaRecord,
-    ImplementationMode,
-    ImplementationRecord,
     ManifestProvenance,
     NativeValue,
     PackageLocator,
@@ -37,6 +35,7 @@ from pyxsd.catalog.records import (
     RequirementRecord,
     ResourceRecord,
     SchemaRecord,
+    TransformMode,
     TransformRecord,
     _freeze_extensions,
     _manifest_id,
@@ -59,7 +58,6 @@ _RecordType: TypeAlias = type[
     | TransformRecord
     | ProviderRecord
     | FormulaRecord
-    | ImplementationRecord
     | RequirementRecord
 ]
 _RECORDS: dict[str, _RecordType] = {
@@ -70,7 +68,6 @@ _RECORDS: dict[str, _RecordType] = {
     CatalogKind.TRANSFORM.plural: TransformRecord,
     CatalogKind.PROVIDER.plural: ProviderRecord,
     CatalogKind.FORMULA.plural: FormulaRecord,
-    CatalogKind.IMPLEMENTATION.plural: ImplementationRecord,
     CatalogKind.REQUIREMENT.plural: RequirementRecord,
 }
 _ENVELOPE_KEYS = (
@@ -388,10 +385,11 @@ def _required(table: _Table, key: str, pointer: str) -> NativeTomlValue:
 
 def _reject_unknown(table: _Table, keys: Iterable[str], pointer: str) -> None:
     expected = tuple(keys)
+    label = "unknown root key" if not pointer else "unknown key"
     for key in table:
         if key not in expected:
             raise CatalogDefinitionError(
-                f"unknown key {key!r}; expected keys: {', '.join(expected)}",
+                f"{label} {key!r}; expected keys: {', '.join(expected)}",
                 pointer=_pointer(pointer, key),
             )
 
@@ -544,7 +542,7 @@ def _record(
         values["actions"] = _actions(table["actions"], _pointer(pointer, "actions"))
     if record_type is ProviderRecord and "remediation" in table:
         values["remediation"] = _remediation(table["remediation"], _pointer(pointer, "remediation"))
-    if record_type is ImplementationRecord and "modes" in table:
+    if record_type is TransformRecord and "modes" in table:
         values["modes"] = _modes(table["modes"], _pointer(pointer, "modes"), namespace)
     # Dynamic keys and required arguments were checked against the selected
     # dataclass; its constructor still validates every supplied value.
@@ -553,7 +551,7 @@ def _record(
         return construct(namespace, name, revision, provenance=provenance, **values)
 
 
-def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[ImplementationMode, ...]:
+def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[TransformMode, ...]:
     result = []
     for index, member in enumerate(_array(value, pointer)):
         mode_pointer = _pointer(pointer, index)
@@ -568,7 +566,7 @@ def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[Implem
         # Mode errors carry a path relative to their mode, like action errors.
         with _at(mode_pointer):
             result.append(
-                ImplementationMode(
+                TransformMode(
                     cast(Literal["in-process", "cli", "runner", "http"], transport),
                     _mode_requirements(requirements, namespace),
                 )

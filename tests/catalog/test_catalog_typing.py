@@ -13,11 +13,10 @@ from typing import Literal, assert_type
 from pyxsd.catalog import (
     ActionSpec, ActionValue, BundleReport, Catalog, CatalogId, CatalogRef,
     CatalogResourcePolicy, FileCatalogSource, FormatRecord,
-    FormulaPreflight, FormulaRecord,
-    ImplementationMode, ImplementationRecord, NativeScalar, NativeValue, ProfileRecord,
+    FormulaPreflight, FormulaRecord, NativeScalar, NativeValue, ProfileRecord,
     ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
     ResourceRecord, SchemaRecord, SetupCandidate,
-    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformRecord,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, TransformMode, TransformRecord,
     VerifiedResourceStore, install_bundle, load_release_index, release_url,
 )
 
@@ -44,10 +43,18 @@ profile = ProfileRecord("demo", "main", "1", source_format="format/doc", actions
                         bindings=["document"], metadata={"limit": 1})
 assert_type(profile.actions, tuple[ActionSpec, ...])
 assert_type(profile.metadata, Mapping[str, NativeScalar])
+mode = TransformMode("cli", ["catalog:demo/requirement/engine@1"])
+assert_type(mode.transport, Literal["in-process", "cli", "runner", "http"])
+assert_type(mode.requirements, tuple[CatalogRef, ...])
 transform = TransformRecord("demo", "load", "1", input="format/doc", output="format/doc",
                             provider="provider/renderer", capability="render",
-                            required_bindings=["document"], settings={"stages": [["load"]]})
+                            required_bindings=["document"], settings={"stages": [["load"]]},
+                            resources={"stylesheet": "resource/css"},
+                            guarantees=["lossless"], modes=[mode])
 assert_type(transform.provider, CatalogRef)
+assert_type(transform.resources, Mapping[str, CatalogRef])
+assert_type(transform.guarantees, tuple[str, ...])
+assert_type(transform.modes, tuple[TransformMode, ...])
 provider = ProviderRecord("demo", "renderer", "1", kind="python", distribution="renderer",
                           entry_point="renderer:render", capabilities=["render"],
                           requirements=[{"kind": "python", "distribution": "renderer"}],
@@ -60,13 +67,6 @@ formula = FormulaRecord("demo", "to-foo", "1", input="format/doc", output="forma
 assert_type(formula.profile, CatalogRef | None)
 assert_type(formula.resources, Mapping[str, CatalogRef])
 assert_type(formula.requirements, tuple[CatalogRef, ...])
-mode = ImplementationMode("cli", ["catalog:demo/requirement/engine@1"])
-assert_type(mode.transport, Literal["in-process", "cli", "runner", "http"])
-assert_type(mode.requirements, tuple[CatalogRef, ...])
-implementation = ImplementationRecord("demo", "impl", "1", formula="formula/to-foo",
-                                      steps=["transform/a"], modes=[mode])
-assert_type(implementation.steps, tuple[CatalogRef, ...])
-assert_type(implementation.modes, tuple[ImplementationMode, ...])
 requirement = RequirementRecord("demo", "engine", "1", layer="python", kind="extra",
                                 requires={"distribution": "demo", "extra": "render"},
                                 setup={"summary": "Install", "channels": {"apt": "apt install"}})
@@ -95,7 +95,7 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     assert_type(report.providers[0].state,
                 Literal["declared", "available", "missing", "incompatible", "unverified"])
     assert_type(report.modes[0].state, Literal["declared", "available", "blocked"])
-    assert_type(preflight.check(formula, implementation=implementation, transport="cli"), SetupReport)
+    assert_type(preflight.check(formula), SetupReport)
 
 def install(catalog: Catalog, store: VerifiedResourceStore,
             policy: CatalogResourcePolicy, resolved: ResolvedFormula) -> None:

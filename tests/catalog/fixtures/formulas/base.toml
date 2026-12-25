@@ -61,6 +61,12 @@ provider = "provider/demo@1"
 capability = "convert"
 required_bindings = ["bar"]
 settings = { stylesheet = "resource/stylesheet@1" }
+resources = { stylesheet = "resource/stylesheet@1" }
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
+  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
+]
 
 [requirements.bar-data]
 revision = "1"
@@ -95,14 +101,3 @@ requirements = ["requirement/bar-data@1"]
 
 [formulas.bar-to-foo.resources]
 stylesheet = "resource/stylesheet@1"
-
-[implementations.bar-to-foo-direct]
-revision = "1"
-description = "One direct conversion through the demo provider."
-formula = "formula/bar-to-foo@1"
-steps = ["transform/bar-to-foo-direct@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [
-  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
-  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
-]

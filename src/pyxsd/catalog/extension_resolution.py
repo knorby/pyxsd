@@ -25,8 +25,6 @@ from pyxsd.catalog.records import (
     ActionSpec,
     CatalogRecord,
     FormatRecord,
-    FormulaRecord,
-    ImplementationRecord,
     ManifestProvenance,
     ProfileRecord,
     ResourceRecord,
@@ -233,32 +231,16 @@ def _action_schema(catalog: Catalog, profile: ProfileRecord, action: ActionSpec)
 def _workflow_owners(
     catalog: Catalog, profile: ProfileRecord, implementations: tuple[CatalogId, ...]
 ) -> tuple[CatalogRecord, ...]:
-    owners: list[CatalogRecord] = [profile]
-    parent: ImplementationRecord | None = None
-    active_profile: CatalogId | None = None
-    seen: set[CatalogId] = set()
-    for identity in implementations:
-        record = catalog.get(identity)
-        if (
-            identity in seen
-            or not isinstance(record, ImplementationRecord)
-            or (
-                parent is not None
-                and record.id not in {catalog.resolve(step).id for step in parent.steps}
-            )
-        ):
-            raise CatalogDefinitionError(f"{identity} is outside the selected implementation path")
-        seen.add(identity)
-        formula = cast(FormulaRecord, catalog.resolve(record.formula))
-        if formula.profile is not None:
-            active_profile = catalog.resolve(formula.profile).id
-            owners = [profile]
-        if active_profile == profile.id:
-            owners.append(record)
-        parent = record
-    if implementations and active_profile != profile.id:
-        raise CatalogDefinitionError(f"selected implementation does not use profile {profile.id}")
-    return tuple(owners)
+    """Return the profile owners for a validation workflow.
+
+    Route selection no longer nests authored implementation chains, so only
+    the profile itself owns extension selections.
+    """
+    if implementations:
+        raise CatalogDefinitionError(
+            "extension selection paths are declared on profiles, not execution chains"
+        )
+    return (profile,)
 
 
 def _workflow(

@@ -28,7 +28,6 @@ def test_kind_members_and_manifest_table_names():
         ("TRANSFORM", "transform", "transforms"),
         ("PROVIDER", "provider", "providers"),
         ("FORMULA", "formula", "formulas"),
-        ("IMPLEMENTATION", "implementation", "implementations"),
         ("REQUIREMENT", "requirement", "requirements"),
     ]
 

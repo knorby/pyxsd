@@ -126,18 +126,14 @@ class CollectionSelection:
     """A manifest selection and policy for one owner action or named binding.
 
     Exactly one of ``action`` or ``binding`` is non-``None``. ``owner`` is a
-    profile or implementation canonical record ID, and ``policy`` uses
-    resolved collection keys in ``policy.collections`` when not ``"defaults"``.
+    profile canonical record ID, and ``policy`` uses resolved collection keys
+    in ``policy.collections`` when not ``"defaults"``.
 
     Rows are keyed by the declared ``action`` or ``binding`` text: an ``action``
     naming a bind action ID and a ``binding`` naming its port are separate
     entries that can resolve to the same validate action. Workflow resolution
     must normalize by the resolved validate action ID and reject conflicting
-    policy choices rather than treating those rows as interchangeable. For
-    ``implementation`` owners, action/binding existence and policy-collection
-    target pairing are not checked against profile actions at index build;
-    workflow resolution must validate action/alternative scope and
-    compatibility before compiling or locking.
+    policy choices rather than treating those rows as interchangeable.
     """
 
     owner: CatalogId
@@ -1186,7 +1182,7 @@ def build_extension_index(
             b.namespace,
             selected,
             aliases,
-            (CatalogKind.PROFILE, CatalogKind.IMPLEMENTATION),
+            (CatalogKind.PROFILE,),
             sel_draft.scope.child("owner"),
             "selection owner",
         )

@@ -45,11 +45,6 @@ input = "format/foo-html@1"
 output = "format/foo@1"
 provider = "provider/demo@1"
 capability = "convert"
-
-[implementations.bar-to-foo-styled]
-revision = "1"
-formula = "formula/bar-to-foo@1"
-steps = ["transform/a-bar-to-html@1", "transform/a-html-to-foo@1"]
 guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]
 modes = [
   { transport = "runner", requirements = ["requirement/a-runner@1", "requirement/a-data@1"] },
