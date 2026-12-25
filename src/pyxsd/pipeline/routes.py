@@ -28,6 +28,7 @@ from pyxsd.catalog.formulas import (
     _formula_extensions,
     _profile_dependencies,
     _profile_extensions,
+    _requirement,
     _target,
     _transform_resources,
     resolve_formula,
@@ -1346,7 +1347,7 @@ class RoutePlanner:
                 edge.record.modes[0],
             )
             requirement_ids = tuple(
-                str(reference) if reference.revision is None else str(reference.to_id())
+                str(_requirement(self.catalog, reference).id)
                 for reference in declared_mode.requirements
             )
             steps.append(

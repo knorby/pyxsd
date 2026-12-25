@@ -2240,6 +2240,228 @@ def _available_runner_setup(monkeypatch):
     )
 
 
+def test_catalog_check_resolves_aliased_mode_requirements(cli, tmp_path, capsys, monkeypatch):
+    manifest = tmp_path / "alias.toml"
+    manifest.write_text(
+        """
+catalog_version = 1
+manifest_id = "test_pipeline_cli/aliased-requirement"
+namespace = "demo"
+manifest_revision = "1"
+
+[aliases]
+"requirement/alias-service" = "requirement/real-service@1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert"]
+
+[requirements.real-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "ALIAS_READY" }
+setup = { summary = "Configure the aliased service." }
+
+[transforms.direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/alias-service"] }]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ALIAS_READY", "yes")
+
+    class Available:
+        def probe(self, context):
+            return ProviderProbe(
+                context.provider_id, True, frozenset({"convert"}), None, None, {}, None
+            )
+
+        def supports_transport(self, transport, policy):
+            return transport == "in-process"
+
+        def transform(self, record, *, resources, context):
+            raise AssertionError("catalog check ran a transform")
+
+    def registry(catalog, settings):
+        result = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: ())
+        result.register(catalog.resolve("catalog:demo/provider/demo@1"), Available)
+        return result
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", registry)
+    args = [
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(tmp_path / "cache"),
+    ]
+    canonical = "catalog:demo/requirement/real-service@1"
+    assert cli(["catalog", "info", "--formula", FORMULA_ID, *args, "--json"]) == 0
+    described = read_stdout_json(capsys)
+    assert [item["requirement_id"] for item in described["candidates"]] == [canonical]
+    assert described["modes"][0]["requirement_ids"] == [canonical]
+    assert described["routes"][0]["steps"][0]["requirement_ids"] == [canonical]
+    assert cli(["catalog", "check", "--formula", FORMULA_ID, *args, "--json"]) == 0
+    checked = read_stdout_json(capsys)
+    assert [item["requirement_id"] for item in checked["candidates"]] == [canonical]
+    assert checked["candidates"][0]["state"] == "available"
+    assert checked["modes"][0]["requirement_ids"] == [canonical]
+    assert checked["routes"][0]["steps"][0]["requirement_ids"] == [canonical]
+    assert checked["routes"][0]["state"] == "available"
+
+
+def test_catalog_check_transport_filter_skips_excluded_probes(cli, tmp_path, capsys, monkeypatch):
+    import importlib.metadata
+
+    manifest = tmp_path / "scope.toml"
+    manifest.write_text(
+        """
+catalog_version = 1
+manifest_id = "test_pipeline_cli/transport-scope"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.main]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:main"
+capabilities = ["convert"]
+
+[providers.cli-only]
+revision = "1"
+kind = "python"
+distribution = "cli-tools"
+entry_point = "demo:cli"
+capabilities = ["convert"]
+
+[requirements.inproc-ready]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "INPROC_READY" }
+setup = { summary = "Configure in-process." }
+
+[requirements.cli-tool]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc", version = ">=1" }
+setup = { summary = "Install the CLI tool." }
+
+[transforms.inproc-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/main@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/inproc-ready@1"] }]
+
+[transforms.cli-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/cli-only@1"
+capability = "convert"
+modes = [{ transport = "cli", requirements = ["requirement/cli-tool@1"] }]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("INPROC_READY", "yes")
+    monkeypatch.setattr(
+        shutil, "which", lambda *args, **kwargs: pytest.fail("executable probe ran")
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("version probe ran"))
+    monkeypatch.setattr(
+        importlib.metadata, "version", lambda name: pytest.fail("python metadata probe ran")
+    )
+
+    def make_registry(catalog, settings):
+        registry = ProviderRegistry(catalog=catalog, settings=settings, entry_points=lambda: ())
+
+        class Adapter:
+            def probe(self, context):
+                if context.provider_id.name == "cli-only":
+                    pytest.fail("excluded provider was probed")
+                return ProviderProbe(
+                    context.provider_id, True, frozenset({"convert"}), None, None, {}, None
+                )
+
+            def supports_transport(self, transport, policy):
+                if transport != "in-process":
+                    pytest.fail("excluded transport was checked")
+                return True
+
+            def transform(self, record, *, resources, context):
+                raise AssertionError("catalog check ran a transform")
+
+        for record_id in ("catalog:demo/provider/main@1", "catalog:demo/provider/cli-only@1"):
+            registry.register(catalog.resolve(record_id), Adapter)
+        return registry
+
+    monkeypatch.setattr(pipeline_cli, "_make_provider_registry", make_registry)
+    argv = [
+        "catalog",
+        "check",
+        "--formula",
+        FORMULA_ID,
+        "--transport",
+        "in-process",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(tmp_path / "cache"),
+        "--json",
+    ]
+    assert cli(argv) == 0
+    report = read_stdout_json(capsys)
+    assert [item["requirement_id"] for item in report["candidates"]] == [
+        "catalog:demo/requirement/inproc-ready@1"
+    ]
+    assert {item["transport"] for item in report["modes"]} == {"in-process"}
+    assert [item["provider_id"] for item in report["providers"]] == ["catalog:demo/provider/main@1"]
+    assert [step["transform_id"] for route in report["routes"] for step in route["steps"]] == [
+        "catalog:demo/transform/inproc-route@1"
+    ]
+
+
 def test_run_rejects_formula_filter_with_transform(cli, workspace, capsys):
     argv = [
         "pipeline",

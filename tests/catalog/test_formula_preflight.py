@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 from dataclasses import FrozenInstanceError
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +43,9 @@ from pyxsd.catalog import (
 from pyxsd.catalog import preflight as preflight_module
 from pyxsd.catalog.preflight import _format_name
 from pyxsd.pipeline import Remediation
+from pyxsd.pipeline.documents import PipelineDocument
+from pyxsd.pipeline.routes import RoutePlanner
+from pyxsd.pipeline.values import DocumentProvenance, SourceRef
 from pyxsd.pipeline.values import FormatRef as PipelineFormatRef
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
@@ -1545,3 +1549,304 @@ def test_provider_available_without_evidence_and_fallback_mode_selection(
     assert route.state == "available"
     assert route.steps[0].transport == "in-process"
     assert route.steps[0].requirement_ids == (DIRECT_PYTHON,)
+
+
+ALIAS_MANIFEST = """catalog_version = 1
+manifest_id = "preflight/aliased-requirement"
+namespace = "demo"
+manifest_revision = "1"
+
+[aliases]
+"requirement/alias-service" = "requirement/real-service@1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[requirements.real-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "ALIAS_READY" }
+setup = { summary = "Configure the aliased service." }
+
+[transforms.direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/alias-service"] }]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+
+
+def test_aliased_mode_requirement_uses_canonical_ids(tmp_path, store, monkeypatch):
+    catalog = _write_catalog(tmp_path, ALIAS_MANIFEST)
+    canonical = ref("requirement", "real-service")
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+        environment={"ALIAS_READY": "yes"},
+    )
+    described = preflight.describe(FORMULA)
+    assert [(c.requirement_id, c.transform_id, c.transport) for c in described.candidates] == [
+        (canonical, ref("transform", "direct"), "in-process")
+    ]
+    assert described.modes[0].requirement_ids == (canonical,)
+    assert described.routes[0].steps[0].requirement_ids == (canonical,)
+    checked = preflight.check(FORMULA)
+    assert checked.candidates[0].requirement_id == canonical
+    assert checked.candidates[0].state == "available"
+    assert checked.modes[0].requirement_ids == (canonical,)
+    assert checked.routes[0].steps[0].requirement_ids == (canonical,)
+    assert checked.routes[0].state == "available"
+
+
+def test_route_step_requirement_ids_resolve_aliases(tmp_path, store, monkeypatch):
+    catalog = _write_catalog(tmp_path, ALIAS_MANIFEST)
+    source = PipelineFormatRef("application/xml", catalog_id=BAR, representation="xdm-document")
+    target = PipelineFormatRef(
+        "application/vnd.demo.foo+xml", catalog_id=FOO, representation="xdm-document"
+    )
+    document = PipelineDocument(
+        (),
+        source,
+        provenance=DocumentProvenance(SourceRef("formula-input")),
+    )
+    policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store)
+    result = RoutePlanner(
+        catalog, providers=_providers(catalog, _available), resource_policy=policy
+    ).routes(document, target, source=source, formula=FORMULA)
+    routes = (*result.available, *result.blocked)
+    assert routes
+    assert all(
+        route.steps[0].requirement_ids == (ref("requirement", "real-service"),) for route in routes
+    )
+
+
+@pytest.mark.parametrize(
+    ("damage", "detail"),
+    [("missing", "No such file"), ("corrupt", "SHA-256")],
+)
+def test_shared_formula_resource_failure_blocks_routes(
+    tmp_path, store, monkeypatch, damage, detail
+):
+    catalog = _catalog(tmp_path)
+    _patch_python(monkeypatch)
+    path = tmp_path / "bar-to-foo.xsl"
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"corrupt")
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+        environment={},
+    )
+    described = preflight.describe(FORMULA)
+    assert described.routes and all(route.state == "declared" for route in described.routes)
+    report = preflight.check(FORMULA)
+    route = _routes(report)[(DIRECT,)]
+    assert route.state == "blocked"
+    commands = [item.command for item in route.instructions]
+    assert any(
+        f"resource {ref('resource', 'stylesheet')}:" in command and detail in command
+        for command in commands
+    )
+
+
+def test_transform_only_resource_blocks_only_dependent_route(tmp_path, store, monkeypatch):
+    extra_bytes = b"transform-only asset\n"
+    catalog = _catalog(
+        tmp_path,
+        extra=f"""
+[resources.extra]
+revision = "1"
+path = "extra.txt"
+sha256 = "{sha256(extra_bytes).hexdigest()}"
+media_type = "text/plain"
+
+[transforms.extra-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+resources = {{ extra = "resource/extra@1" }}
+
+[transforms.extra-route-2]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+resources = {{ extra = "resource/extra@1" }}
+""",
+    )
+    extra_path = tmp_path / "extra.txt"
+    extra_path.write_bytes(extra_bytes)
+    _patch_python(monkeypatch)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=_providers(catalog, _available),
+        platform="linux",
+        environment={},
+    )
+    available = preflight.check(FORMULA)
+    routes = _routes(available)
+    assert routes[(DIRECT,)].state == "available"
+    assert routes[(ref("transform", "extra-route"),)].state == "available"
+    extra_path.unlink()
+    blocked = preflight.check(FORMULA)
+    routes = _routes(blocked)
+    assert routes[(DIRECT,)].state == "available"
+    assert routes[(DIRECT,)].instructions == ()
+    extra_route = routes[(ref("transform", "extra-route"),)]
+    assert extra_route.state == "blocked"
+    assert any(
+        f"resource {ref('resource', 'extra')}:" in item.command for item in extra_route.instructions
+    )
+
+
+TRANSPORT_SCOPE_MANIFEST = """catalog_version = 1
+manifest_id = "preflight/transport-scope"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.main]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:main"
+capabilities = ["convert"]
+
+[providers.cli-only]
+revision = "1"
+kind = "python"
+distribution = "cli-tools"
+entry_point = "demo:cli"
+capabilities = ["convert"]
+
+[requirements.inproc-ready]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "INPROC_READY" }
+setup = { summary = "Configure in-process." }
+
+[requirements.cli-tool]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc", version = ">=1" }
+setup = { summary = "Install the CLI tool." }
+
+[transforms.inproc-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/main@1"
+capability = "convert"
+modes = [{ transport = "in-process", requirements = ["requirement/inproc-ready@1"] }]
+
+[transforms.cli-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/cli-only@1"
+capability = "convert"
+modes = [{ transport = "cli", requirements = ["requirement/cli-tool@1"] }]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+
+
+def test_transport_filter_skips_excluded_probes_and_checks(tmp_path, store, monkeypatch):
+    catalog = _write_catalog(tmp_path, TRANSPORT_SCOPE_MANIFEST)
+    probed = []
+    supports_calls = []
+
+    def probe(context):
+        identity = str(context.provider_id)
+        probed.append(identity)
+        if "/cli-only@" in identity:
+            pytest.fail("excluded provider was probed")
+        return ProviderProbe(
+            context.provider_id,
+            True,
+            frozenset({"convert"}),
+            "Main runtime",
+            "1",
+            {},
+            None,
+        )
+
+    def supports(transport, policy, context=None):
+        supports_calls.append((str(context.provider_id), transport))
+        return transport == "in-process"
+
+    registry = _providers(catalog, probe, supports=supports)
+    monkeypatch.setattr(shutil, "which", _forbidden)
+    monkeypatch.setattr(subprocess, "run", _forbidden)
+    monkeypatch.setattr(importlib.metadata, "version", _forbidden)
+    preflight = api.FormulaPreflight(
+        catalog,
+        store,
+        providers=registry,
+        platform="linux",
+        environment={"INPROC_READY": "yes"},
+    )
+    described = preflight.describe(FORMULA, transport="in-process")
+    assert [c.requirement_id for c in described.candidates] == [ref("requirement", "inproc-ready")]
+    assert {m.transport for m in described.modes} == {"in-process"}
+    assert routes_transforms(described) == {(ref("transform", "inproc-route"),)}
+    report = preflight.check(FORMULA, transport="in-process")
+    main_provider = ref("provider", "main")
+    assert probed == [main_provider]
+    assert all(transport == "in-process" for _, transport in supports_calls)
+    assert [c.requirement_id for c in report.candidates] == [ref("requirement", "inproc-ready")]
+    assert report.candidates[0].state == "available"
+    assert [provider.provider_id for provider in report.providers] == [main_provider]
+    assert {m.transport for m in report.modes} == {"in-process"}
+    assert routes_transforms(report) == {(ref("transform", "inproc-route"),)}
+    assert _routes(report)[(ref("transform", "inproc-route"),)].state == "available"

@@ -27,6 +27,7 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.catalog.formulas import (
+    _extension_dependencies,
     _extension_requirements,
     _formula_extensions,
     _named_resources,
@@ -35,6 +36,7 @@ from pyxsd.catalog.formulas import (
     _requirement,
     _target,
     _target_record,
+    _transform_resources,
     resolve_formula,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogRef
@@ -432,8 +434,8 @@ class _CandidateKey(NamedTuple):
         return self.transform or "", self.transport or "", self.requirement, str(self.formula)
 
 
-def _requirement_id(reference: CatalogRef) -> str:
-    return str(reference) if reference.revision is None else str(reference.to_id())
+def _requirement_ids(catalog: Catalog, references: Iterable[CatalogRef]) -> tuple[str, ...]:
+    return tuple(str(_requirement(catalog, reference).id) for reference in references)
 
 
 def _format_name(value: FormatRef) -> str:
@@ -549,7 +551,31 @@ class FormulaPreflight:
         catalog = self._catalog
         formula = resolved.formula
         discovered = self._discover(resolved, extension_policy=extension_policy)
-        transforms = self._relevant_transforms(catalog, discovered)
+        all_transforms = self._relevant_transforms(catalog, discovered)
+        if transport is not None:
+            if not any(
+                mode.transport == transport
+                for transform in all_transforms.values()
+                for mode in transform.modes
+            ):
+                raise ValueError(f"no discovered transform declares transport {transport!r}")
+            transforms = {
+                key: transform
+                for key, transform in all_transforms.items()
+                if any(mode.transport == transport for mode in transform.modes)
+            }
+            scoped_modes = {
+                key: tuple(mode for mode in transform.modes if mode.transport == transport)
+                for key, transform in transforms.items()
+            }
+            discovered = tuple(
+                route
+                for route in discovered
+                if all(str(step.transform_id) in transforms for step in route.steps)
+            )
+        else:
+            transforms = all_transforms
+            scoped_modes = {key: transform.modes for key, transform in transforms.items()}
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         for ref in formula.requirements:
             record = _requirement(catalog, ref)
@@ -560,7 +586,7 @@ class FormulaPreflight:
             key = _CandidateKey(None, None, str(record.id), formula.id)
             declarations[key] = record
         for transform in transforms.values():
-            for mode in transform.modes:
+            for mode in scoped_modes[str(transform.id)]:
                 for ref in mode.requirements:
                     record = _requirement(catalog, ref)
                     key = _CandidateKey(
@@ -587,6 +613,8 @@ class FormulaPreflight:
         ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
         outcomes: dict[_CandidateKey, _Outcome] = {}
         extra_instructions: dict[_CandidateKey, tuple[SetupInstruction, ...]] = {}
+        shared_resource_issues: tuple[SetupInstruction, ...] = ()
+        transform_resource_issues: dict[str, tuple[SetupInstruction, ...]] = {}
         if not describe:
             local: dict[str, _Outcome] = {}
             for key in ordered_keys:
@@ -599,6 +627,31 @@ class FormulaPreflight:
                 merged, instructions = self._merge_provider(record, outcome, ordered_probes)
                 outcomes[key] = merged
                 extra_instructions[key] = instructions
+            resource_outcomes: dict[CatalogId, _Outcome] = {}
+            shared_resources: dict[CatalogId, ResourceRecord] = {
+                record.id: record for record in resolved.resources.values()
+            }
+            if resolved.profile is not None:
+                for dependency in _profile_dependencies(catalog, resolved.profile):
+                    if isinstance(dependency, SchemaRecord):
+                        resource = cast(ResourceRecord, _target(catalog, dependency.resource))
+                        shared_resources[resource.id] = resource
+            for dependency in _extension_dependencies(catalog, extensions):
+                if isinstance(dependency, ResourceRecord):
+                    shared_resources[dependency.id] = dependency
+            shared_resource_issues = self._resource_issues(
+                shared_resources.values(), resource_outcomes
+            )
+            for transform in transforms.values():
+                transform_id = str(transform.id)
+                own_resources = (
+                    record
+                    for record in _transform_resources(catalog, transform, {}).values()
+                    if record.id not in shared_resources
+                )
+                resource_issues = self._resource_issues(own_resources, resource_outcomes)
+                if resource_issues:
+                    transform_resource_issues[transform_id] = resource_issues
         candidates = tuple(
             self._candidate(
                 key,
@@ -624,8 +677,8 @@ class FormulaPreflight:
             provider = cast(ProviderRecord, _target(catalog, transform.provider))
             evidence = provider_evidence[provider.id]
             transform_id = str(transform.id)
-            for mode in transform.modes:
-                requirement_ids = tuple(_requirement_id(ref) for ref in mode.requirements)
+            for mode in scoped_modes[transform_id]:
+                requirement_ids = _requirement_ids(catalog, mode.requirements)
                 if describe:
                     state: Literal["declared", "available", "blocked"] = "declared"
                     issues: tuple[SetupInstruction, ...] = ()
@@ -662,41 +715,9 @@ class FormulaPreflight:
             mode_instructions=mode_instructions,
             provider_evidence=provider_evidence,
             transforms=transforms,
+            shared_resource_issues=shared_resource_issues,
+            transform_resource_issues=transform_resource_issues,
         )
-        if transport is not None:
-            if not any(
-                transport_key == transport
-                for transform in transforms.values()
-                for transport_key in (mode.transport for mode in transform.modes)
-            ):
-                raise ValueError(f"no discovered transform declares transport {transport!r}")
-            selected_transforms = {
-                str(transform.id)
-                for transform in transforms.values()
-                if any(mode.transport == transport for mode in transform.modes)
-            }
-            candidates = tuple(
-                candidate
-                for candidate in candidates
-                if candidate.transform_id is None or candidate.transport == transport
-            )
-            modes = [mode for mode in modes if mode.transport == transport]
-            routes = tuple(
-                route
-                for route in routes
-                if route.steps
-                and all(step.transport == transport for step in route.steps)
-                and all(step.transform_id in selected_transforms for step in route.steps)
-            )
-            providers = [
-                provider
-                for provider in providers
-                if any(
-                    str(cast(ProviderRecord, _target(catalog, transforms[item].provider)).id)
-                    == provider.provider_id
-                    for item in selected_transforms
-                )
-            ]
         profile = resolved.profile
         return SetupReport(
             str(formula.id),
@@ -707,6 +728,29 @@ class FormulaPreflight:
             tuple(modes),
             routes,
         )
+
+    def _resource_issues(
+        self,
+        records: Iterable[ResourceRecord],
+        outcomes: dict[CatalogId, _Outcome],
+    ) -> tuple[SetupInstruction, ...]:
+        issues: list[SetupInstruction] = []
+        for record in sorted(records, key=lambda item: str(item.id)):
+            outcome = outcomes.get(record.id)
+            if outcome is None:
+                outcome = self._resource(record)
+                outcomes[record.id] = outcome
+            state, detail = outcome
+            if state != "available":
+                issues.append(
+                    SetupInstruction(
+                        None,
+                        f"resource {record.id}: {detail}. Authorize the pinned "
+                        "resource under this policy or fetch it explicitly with "
+                        f"'pyxsd catalog fetch {record.id}'.",
+                    )
+                )
+        return tuple(issues)
 
     def _discover(
         self, resolved: ResolvedFormula, *, extension_policy: _PolicyInput
@@ -905,6 +949,8 @@ class FormulaPreflight:
         mode_instructions: Mapping[tuple[str, str], tuple[SetupInstruction, ...]],
         provider_evidence: Mapping[CatalogId, _ProviderEvidence],
         transforms: Mapping[str, TransformRecord],
+        shared_resource_issues: tuple[SetupInstruction, ...],
+        transform_resource_issues: Mapping[str, tuple[SetupInstruction, ...]],
     ) -> tuple[SetupRoute, ...]:
         shared_available = all(
             candidate.state in ("available", "declared")
@@ -941,9 +987,13 @@ class FormulaPreflight:
                             mode = candidate_mode
                             break
                 selected_transport = mode.transport
-                requirement_ids = tuple(_requirement_id(ref) for ref in mode.requirements)
+                requirement_ids = _requirement_ids(self._catalog, mode.requirements)
                 selected_transports.append((transform, selected_transport, requirement_ids))
             for transform, step_transport, requirement_ids in selected_transports:
+                step_resource_issues = transform_resource_issues.get(str(transform.id), ())
+                if step_resource_issues:
+                    step_available = False
+                    issues.extend(step_resource_issues)
                 mode_state = mode_states.get((str(transform.id), step_transport), "declared")
                 if not describe and mode_state != "available":
                     step_available = False
@@ -960,12 +1010,18 @@ class FormulaPreflight:
                         issues.extend(provider.report.instructions)
                 steps.append(SetupRouteStep(str(transform.id), step_transport, requirement_ids))
             if not describe:
+                issues.extend(shared_resource_issues)
                 for blocker in route.remediation:
                     issues.append(SetupInstruction(None, blocker.summary))
                 for candidate in candidates:
                     if candidate.transform_id is None and candidate.state != "available":
                         issues.extend(candidate.instructions)
-            available = describe or (shared_available and step_available and not route.remediation)
+            available = describe or (
+                shared_available
+                and step_available
+                and not route.remediation
+                and not shared_resource_issues
+            )
             formats = (
                 _format_name(route.steps[0].input_format),
                 *(_format_name(step.output_format) for step in route.steps),
@@ -1184,6 +1240,8 @@ class FormulaPreflight:
                 return "missing", str(error)
             except ResourceVerificationError as error:
                 return "incompatible", str(error)
+            except CatalogError as error:
+                return "unverified", str(error)
             return "available", view.source
         if self._policy is None or self._policy.fetch_mode is not FetchMode.OFFLINE:
             return "unverified", "preflight never fetches; no offline resource policy was supplied"
