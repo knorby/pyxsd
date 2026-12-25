@@ -17,6 +17,7 @@ from pyxsd.catalog.formulas import (
     _dependencies,
     _extension_dependencies,
     _extension_requirements,
+    _profile_dependencies,
     _requirement,
     _target,
 )
@@ -29,6 +30,7 @@ from pyxsd.catalog.records import (
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
+    SchemaRecord,
     TransformRecord,
 )
 from pyxsd.catalog.resources import ResolvedResource
@@ -370,19 +372,11 @@ def acquire_route_resources(
 
 
 def _profile_resources(catalog, profile: ProfileRecord) -> tuple[ResourceRecord, ...]:
-    from pyxsd.catalog.records import SchemaRecord
-
     resources = []
     for record in _profile_dependencies(catalog, profile):
         if isinstance(record, SchemaRecord):
             resources.append(cast(ResourceRecord, _target(catalog, record.resource)))
     return tuple(resources)
-
-
-def _profile_dependencies(catalog, profile: ProfileRecord):
-    from pyxsd.catalog.formulas import _profile_dependencies as dependencies
-
-    yield from dependencies(catalog, profile)
 
 
 def _prepare_route(

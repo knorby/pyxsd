@@ -38,9 +38,6 @@ class _RouteContext:
     formula: ResolvedFormula | None = None
     extension_policy: _PolicyInput = None
     static_blocked: bool = False
-    # ``Any`` keeps dataclass annotation evaluation from importing the routes
-    # module (and the whole processing stack) when ``Pipeline`` is loaded.
-    draft: Any = None
 
 
 @final
@@ -250,7 +247,7 @@ class Pipeline:
         association_settings: AssociationSettings | None = None,
         association_program: AssociationProgram | None = None,
         preferences: _pipeline.RoutePreferences | None = None,
-        formula: str | CatalogId | CatalogRef | FormulaRecord | None = None,
+        formula: str | CatalogId | CatalogRef | FormulaRecord | ResolvedFormula | None = None,
         extension_policy: _pyxsd.ExtensionPolicy | Literal["off"] | None = None,
     ) -> _pipeline.RouteSet:
         """Enumerate ranked available and blocked routes to ``target``.
@@ -262,7 +259,8 @@ class Pipeline:
         consumed as-is and cannot be combined with enabled settings.
         Planning never executes a transform or fetches a resource.
 
-        When ``formula`` is supplied, its ports, profile, bindings,
+        When ``formula`` is supplied (a selection reference or a
+        :class:`~pyxsd.catalog.ResolvedFormula`), its ports, profile, bindings,
         guarantees, resources, and requirements constrain the same bounded
         format-graph search used by ordinary route discovery. Every direct and
         indirect candidate remains visible; the formula does not name steps.
