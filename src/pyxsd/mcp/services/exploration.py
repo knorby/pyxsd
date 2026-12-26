@@ -975,7 +975,7 @@ class ExplorationService:
             return schema_ref
         from pyxsd.catalog.records import ResourceRecord
 
-        resource = cast(ResourceRecord, catalog.resolve(record.resource))
+        resource = cast(ResourceRecord, catalog._resolve_ref(record.resource))
         matches = [item for item in capture.files if item.digest == resource.sha256]
         if len(matches) != 1:
             return None

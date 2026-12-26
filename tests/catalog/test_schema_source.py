@@ -2272,6 +2272,53 @@ def test_host_resource_policy_intersects_declared_response_limit(tmp_path):
     assert smaller.requests == [ROOT_URL]
 
 
+def test_local_only_compilation_preserves_host_parser_policy_and_cache_key(
+    tmp_path, embedded_catalog
+):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.remote import RemoteLimits
+    from pyxsd.resource_policy import ResourcePolicyError
+
+    catalog, _ = embedded_catalog
+    cache = tmp_path / "local-policy-cache"
+    shallow = RemoteResourcePolicy(limits=RemoteLimits(xml_depth=1))
+    source = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=shallow)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        source.compile()
+
+    host_policy = CatalogResourcePolicy(
+        catalog,
+        shallow,
+        store=VerifiedResourceStore(ResourceCache(tmp_path / "local-host-store"), ResourceLimits()),
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    host_source = catalog.schema_source(SCHEMA_ID, resource_policy=host_policy)
+    with pytest.raises(ResourcePolicyError, match="max_depth=1"):
+        host_source.compile()
+
+    first_host = RemoteResourcePolicy(limits=RemoteLimits(xml_depth=64))
+    second_host = RemoteResourcePolicy(limits=RemoteLimits(xml_depth=65))
+    first = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=first_host)
+    second = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=second_host)
+    first_schema = first.compile()
+    second_schema = second.compile()
+    assert first_schema is not second_schema
+    assert first.compile() is first_schema
+    assert second.compile() is second_schema
+
+    tight_host = RemoteResourcePolicy(limits=RemoteLimits(response_bytes=1))
+    tight = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=tight_host)
+    assert not tight.compile().parse(StringIO(VALID_XML)).report.has_errors
+
+    capacity = ResourceLimits().source_bytes
+    wide_host = RemoteResourcePolicy(
+        limits=RemoteLimits(response_bytes=capacity, closure_bytes=RemoteLimits().closure_bytes)
+    )
+    wide = catalog.schema_source(SCHEMA_ID, cache_root=cache, remote_policy=wide_host)
+    assert not wide.compile().parse(StringIO(VALID_XML)).report.has_errors
+
+
 def test_host_resource_policy_origin_intersection_and_custom_authorizer(tmp_path, embedded_catalog):
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.settings import FetchMode
@@ -2359,13 +2406,28 @@ def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
     grant_only = Catalog.load([FileCatalogSource(grant_only_manifest)])
     grant_host = CatalogResourcePolicy(
         grant_only,
-        RemoteResourcePolicy(allowed_origins=[ORIGIN]),
+        RemoteResourcePolicy(),
         store=store,
         fetch_mode=FetchMode.OFFLINE,
     )
     grant_source = grant_only.schema_source(SCHEMA_ID, resource_policy=grant_host)
     grant_schema = grant_source.compile()
     assert not grant_schema.parse(StringIO("<root>ok</root>")).report.has_errors
+    assert [str(view.record_id) for view in grant_source.fetch()] == [ENTRY_RESOURCE]
+    assert transport.requests == [ROOT_URL]
+
+    class CustomHost(RemoteResourcePolicy):
+        def _chain_authorizer(self, source, *, base, purpose):
+            return lambda chains: None
+
+    custom_host = CatalogResourcePolicy(
+        catalog,
+        CustomHost(),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    custom_source = catalog.schema_source(SCHEMA_ID, resource_policy=custom_host)
+    assert not custom_source.compile().parse(StringIO("<root>ok</root>")).report.has_errors
 
     wrong_manifest = tmp_path / "wrong-origin.toml"
     wrong_manifest.write_text(
@@ -2407,3 +2469,104 @@ def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
     )
     local_source = local.schema_source(SCHEMA_ID, resource_policy=local_host)
     assert not local_source.compile().parse(StringIO("<root>ok</root>")).report.has_errors
+
+
+def test_schema_closure_alias_duplicates_fail_at_catalog_load(tmp_path):
+    resources = resource_block("entry", path="entry.xsd", content=SIMPLE_XSD)
+    alias_table = '[aliases]\n"resource/entry" = "resource/entry@1"\n'
+    for index, alias_ref in enumerate(("resource/entry", "catalog:demo/resource/entry")):
+        manifest = tmp_path / f"alias-duplicate-{index}.toml"
+        manifest.write_text(
+            HEADER
+            + resources
+            + schema_block(closure=f'["resource/entry@1", "{alias_ref}"]')
+            + alias_table,
+            encoding="utf-8",
+        )
+        (tmp_path / "entry.xsd").write_bytes(SIMPLE_XSD)
+        with pytest.raises(CatalogDefinitionError, match="duplicate") as caught:
+            Catalog.load([FileCatalogSource(manifest)])
+        assert caught.value.path == ("closure", 1)
+
+    missing = tmp_path / "alias-missing-entry.toml"
+    missing.write_text(
+        HEADER
+        + resources
+        + resource_block("other", path="other.xsd", content=SIMPLE_XSD)
+        + schema_block(closure='["resource/other@1"]')
+        + alias_table,
+        encoding="utf-8",
+    )
+    (tmp_path / "other.xsd").write_bytes(SIMPLE_XSD)
+    # Entry alias resolves to entry@1, absent from the closure at catalog load.
+    missing_text = missing.read_text(encoding="utf-8").replace(
+        'resource = "resource/entry@1"', 'resource = "resource/entry"', 1
+    )
+    missing.write_text(missing_text, encoding="utf-8")
+    with pytest.raises(CatalogDefinitionError, match="entry resource") as caught:
+        Catalog.load([FileCatalogSource(missing)])
+    assert caught.value.path == ("closure",)
+
+
+def test_schema_aliased_entry_resource_resolves_through_catalog(tmp_path):
+    entry = resource_block("entry", path="entry.xsd", content=ENTRY_XSD)
+    imported = resource_block("imported", path="imported.xsd", content=IMPORTED_XSD)
+    alias_table = '[aliases]\n"resource/entry" = "resource/entry@1"\n'
+    for index, alias_ref in enumerate(("resource/entry", "catalog:demo/resource/entry")):
+        directory = tmp_path / f"alias-entry-{index}"
+        directory.mkdir()
+        (directory / "entry.xsd").write_bytes(ENTRY_XSD)
+        (directory / "imported.xsd").write_bytes(IMPORTED_XSD)
+        manifest = directory / "catalog.toml"
+        manifest.write_text(
+            HEADER
+            + entry
+            + imported
+            + schema_block(
+                closure='["resource/entry@1", "resource/imported@1"]',
+            ).replace('resource = "resource/entry@1"', f"resource = {alias_ref!r}", 1)
+            + alias_table,
+            encoding="utf-8",
+        )
+        # schema_block defaults resource to entry@1; replace only the schema resource line.
+        catalog = Catalog.load([FileCatalogSource(manifest)])
+        source = catalog.schema_source(SCHEMA_ID, cache_root=directory / "cache")
+        assert [str(record.id) for record in source.closure] == [
+            ENTRY_RESOURCE,
+            IMPORTED_RESOURCE,
+        ]
+        schema = source.compile()
+        assert not schema.parse(StringIO(VALID_XML)).report.has_errors
+        assert schema.parse(StringIO(INVALID_XML)).report.has_errors
+
+
+def test_schema_aliased_resolver_resource_resolves_through_catalog(tmp_path):
+    catalog_xml = b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog"/>'
+    alias_table = '[aliases]\n"resource/catalog" = "resource/catalog@1"\n'
+    for index, alias_ref in enumerate(("resource/catalog", "catalog:demo/resource/catalog")):
+        directory = tmp_path / f"alias-resolver-{index}"
+        directory.mkdir()
+        (directory / "entry.xsd").write_bytes(SIMPLE_XSD)
+        (directory / "catalog.xml").write_bytes(catalog_xml)
+        manifest = directory / "catalog.toml"
+        manifest.write_text(
+            HEADER
+            + resource_block("entry", path="entry.xsd", content=SIMPLE_XSD)
+            + resource_block("catalog", path="catalog.xml", content=catalog_xml)
+            + schema_block(
+                closure='["resource/entry@1", "resource/catalog@1"]',
+                resolver=(
+                    f'{{ kind = "oasis-xml-catalog", resource = "{alias_ref}", '
+                    'base_uri = "https://schemas.example/catalog.xml" }'
+                ),
+            )
+            + alias_table,
+            encoding="utf-8",
+        )
+        catalog = Catalog.load([FileCatalogSource(manifest)])
+        source = catalog.schema_source(SCHEMA_ID, cache_root=directory / "cache")
+        schema = source.compile()
+        assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
+        if index == 0:
+            with pytest.raises(TypeError, match="CatalogRef"):
+                catalog._resolve_ref("resource/catalog")  # type: ignore[arg-type]

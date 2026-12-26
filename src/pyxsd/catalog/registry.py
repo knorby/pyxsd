@@ -293,6 +293,15 @@ class Catalog:
                 f"alias {reference} target {target} from CatalogSettings.aliases names no record"
             ) from None
 
+    def _resolve_ref(self, reference: CatalogRef) -> CatalogRecord:
+        """Resolve a declared record reference, including relative aliases."""
+        if not isinstance(reference, CatalogRef):
+            raise TypeError("reference must be a CatalogRef")
+        if reference.revision is None and reference.relative:
+            key = f"catalog:{reference.namespace}/{reference.kind.value}/{reference.name}"
+            return self.resolve(key)
+        return self.resolve(reference)
+
     def fetch(
         self,
         refs: Iterable[str | CatalogRef | CatalogId],
@@ -430,7 +439,7 @@ class Catalog:
         if not isinstance(record, (SchemaRecord, FormatRecord)):
             raise CatalogDefinitionError(f"extension target {record.id} must be a schema or format")
         resource = (
-            cast(ResourceRecord, self.resolve(record.resource))
+            cast(ResourceRecord, self._resolve_ref(record.resource))
             if isinstance(record, SchemaRecord)
             else None
         )
@@ -782,6 +791,7 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         )
 
     _check_references(selected, selected_provenance, aliases)
+    _check_schema_closures(selected, aliases)
 
     contributing = set(selected_provenance.values())
     for declarers_for_alias in alias_declarers.values():
@@ -835,6 +845,38 @@ def _check_references(
                 _check_reference(
                     record, source_id, reference_field.name, path, reference, selected, aliases
                 )
+
+
+def _resolved_reference_id(reference: CatalogRef, aliases: Mapping[str, str]) -> str:
+    if reference.revision is not None:
+        return str(reference.to_id())
+    key = f"catalog:{reference.namespace}/{reference.kind.value}/{reference.name}"
+    return aliases.get(key, key)
+
+
+def _check_schema_closures(
+    selected: Mapping[str, CatalogRecord], aliases: Mapping[str, str]
+) -> None:
+    """Require canonical closure identity and exactly one entry resource."""
+    for identity in sorted(selected):
+        record = selected[identity]
+        if not isinstance(record, SchemaRecord):
+            continue
+        closure = cast(tuple[CatalogRef, ...], record.closure)
+        seen: set[str] = set()
+        for index, reference in enumerate(closure):
+            target = _resolved_reference_id(reference, aliases)
+            if target in seen:
+                raise CatalogDefinitionError(
+                    f"closure contains duplicate resource {reference}", path=("closure", index)
+                )
+            seen.add(target)
+        entry = _resolved_reference_id(record.resource, aliases)
+        if entry not in seen:
+            raise CatalogDefinitionError(
+                "closure must include the schema entry resource exactly once",
+                path=("closure",),
+            )
 
 
 def _check_reference(

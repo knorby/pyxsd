@@ -1144,7 +1144,11 @@ class SchemaRecord(_Record):
                     f"closure contains duplicate resource {reference}", path=("closure", index)
                 )
             seen.add(reference)
-        if self.resource not in seen:
+        if not closure or (
+            self.resource.revision is not None
+            and all(reference.revision is not None for reference in closure)
+            and self.resource not in seen
+        ):
             raise CatalogDefinitionError(
                 "closure must include the schema entry resource exactly once",
                 path=("closure",),

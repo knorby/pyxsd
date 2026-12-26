@@ -103,7 +103,7 @@ class SchemaSource:
     def closure(self) -> tuple[ResourceRecord, ...]:
         """Return the ordered closure as resolved resource records."""
         return tuple(
-            cast(ResourceRecord, self._catalog.resolve(reference))
+            cast(ResourceRecord, self._catalog._resolve_ref(reference))
             for reference in cast(tuple[CatalogRef, ...], self._record.closure)
         )
 
@@ -269,7 +269,7 @@ class SchemaSource:
         else:
             effective, limits = self._effective_remote_policy(closure, require_acquisition=False)
             store = _compile_store(self._cache_root, limits)
-        entry = cast(ResourceRecord, self._catalog.resolve(record.resource))
+        entry = cast(ResourceRecord, self._catalog._resolve_ref(record.resource))
         resolver_info = self._resolver_info(record, closure)
         resolver = record.resolver
         cache_key: tuple[object, ...] | None = None
@@ -388,10 +388,43 @@ class SchemaSource:
             view.read_bytes()
         return views
 
+    def _local_capacity_policy(
+        self,
+        host: RemoteResourcePolicy | None,
+        closure: tuple[ResourceRecord, ...],
+    ) -> tuple[RemoteResourcePolicy, ResourceLimits]:
+        local_size = max((record.byte_size or 0 for record in closure), default=0)
+        source_bytes = max(ResourceLimits().source_bytes, local_size)
+        limits = ResourceLimits(source_bytes=source_bytes)
+        if host is None:
+            return RemoteResourcePolicy(), limits
+        if host.limits.response_bytes >= source_bytes and host.limits.closure_bytes >= source_bytes:
+            return host, limits
+        local_limits = replace(
+            host.limits,
+            response_bytes=max(host.limits.response_bytes, source_bytes),
+            closure_bytes=max(host.limits.closure_bytes, source_bytes),
+        )
+        effective = copy.copy(host)
+        RemoteResourcePolicy.__init__(
+            effective,
+            allowed_origins=sorted(_origin_text(origin) for origin in host.allowed_origins),
+            allow_remote_hints=host.allow_remote_hints,
+            allow_local_remote=host.allow_local_remote,
+            allow_private_addresses=host.allow_private_addresses,
+            limits=local_limits,
+            transport=host._transport,
+            resolver=host._resolver,
+        )
+        return effective, limits
+
     def _effective_host_policy(self, closure: tuple[ResourceRecord, ...]) -> RemoteResourcePolicy:
         host_catalog_policy = self._resource_policy
         assert host_catalog_policy is not None
         host = cast(RemoteResourcePolicy, host_catalog_policy.policy)
+        if not any(record.url is not None for record in closure):
+            effective, _ = self._local_capacity_policy(host, closure)
+            return effective
         acquisition = self._record.acquisition
         declared = (
             {_origin_key(origin) for origin in acquisition.origins}
@@ -412,7 +445,7 @@ class SchemaSource:
         custom_authorizer = (
             type(host)._chain_authorizer is not RemoteResourcePolicy._chain_authorizer
         )
-        if not custom_authorizer:
+        if not custom_authorizer and declared is not None:
             for record in remote_records:
                 assert record.url is not None
                 origin = _origin_key(record.url)
@@ -457,7 +490,9 @@ class SchemaSource:
         resolver = record.resolver
         if resolver is None:
             return None
-        resolved = cast(ResourceRecord, self._catalog.resolve(cast(CatalogRef, resolver.resource)))
+        resolved = cast(
+            ResourceRecord, self._catalog._resolve_ref(cast(CatalogRef, resolver.resource))
+        )
         if str(resolved.id) not in {str(item.id) for item in closure}:
             raise CatalogDefinitionError(
                 f"resolver resource {resolved.id} is not declared in schema {record.id} closure",
@@ -508,14 +543,7 @@ class SchemaSource:
     ) -> tuple[RemoteResourcePolicy, ResourceLimits]:
         remote_records = [record for record in closure if record.url is not None]
         if not remote_records:
-            local_size = max(
-                (record.byte_size or 0 for record in closure),
-                default=0,
-            )
-            default_source_limit = ResourceLimits().source_bytes
-            return RemoteResourcePolicy(), ResourceLimits(
-                source_bytes=max(default_source_limit, local_size)
-            )
+            return self._local_capacity_policy(self._remote_policy, closure)
         acquisition = self._record.acquisition
         if require_acquisition:
             missing = []

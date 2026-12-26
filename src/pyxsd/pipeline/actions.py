@@ -501,7 +501,7 @@ def _resolve_action_record(
 ) -> _Record:
     try:
         parsed = CatalogRef.parse(ref, namespace) if isinstance(ref, str) else ref
-        record = catalog.resolve(parsed)
+        record = catalog._resolve_ref(parsed)
     except (CatalogError, KeyError) as exc:
         raise PlanDefinitionError(f"{action_id!r}: cannot resolve {ref!s}") from exc
     if not isinstance(record, kind):

@@ -524,12 +524,12 @@ def _schema_host_policy(ctx: _Context, catalog: Catalog, record: SchemaRecord) -
     acquisition = record.acquisition
     if acquisition is not None:
         origins.update(acquisition.origins)
-    entry = catalog.resolve(record.resource)
+    entry = catalog._resolve_ref(record.resource)
     if isinstance(entry, ResourceRecord) and entry.url is not None:
         origins.add(_origin_text(_origin_key(entry.url)))
     remote_records = []
     for reference in cast(tuple[Any, ...], record.closure):
-        resolved = catalog.resolve(reference)
+        resolved = catalog._resolve_ref(reference)
         if isinstance(resolved, ResourceRecord) and resolved.url is not None:
             remote_records.append(resolved)
     allow_network = bool(getattr(args, "allow_network", False))
@@ -647,7 +647,7 @@ def _load_native_document(
     data = Path(path).read_bytes()
     if binding == "json":
         if isinstance(record, SchemaRecord):
-            resource_record = catalog.resolve(record.resource)
+            resource_record = catalog._resolve_ref(record.resource)
             resource = ctx.catalog_policy().read(
                 str(resource_record.id), base=None, purpose="schema"
             )

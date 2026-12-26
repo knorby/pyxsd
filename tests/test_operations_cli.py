@@ -2376,6 +2376,84 @@ acquisition = {{ origins = ["{origin}"], max_response_bytes = 10 }}
     assert not (cache / "objects" / "sha256" / sha256(XSD).hexdigest()).exists()
 
 
+@pytest.mark.parametrize("alias_ref", ["resource/shapes", "catalog:remote/resource/shapes"])
+def test_cli_schema_host_policy_resolves_aliased_entry_resource(
+    workspace, capsys, tmp_path, monkeypatch, alias_ref
+):
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    from pyxsd.catalog import (
+        Catalog,
+        FileCatalogSource,
+        ResourceCache,
+        ResourceLimits,
+        VerifiedResourceStore,
+    )
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.remote import RemoteResourcePolicy
+
+    _, _, drawing, _ = workspace
+    origin = "https://schemas.example.org"
+    url = f"{origin}/shapes.xsd"
+    manifest = tmp_path / f"alias-{len(alias_ref)}.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+manifest_id = "cli/alias"
+namespace = "remote"
+manifest_revision = "1"
+
+[resources.shapes]
+revision = "1"
+url = "{url}"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[aliases]
+"resource/shapes" = "resource/shapes@1"
+
+[schemas.shapes]
+revision = "1"
+language = "xsd"
+resource = "{alias_ref}"
+acquisition = {{ origins = ["{origin}"], max_response_bytes = 1048576 }}
+""",
+        encoding="utf-8",
+    )
+    cache = tmp_path / f"alias-cache-{len(alias_ref)}"
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({url: response(url, XSD)})
+    store = VerifiedResourceStore(ResourceCache(cache), ResourceLimits())
+    seed = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=[origin],
+        ),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    catalog.fetch(["catalog:remote/resource/shapes@1"], store, seed)
+    events = _spy_schema_source(monkeypatch)
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        "catalog:remote/schema/shapes@1",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--json",
+    )
+    assert status == 0, error
+    host = events[-1]["kwargs"]["resource_policy"]
+    assert ("https", "schemas.example.org", 443) in host.policy.allowed_origins
+
+
 def test_json_schema_native_validation_stays_outside_schema_source(workspace, capsys, monkeypatch):
     _, _, _, native = workspace
     events = _spy_schema_source(monkeypatch)

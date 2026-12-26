@@ -874,7 +874,7 @@ resource = "resource/archive@1"
     catalog.fetch(["catalog:demo/resource/archive@1"], store, seed)
     policy = CatalogResourcePolicy(
         catalog,
-        RemoteResourcePolicy(allowed_origins=[origin]),
+        RemoteResourcePolicy(),
         store=store,
         fetch_mode=FetchMode.OFFLINE,
     )

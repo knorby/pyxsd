@@ -189,7 +189,7 @@ def resolve_catalog_target(
     for record in catalog.records.values():
         if not isinstance(record, SchemaRecord) or record.language not in languages:
             continue
-        resource = cast(ResourceRecord, catalog.resolve(record.resource))
+        resource = cast(ResourceRecord, catalog._resolve_ref(record.resource))
         matched = (
             resource.sha256 == captured.digest
             if captured is not None
@@ -384,7 +384,7 @@ def _load_capture_document(
         return outcome.native_document, binding
     if binding == "json":
         if isinstance(record, SchemaRecord):
-            resource_record = catalog.resolve(record.resource)
+            resource_record = catalog._resolve_ref(record.resource)
             resource = catalog_policy.read(str(resource_record.id), base=None, purpose="schema")
             format_assertion, format_typing = _json_schema_settings(record)
             if builder is None:
@@ -1129,7 +1129,7 @@ def _resolved_grammar_digest(catalog_policy: Any, record: Any) -> str:
 
     if not isinstance(record, SchemaRecord):
         return hashlib.sha256(str(record.id).encode("utf-8")).hexdigest()
-    resource = cast(ResourceRecord, catalog_policy.catalog.resolve(record.resource))
+    resource = cast(ResourceRecord, catalog_policy.catalog._resolve_ref(record.resource))
     view = _resolve_record(
         catalog_policy,
         resource,

@@ -171,7 +171,7 @@ def _verified_target(catalog: Catalog, view: ResolvedResource) -> SchemaRecord:
     matches = []
     for record in catalog.records.values():
         if isinstance(record, SchemaRecord) and _matches_resource(
-            cast(ResourceRecord, catalog.resolve(record.resource)), view
+            cast(ResourceRecord, catalog._resolve_ref(record.resource)), view
         ):
             matches.append(record)
     if len(matches) != 1:
