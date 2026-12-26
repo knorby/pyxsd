@@ -2224,6 +2224,95 @@ def test_host_resource_policy_validation_and_compile_uses_host_store(tmp_path, e
         tiny_source.compile()
 
 
+def test_host_resource_policy_intersects_declared_response_limit(tmp_path):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.remote import RemoteLimits
+    from pyxsd.resource_policy import ResourcePolicyError
+
+    manifest = tmp_path / "declared-limit.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(acquisition='{ origins = ["https://a.example"], max_response_bytes = 10 }'),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    assert len(SIMPLE_XSD) > 10
+
+    def build(host_limit: int, transport: FakeTransport) -> SchemaSource:
+        host = CatalogResourcePolicy(
+            catalog,
+            RemoteResourcePolicy(
+                transport=transport,
+                resolver=Resolver(),
+                allowed_origins=[ORIGIN],
+                limits=RemoteLimits(response_bytes=host_limit),
+            ),
+            store=VerifiedResourceStore(
+                ResourceCache(tmp_path / f"store-{host_limit}"), ResourceLimits()
+            ),
+            fetch_mode=FetchMode.ON_DEMAND,
+        )
+        return catalog.schema_source(SCHEMA_ID, resource_policy=host)
+
+    larger = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    source = build(1048576, larger)
+    with pytest.raises(ResourcePolicyError, match="response_bytes=10"):
+        source.fetch()
+    assert larger.requests == [ROOT_URL]
+    with pytest.raises(ResourcePolicyError, match="response_bytes=10"):
+        source.compile(allow_network=True)
+    assert larger.requests == [ROOT_URL, ROOT_URL]
+
+    smaller = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    narrow = build(5, smaller)
+    with pytest.raises(ResourcePolicyError, match="response_bytes=5"):
+        narrow.fetch()
+    assert smaller.requests == [ROOT_URL]
+
+
+def test_host_resource_policy_origin_intersection_and_custom_authorizer(tmp_path, embedded_catalog):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+
+    manifest = tmp_path / "narrowed-host.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(
+            acquisition='{ origins = ["https://a.example"], max_response_bytes = 1024 }'
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "narrow-store"), ResourceLimits())
+    narrowed_host = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(allowed_origins=["https://b.example"]),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    source = catalog.schema_source(SCHEMA_ID, resource_policy=narrowed_host)
+    with pytest.raises(CatalogDefinitionError, match="narrowed away") as caught:
+        source.compile()
+    assert caught.value.path == ("acquisition", "origins")
+
+    class CustomHost(RemoteResourcePolicy):
+        def _chain_authorizer(self, source, *, base, purpose):
+            return lambda chains: None
+
+    local_catalog, _ = embedded_catalog
+    local_host = CatalogResourcePolicy(
+        local_catalog,
+        CustomHost(),
+        store=VerifiedResourceStore(ResourceCache(tmp_path / "custom-store"), ResourceLimits()),
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    local_source = local_catalog.schema_source(SCHEMA_ID, resource_policy=local_host)
+    assert not local_source.compile().parse(StringIO(VALID_XML)).report.has_errors
+
+
 def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.settings import FetchMode
@@ -2252,7 +2341,7 @@ def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
 
     host = CatalogResourcePolicy(
         catalog,
-        RemoteResourcePolicy(),
+        RemoteResourcePolicy(allowed_origins=[ORIGIN]),
         store=store,
         fetch_mode=FetchMode.OFFLINE,
     )
@@ -2270,7 +2359,7 @@ def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
     grant_only = Catalog.load([FileCatalogSource(grant_only_manifest)])
     grant_host = CatalogResourcePolicy(
         grant_only,
-        RemoteResourcePolicy(),
+        RemoteResourcePolicy(allowed_origins=[ORIGIN]),
         store=store,
         fetch_mode=FetchMode.OFFLINE,
     )
@@ -2289,7 +2378,7 @@ def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
     wrong = Catalog.load([FileCatalogSource(wrong_manifest)])
     wrong_host = CatalogResourcePolicy(
         wrong,
-        RemoteResourcePolicy(),
+        RemoteResourcePolicy(allowed_origins=[ORIGIN]),
         store=store,
         fetch_mode=FetchMode.OFFLINE,
     )

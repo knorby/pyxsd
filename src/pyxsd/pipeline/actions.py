@@ -1125,18 +1125,34 @@ class _ProfileActions:
             else RelaxNgValidator(cast(RelaxNGSchema, compiled))
         )
         entry = self.record(schema.resource, ResourceRecord, action.id)
-        digest = (
-            entry.entry_sha256
-            if entry.archive_entry is not None and entry.entry_sha256 is not None
-            else entry.sha256
-        )
-        uri = (
-            entry.url
-            if entry.url is not None
-            else entry.path
-            if entry.path is not None
-            else str(entry.id)
-        )
+        if entry.archive_entry is not None:
+            from urllib.parse import urljoin
+
+            from pyxsd.catalog.fetch import _resolve_record
+
+            view = _resolve_record(
+                self.policy,
+                entry,
+                base=None,
+                purpose="schema",
+                refresh=False,
+                allow_network=False,
+            )
+            digest = view.digest
+            uri = (
+                f"{urljoin(entry.url, entry.archive_entry)}#{entry.id}"
+                if entry.url is not None
+                else view.source
+            )
+        else:
+            digest = entry.sha256
+            uri = (
+                entry.url
+                if entry.url is not None
+                else entry.path
+                if entry.path is not None
+                else str(entry.id)
+            )
         return _compiled_schema(
             adapter,
             options,

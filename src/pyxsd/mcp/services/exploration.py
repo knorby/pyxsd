@@ -45,8 +45,8 @@ from ..worker_protocol import (
 from ..workers import WorkerPool, capture_to_wire
 from .operations import (
     _catalog_error,
-    _grammar_digest_for_record,
     _OffersSource,
+    _resolved_grammar_digest,
     build_catalog_with_grants,
     narrow_extension_policy,
     resolve_catalog_target,
@@ -998,12 +998,33 @@ class ExplorationService:
             grant = await anyio.to_thread.run_sync(self.pipeline._stage_grant, catalog, root)
             yield grant
 
+    def _catalog_resource_policy(self, capture: InputCapture, catalog: Any) -> Any:
+        from pyxsd.catalog.cache import ResourceCache
+        from pyxsd.catalog.policy import CatalogResourcePolicy
+        from pyxsd.catalog.resources import VerifiedResourceStore
+        from pyxsd.catalog.settings import FetchMode
+        from pyxsd.remote import RemoteResourcePolicy
+
+        if self.pipeline is not None:
+            store = self.pipeline._store()
+            return self.pipeline._catalog_policy(catalog, store, allow_network=False)
+        cache = object.__new__(ResourceCache)
+        object.__setattr__(cache, "root", Path(capture.root) / ".pyxsd-cache")
+        store = VerifiedResourceStore(cache)
+        return CatalogResourcePolicy(
+            catalog,
+            RemoteResourcePolicy(),
+            store=store,
+            fetch_mode=FetchMode.OFFLINE,
+        )
+
     def _verify_item_provenance(
         self,
         item: Any,
         capture: InputCapture,
         record: Any,
         catalog: Any,
+        catalog_policy: Any,
         clean_schema_ref: SchemaRef | None,
         clean_ran: bool,
         clean_base_valid: bool | None,
@@ -1022,7 +1043,7 @@ class ExplorationService:
             entry.size,
         ):
             mismatches.append("document")
-        if prov.get("schema_sha256") != _grammar_digest_for_record(catalog, record):
+        if prov.get("schema_sha256") != _resolved_grammar_digest(catalog_policy, record):
             mismatches.append("schema_sha256")
         if clean_schema_ref is not None and prov.get("schema_fingerprint") != self._fingerprint(
             capture, clean_schema_ref
@@ -1197,6 +1218,7 @@ class ExplorationService:
                 capture,
                 record,
                 catalog,
+                self._catalog_resource_policy(capture, catalog),
                 clean_schema_ref,
                 clean_ran,
                 clean_base_valid,
@@ -1266,6 +1288,7 @@ class ExplorationService:
             from ..execution import ExtensionValidationItem
 
             catalog = self._validation_catalog(capture, request.catalog_manifests)
+            grammar_policy = self._catalog_resource_policy(capture, catalog)
             host_policy = self._host_policy()
             narrowed = narrow_extension_policy(host_policy, request)
             policy = narrowed if narrowed is not None else host_policy
@@ -1368,7 +1391,7 @@ class ExplorationService:
                 provenance = self._provenance(
                     capture, plans[pos][2], request.documents[pos].document.path
                 )
-                provenance["schema_sha256"] = _grammar_digest_for_record(catalog, record)
+                provenance["schema_sha256"] = _resolved_grammar_digest(grammar_policy, record)
                 synthetic_map[pos] = _local_disabled_result(
                     plans[pos][0],
                     base_valid,
@@ -1412,6 +1435,7 @@ class ExplorationService:
                     capture,
                     records[pos],
                     catalog,
+                    grammar_policy,
                     plans[pos][2] if clean_ran else None,
                     clean_ran,
                     clean_base_valid,

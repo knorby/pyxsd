@@ -263,8 +263,7 @@ class SchemaSource:
             self.fetch()
         closure = self.closure
         if self._resource_policy is not None:
-            self._validate_host_acquisition(closure)
-            effective = cast(RemoteResourcePolicy, self._resource_policy.policy)
+            effective = self._effective_host_policy(closure)
             store = self._resource_policy.store
             limits = store.limits
         else:
@@ -363,13 +362,20 @@ class SchemaSource:
     ) -> tuple[ResolvedResource, ...]:
         host = self._resource_policy
         assert host is not None
-        self._validate_host_acquisition(closure)
+        effective = self._effective_host_policy(closure)
+        fetch_policy = CatalogResourcePolicy(
+            host.catalog,
+            effective,
+            store=host.store,
+            fetch_mode=host.fetch_mode,
+            location_resolver=host.location_resolver,
+        )
         from pyxsd.catalog.fetch import _resolve_record
 
         allow_network = host.fetch_mode is FetchMode.ON_DEMAND
         views = tuple(
             _resolve_record(
-                host,
+                fetch_policy,
                 record,
                 base=None,
                 purpose="schema",
@@ -382,21 +388,68 @@ class SchemaSource:
             view.read_bytes()
         return views
 
-    def _validate_host_acquisition(self, closure: tuple[ResourceRecord, ...]) -> None:
+    def _effective_host_policy(self, closure: tuple[ResourceRecord, ...]) -> RemoteResourcePolicy:
+        host_catalog_policy = self._resource_policy
+        assert host_catalog_policy is not None
+        host = cast(RemoteResourcePolicy, host_catalog_policy.policy)
         acquisition = self._record.acquisition
-        if acquisition is None or not acquisition.origins:
-            return
-        declared = {_origin_key(origin) for origin in acquisition.origins}
-        for record in closure:
-            if record.url is None:
-                continue
+        declared = (
+            {_origin_key(origin) for origin in acquisition.origins}
+            if acquisition is not None and acquisition.origins
+            else None
+        )
+        remote_records = [record for record in closure if record.url is not None]
+        for record in remote_records:
+            assert record.url is not None
             origin = _origin_key(record.url)
-            if origin not in declared:
+            if declared is not None and origin not in declared:
                 raise CatalogDefinitionError(
                     f"resource {record.id} origin {_origin_text(origin)} is not allowed "
                     f"by schema {self._record.id} acquisition origins",
                     path=("acquisition", "origins"),
                 )
+        host_origins = host.allowed_origins
+        custom_authorizer = (
+            type(host)._chain_authorizer is not RemoteResourcePolicy._chain_authorizer
+        )
+        if not custom_authorizer:
+            for record in remote_records:
+                assert record.url is not None
+                origin = _origin_key(record.url)
+                if origin not in host_origins:
+                    raise CatalogDefinitionError(
+                        f"resource {record.id} origin {_origin_text(origin)} is narrowed away "
+                        f"by the host resource_policy for schema {self._record.id}",
+                        path=("acquisition", "origins"),
+                    )
+        if custom_authorizer:
+            effective_origins = host_origins
+        elif declared is not None:
+            effective_origins = host_origins & declared
+        else:
+            effective_origins = host_origins
+        allowed = sorted(_origin_text(origin) for origin in effective_origins)
+        declared_max = acquisition.max_response_bytes if acquisition is not None else None
+        limits = host.limits
+        if declared_max is not None:
+            limits = replace(limits, response_bytes=min(limits.response_bytes, declared_max))
+        if (
+            allowed == sorted(_origin_text(origin) for origin in host_origins)
+            and limits == host.limits
+        ):
+            return host
+        effective = copy.copy(host)
+        RemoteResourcePolicy.__init__(
+            effective,
+            allowed_origins=allowed,
+            allow_remote_hints=host.allow_remote_hints,
+            allow_local_remote=host.allow_local_remote,
+            allow_private_addresses=host.allow_private_addresses,
+            limits=limits,
+            transport=host._transport,
+            resolver=host._resolver,
+        )
+        return effective
 
     def _resolver_info(
         self, record: SchemaRecord, closure: tuple[ResourceRecord, ...]

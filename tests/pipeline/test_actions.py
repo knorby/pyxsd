@@ -760,6 +760,135 @@ def test_validate_selector_and_generated_ids_do_not_replace_actions(
     assert result.actions["checked.select"].validity is Validity.NOT_EVALUATED
 
 
+def test_profile_archive_schema_without_entry_pin_uses_selected_member_digest(
+    tmp_path, document_from_xml
+):
+    import io
+    import zipfile
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dir/main.xsd", XSD)
+    archive_bytes = archive.getvalue()
+    (tmp_path / "schema.zip").write_bytes(archive_bytes)
+    manifest = tmp_path / "archive-profile.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+manifest_id = "pipeline/test_actions/archive"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.doc]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/xml"
+
+[resources.archive]
+revision = "1"
+path = "schema.zip"
+media_type = "application/zip"
+sha256 = "{sha256(archive_bytes).hexdigest()}"
+archive_entry = "dir/main.xsd"
+
+[schemas.archive]
+revision = "1"
+language = "xsd"
+resource = "resource/archive@1"
+""",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(),
+        store=VerifiedResourceStore(ResourceCache(tmp_path / "cache")),
+    )
+    document = document_from_xml(b"<root>ok</root>")
+    plan = ProfileCompiler(resource_policy=policy).compile(
+        profile(ActionSpec("root-check", "validate", {"schema": "schema/archive@1"})),
+        document=document,
+    )
+    adapter = plan.nodes["root-check"].adapter
+    assert adapter.content_sha256 == sha256(XSD).hexdigest()
+    assert adapter.content_sha256 != sha256(archive_bytes).hexdigest()
+    assert adapter.resolved_uri == str((tmp_path / "schema.zip").resolve())
+    assert execute_plan(plan, document).validity is Validity.VALID
+
+
+def test_profile_remote_archive_schema_uses_member_uri_and_digest(tmp_path, document_from_xml):
+    import io
+    import zipfile
+
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    from pyxsd.catalog import ResourceLimits
+    from pyxsd.catalog.settings import FetchMode
+
+    origin = "https://a.example"
+    url = f"{origin}/schema.zip"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dir/main.xsd", XSD)
+    archive_bytes = archive.getvalue()
+    manifest = tmp_path / "remote-archive-profile.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+manifest_id = "pipeline/test_actions/remote-archive"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.doc]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/xml"
+
+[resources.archive]
+revision = "1"
+url = "{url}"
+media_type = "application/zip"
+sha256 = "{sha256(archive_bytes).hexdigest()}"
+archive_entry = "dir/main.xsd"
+
+[schemas.archive]
+revision = "1"
+language = "xsd"
+resource = "resource/archive@1"
+""",
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "remote-cache"), ResourceLimits())
+    transport = FakeTransport({url: response(url, archive_bytes)})
+    seed = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=[origin],
+        ),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    catalog.fetch(["catalog:demo/resource/archive@1"], store, seed)
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(allowed_origins=[origin]),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    document = document_from_xml(b"<root>ok</root>")
+    plan = ProfileCompiler(resource_policy=policy).compile(
+        profile(ActionSpec("root-check", "validate", {"schema": "schema/archive@1"})),
+        document=document,
+    )
+    adapter = plan.nodes["root-check"].adapter
+    assert adapter.content_sha256 == sha256(XSD).hexdigest()
+    assert adapter.resolved_uri == f"{origin}/dir/main.xsd#catalog:demo/resource/archive@1"
+    assert execute_plan(plan, document).validity is Validity.VALID
+
+
 def test_schema_overrides_use_verified_bytes_and_effective_options(
     action_policy, document_from_xml
 ):

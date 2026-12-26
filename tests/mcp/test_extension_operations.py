@@ -3012,6 +3012,7 @@ media_type = "application/xml"
 revision = "1"
 language = "xsd"
 resource = "resource/remote@1"
+acquisition = {{ origins = ["https://example.test"], max_response_bytes = 10 }}
 """
     target = "catalog:worker/schema/remote@1"
     root = tmp_path / "grant"
@@ -3060,6 +3061,17 @@ def test_catalog_archive_schema_provenance_uses_entry_digest(tmp_path):
     import io
     import zipfile
 
+    from pyxsd.catalog import (
+        Catalog,
+        CatalogResourcePolicy,
+        FileCatalogSource,
+        ResourceCache,
+        ResourceLimits,
+        VerifiedResourceStore,
+    )
+    from pyxsd.mcp.services.operations import _resolved_grammar_digest
+    from pyxsd.remote import RemoteResourcePolicy
+
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("dir/main.xsd", XSD)
@@ -3073,12 +3085,16 @@ path = "schema.zip"
 sha256 = "{archive_digest}"
 media_type = "application/zip"
 archive_entry = "dir/main.xsd"
-entry_sha256 = "{main_digest}"
 
 [schemas.archive]
 revision = "1"
 language = "xsd"
 resource = "resource/archive@1"
+
+[formats.plain]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
 """
     item = _extension_validation_item(
         tmp_path / "archive",
@@ -3091,38 +3107,118 @@ resource = "resource/archive@1"
     assert item["provenance"]["schema_sha256"] == main_digest
     assert item["provenance"]["schema_sha256"] != archive_digest
 
-    from pyxsd.catalog import Catalog, FileCatalogSource
-    from pyxsd.mcp.services.operations import _grammar_digest_for_record
-
     manifest = (
         'catalog_version = 1\nmanifest_id = "mcp/archive-digest"\n'
         'namespace = "worker"\nmanifest_revision = "1"\n' + resources
     )
     path = tmp_path / "archive-catalog.toml"
     path.write_text(manifest, encoding="utf-8")
+    (tmp_path / "schema.zip").write_bytes(archive_bytes)
     catalog = Catalog.load([FileCatalogSource(path)])
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(),
+        store=VerifiedResourceStore(ResourceCache(tmp_path / "digest-cache"), ResourceLimits()),
+    )
     record = catalog.resolve("catalog:worker/schema/archive@1")
-    assert _grammar_digest_for_record(catalog, record) == main_digest
-    plain_resources = f"""
-[resources.s]
-revision = "1"
-path = "shapes.xsd"
-sha256 = "{sha256(XSD).hexdigest()}"
-media_type = "application/xml"
+    assert _resolved_grammar_digest(policy, record) == main_digest
+    format_record = catalog.resolve("catalog:worker/format/plain@1")
+    assert (
+        _resolved_grammar_digest(policy, format_record)
+        == sha256(str(format_record.id).encode("utf-8")).hexdigest()
+    )
 
-[schemas.s]
+
+def test_exploration_archive_schema_without_entry_pin_verifies_member_digest(tmp_path):
+    import io
+    import zipfile
+
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dir/main.xsd", XSD)
+    archive_bytes = archive.getvalue()
+    archive_digest = sha256(archive_bytes).hexdigest()
+    url = "https://example.test/schema.zip"
+    manifest = f"""
+catalog_version = 1
+manifest_id = "mcp/test_extension_operations/archive-exploration"
+namespace = "remote"
+manifest_revision = "1"
+
+[resources.archive]
+revision = "1"
+url = "{url}"
+media_type = "application/zip"
+sha256 = "{archive_digest}"
+archive_entry = "dir/main.xsd"
+
+[schemas.archive]
 revision = "1"
 language = "xsd"
-resource = "resource/s@1"
+resource = "resource/archive@1"
 """
-    plain_path = tmp_path / "plain-catalog.toml"
-    plain_path.write_text(
-        'catalog_version = 1\nmanifest_id = "mcp/plain-digest"\n'
-        'namespace = "worker"\nmanifest_revision = "1"\n' + plain_resources,
+
+    async def scenario():
+        async with connected(tmp_path / "server", execution_backend="trusted-local") as (
+            client,
+            services,
+        ):
+            workspace = await create_workspace(client)
+            await _upload(
+                client,
+                workspace,
+                {"remote.toml": manifest, "drawing.xml": _drawing()},
+            )
+            transport = FakeTransport({url: response(url, archive_bytes)})
+            services.pipeline.remote_transport = transport
+            services.pipeline.remote_resolver = Resolver()
+            fetched = await _ok(
+                client,
+                "pyxsd_catalog_fetch",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "remote.toml"}],
+                    "refs": ["catalog:remote/resource/archive@1"],
+                    "allow_network": True,
+                },
+            )
+            assert fetched["data"]["fetched"][0]["sha256"] == archive_digest
+            validated = await _ok(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "drawing.xml"},
+                    "target": "catalog:remote/schema/archive@1",
+                    "catalog_manifests": [{"path": "remote.toml"}],
+                    "extension_validation": "report",
+                },
+            )
+            assert validated["data"]["base_valid"] is True
+            assert transport.requests == [url]
+
+    anyio.run(scenario)
+
+
+def test_exploration_catalog_resource_policy_without_pipeline(tmp_path):
+    from types import SimpleNamespace
+
+    from pyxsd.catalog import Catalog, FileCatalogSource
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.mcp.services.exploration import ExplorationService
+
+    manifest = tmp_path / "empty-catalog.toml"
+    manifest.write_text(
+        'catalog_version = 1\nmanifest_id = "mcp/empty"\n'
+        'namespace = "worker"\nmanifest_revision = "1"\n',
         encoding="utf-8",
     )
-    plain = Catalog.load([FileCatalogSource(plain_path)])
-    assert (
-        _grammar_digest_for_record(plain, plain.resolve("catalog:worker/schema/s@1"))
-        == sha256(XSD).hexdigest()
-    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    service = object.__new__(ExplorationService)
+    service.pipeline = None
+    policy = service._catalog_resource_policy(SimpleNamespace(root=tmp_path), catalog)
+    assert policy.store.cache.root == tmp_path / ".pyxsd-cache"
+    assert policy.fetch_mode is FetchMode.OFFLINE
+    assert not (tmp_path / ".pyxsd-cache").exists()

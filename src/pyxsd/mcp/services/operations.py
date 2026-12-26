@@ -1123,21 +1123,12 @@ def _catalog_grammar_fingerprint(target: str, schema_sha: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _grammar_digest_for_record(catalog: Any, record: Any) -> str:
-    from pyxsd.catalog.records import SchemaRecord
-
-    if isinstance(record, SchemaRecord):
-        resource = catalog.resolve(record.resource)
-        if resource.archive_entry is not None and resource.entry_sha256 is not None:
-            return cast(str, resource.entry_sha256)
-        return cast(str, resource.sha256)
-    return hashlib.sha256(str(record.id).encode("utf-8")).hexdigest()
-
-
 def _resolved_grammar_digest(catalog_policy: Any, record: Any) -> str:
     from pyxsd.catalog.fetch import _resolve_record
-    from pyxsd.catalog.records import ResourceRecord
+    from pyxsd.catalog.records import ResourceRecord, SchemaRecord
 
+    if not isinstance(record, SchemaRecord):
+        return hashlib.sha256(str(record.id).encode("utf-8")).hexdigest()
     resource = cast(ResourceRecord, catalog_policy.catalog.resolve(record.resource))
     view = _resolve_record(
         catalog_policy,
@@ -1313,7 +1304,7 @@ def _validate_one_item(context: _ValidationContext, item: Any) -> dict[str, Any]
             if validation.base_report is None
             else cast(dict[str, JsonValue], validation.base_report.to_dict())
         )
-        schema_sha = _grammar_digest_for_record(catalog, record)
+        schema_sha = _resolved_grammar_digest(context.catalog_policy, record)
         schema_fingerprint = _catalog_grammar_fingerprint(str(record.id), schema_sha)
         root_present = None
 
