@@ -69,13 +69,13 @@ their own CI workflow. CI runs each functional group with four workers
 repository-wide coverage floor by itself.
 
 Every test has a 600-second default timeout (`pytest-timeout`, from
-`pyproject.toml`), and `scripts/test_suite.py` kills the pytest process tree
-after a 3600-second overall deadline (exit status 124). Override the per-test
-timeout after `--`, for example `-- --timeout=1800`, or disable it with
-`-- --timeout=0` during slow debugging; a single test can use
-`@pytest.mark.timeout(...)`. Set the runner deadline with
-`PYXSD_SUITE_TIMEOUT=SECONDS` or `--suite-timeout SECONDS` before `--`
-(`0` disables it).
+`pyproject.toml`), and `scripts/test_suite.py` kills the POSIX pytest process
+tree after a 3600-second overall deadline (exit status 124); on Windows it
+terminates only the direct pytest process. Override the per-test timeout after
+`--`, for example `-- --timeout=1800`, or disable it with `-- --timeout=0`
+during slow debugging; a single test can use `@pytest.mark.timeout(...)`. Set
+the runner deadline with `PYXSD_SUITE_TIMEOUT=SECONDS` or
+`--suite-timeout SECONDS` before `--` (`0` disables it).
 
 `uv run pre-commit install` installs hooks that run on every commit: ruff lint and
 format, file hygiene (whitespace, line endings, TOML/YAML validity,

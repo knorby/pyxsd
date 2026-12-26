@@ -450,7 +450,7 @@ def test_validate_coverage_data_accepts_all_ci_groups(tmp_path: Path) -> None:
     for group in CI_GROUPS:
         (tmp_path / f".coverage.{group}").touch()
 
-    validate_coverage_data(tmp_path)
+    assert validate_coverage_data(tmp_path) is None
 
 
 @pytest.mark.parametrize(

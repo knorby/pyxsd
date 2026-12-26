@@ -373,7 +373,7 @@ jobs:
           uv build --wheel
           uv venv --python ${{ matrix.python-version }} "$RUNNER_TEMP/pyxsd-batch"
           WHEEL=$(find dist -name '*.whl' -print -quit)
-          uv pip install --python "$RUNNER_TEMP/pyxsd-batch/bin/python" "$WHEEL" 'pytest>=8.4'
+          uv pip install --python "$RUNNER_TEMP/pyxsd-batch/bin/python" "$WHEEL" 'pytest>=8.4' 'pytest-timeout>=2.4'
           "$RUNNER_TEMP/pyxsd-batch/bin/python" -m pytest -q tests/test_batch_parse.py tests/test_batch_example.py
 
   xsts:
