@@ -1071,14 +1071,20 @@ class _ProfileActions:
 
     def validator(self, action: ActionSpec, schema: SchemaRecord) -> ValidatorAdapter:
         factory = _factory(self.actions.schemas, schema.language, "schema language", action.id)
+        options = {**schema.engine_settings, **_table(action, "options")}
+        extensions = self._extension_builder(action.id)
+        if schema.language in ("xsd", "rng", "rnc") and factory is _SCHEMAS[schema.language]:
+            return self._declarative_xml_validator(action, schema, options, extensions)
+        # Custom schema factories and non-XML profile languages keep their
+        # explicit adapter boundary; declarative XSD/RNG/RNC profiles compile
+        # through SchemaSource.
         record = self.record(schema.resource, ResourceRecord, action.id)
         with policy_compilation(self.policy, root_read=True):
             resource = self.policy.read(str(record.id), base=None, purpose="schema")
-        extensions = self._extension_builder(action.id)
         return _compile_schema(
             factory,
             resource,
-            {**schema.engine_settings, **_table(action, "options")},
+            options,
             self.policy,
             self.document,
             record_id=schema.id,
@@ -1087,6 +1093,60 @@ class _ProfileActions:
             action=action,
             extensions=extensions,
             extension_policy=getattr(extensions, "extension_policy", None),
+        )
+
+    def _declarative_xml_validator(
+        self,
+        action: ActionSpec,
+        schema: SchemaRecord,
+        options: Mapping[str, NativeValue],
+        extensions: Extensions | None,
+    ) -> ValidatorAdapter:
+        from pyxsd.pipeline.native import RelaxNgValidator, XsdValidator
+        from pyxsd.relaxng import RelaxNGSchema
+        from pyxsd.schema import Schema
+
+        if schema.language == "xsd":
+            _options(options, {"xsd_version": str}, "xsd")
+            if options.get("xsd_version", "1.1") not in ("1.0", "1.1"):
+                raise PlanDefinitionError("xsd_version must be '1.0' or '1.1'")
+        else:
+            _options(options, {}, "relaxng")
+        source = self.policy.catalog.schema_source(schema.id, resource_policy=self.policy)
+        compiled = source.compile(
+            allow_network=False,
+            extensions=extensions,
+            extension_policy=getattr(extensions, "extension_policy", None),
+            engine_settings=dict(options),
+        )
+        adapter: ValidatorAdapter = (
+            XsdValidator(cast(Schema, compiled))
+            if schema.language == "xsd"
+            else RelaxNgValidator(cast(RelaxNGSchema, compiled))
+        )
+        entry = self.record(schema.resource, ResourceRecord, action.id)
+        digest = (
+            entry.entry_sha256
+            if entry.archive_entry is not None and entry.entry_sha256 is not None
+            else entry.sha256
+        )
+        uri = (
+            entry.url
+            if entry.url is not None
+            else entry.path
+            if entry.path is not None
+            else str(entry.id)
+        )
+        return _compiled_schema(
+            adapter,
+            options,
+            record_id=schema.id,
+            resource_id=entry.id,
+            uri=uri,
+            digest=digest,
+            profile=self.profile,
+            action=action,
+            extensions=extensions,
         )
 
     def binding(self, action: ActionSpec, source: str) -> BindingAdapter:
@@ -1219,6 +1279,39 @@ class _ProfileActions:
         )
 
 
+def _compiled_schema(
+    adapter: ValidatorAdapter,
+    options: Mapping[str, NativeValue],
+    *,
+    record_id: CatalogId | None = None,
+    resource_id: CatalogId | None = None,
+    uri: str,
+    digest: str,
+    profile: ResolvedProfile | None = None,
+    action: ActionSpec | None = None,
+    association: AssociationValidation | None = None,
+    extensions: Extensions | None = None,
+) -> _CompiledSchema:
+    components: tuple[object, ...] = (
+        str(record_id),
+        str(resource_id),
+        uri,
+        digest,
+        tuple(sorted(options.items())),
+        adapter.config_digest,
+        profile.overlay_sha256 if profile else None,
+        association.namespace if association else None,
+    )
+    if extensions is not None:
+        from pyxsd.pipeline.adapters import _extension_choice_digest
+
+        components = (*components, _extension_choice_digest(extensions))
+    config = sha256(repr(components).encode()).hexdigest()
+    return _CompiledSchema(
+        adapter, config, record_id, resource_id, uri, digest, profile, action, association
+    )
+
+
 def _compile_schema(
     factory: SchemaFactory,
     resource: ResourceData,
@@ -1252,23 +1345,17 @@ def _compile_schema(
     )
     digest = sha256(resource.content).hexdigest()
     uri = resource.source_id if association is None else association.resolved_uri
-    components: tuple[object, ...] = (
-        str(record_id),
-        str(resource_id),
-        uri,
-        digest,
-        tuple(sorted(options.items())),
-        adapter.config_digest,
-        profile.overlay_sha256 if profile else None,
-        association.namespace if association else None,
-    )
-    if extensions is not None:
-        from pyxsd.pipeline.adapters import _extension_choice_digest
-
-        components = (*components, _extension_choice_digest(extensions))
-    config = sha256(repr(components).encode()).hexdigest()
-    return _CompiledSchema(
-        adapter, config, record_id, resource_id, uri, digest, profile, action, association
+    return _compiled_schema(
+        adapter,
+        options,
+        record_id=record_id,
+        resource_id=resource_id,
+        uri=uri,
+        digest=digest,
+        profile=profile,
+        action=action,
+        association=association,
+        extensions=extensions,
     )
 
 

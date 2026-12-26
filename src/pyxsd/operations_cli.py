@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pyxsd.catalog.errors import CatalogDefinitionError
-from pyxsd.catalog.records import FormatRecord, SchemaRecord
+from pyxsd.catalog.records import FormatRecord, ResourceRecord, SchemaRecord
 from pyxsd.extension_policy import ExtensionPolicy
 from pyxsd.extensions import Extensions
 from pyxsd.operation_service import OperationItem
@@ -514,10 +514,38 @@ def _document_selection(args: argparse.Namespace, binding: str) -> str | tuple[s
     return None
 
 
-def _schema_remote_policy(ctx: _Context) -> Any:
-    if not getattr(ctx.args, "allow_origins", None):
-        return None
-    return ctx.underlying()
+def _schema_host_policy(ctx: _Context, catalog: Catalog, record: SchemaRecord) -> Any:
+    """Build the CLI's authorized catalog policy for one schema target."""
+    from pyxsd import pipeline_cli as pc
+    from pyxsd.catalog.schema_source import _origin_key, _origin_text
+
+    args = ctx.args
+    origins = set(getattr(args, "allow_origins", None) or ())
+    acquisition = record.acquisition
+    if acquisition is not None:
+        origins.update(acquisition.origins)
+    entry = catalog.resolve(record.resource)
+    if isinstance(entry, ResourceRecord) and entry.url is not None:
+        origins.add(_origin_text(_origin_key(entry.url)))
+    remote_records = []
+    for reference in cast(tuple[Any, ...], record.closure):
+        resolved = catalog.resolve(reference)
+        if isinstance(resolved, ResourceRecord) and resolved.url is not None:
+            remote_records.append(resolved)
+    allow_network = bool(getattr(args, "allow_network", False))
+    if allow_network and remote_records:
+        ctx.ensure_cache_dirs()
+    underlying = pc._make_policy(
+        allow_network,
+        response_bytes=getattr(args, "max_response_bytes", None),
+        allowed_origins=tuple(sorted(origins)),
+    )
+    return pc._CliCatalogPolicy(
+        catalog,
+        underlying,
+        store=ctx.store(),
+        fetch_mode=ctx.settings.fetch_mode,
+    )
 
 
 def _compile_catalog_schema(
@@ -526,19 +554,25 @@ def _compile_catalog_schema(
     *,
     builder: Extensions | None,
     extension_policy: ExtensionPolicy | Literal["off"] | None,
-    cache_root: Any,
+    cache_root: Any = None,
     remote_policy: Any = None,
+    resource_policy: Any = None,
+    relaxng_limits: Any = None,
     allow_network: bool = False,
+    engine_settings: Any = None,
 ) -> Any:
     source = catalog.schema_source(
         record.id,
         cache_root=cache_root,
         remote_policy=remote_policy,
+        resource_policy=resource_policy,
     )
     return source.compile(
         allow_network=allow_network,
         extensions=builder,
         extension_policy=extension_policy,
+        relaxng_limits=relaxng_limits,
+        engine_settings=engine_settings,
     )
 
 
@@ -573,8 +607,7 @@ def _load_xml_document(
         record,
         builder=builder,
         extension_policy=effective if builder is None else builder.extension_policy,
-        cache_root=ctx.store().cache.root,
-        remote_policy=_schema_remote_policy(ctx),
+        resource_policy=_schema_host_policy(ctx, catalog, record),
         allow_network=bool(getattr(ctx.args, "allow_network", False)),
     )
     validator = XsdValidator(compiled) if record.language == "xsd" else RelaxNgValidator(compiled)

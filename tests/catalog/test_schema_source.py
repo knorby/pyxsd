@@ -2089,3 +2089,232 @@ def test_compile_does_not_create_cache_root_offline(tmp_path, monkeypatch, embed
     with pytest.raises(ResourceUnavailable):
         missing_source.compile()
     assert not missing_cache.exists()
+
+
+def test_relaxng_limits_compile_parse_and_cache_key(tmp_path):
+    from pyxsd.relaxng import RelaxNGLimitError, RelaxNGLimits
+
+    rng = b"""<element name="root" xmlns="http://relaxng.org/ns/structure/1.0">
+  <zeroOrMore><element name="item">
+    <attribute name="id"><data type="integer" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/></attribute>
+    <element name="value"><data type="integer" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"/></element>
+  </element></zeroOrMore>
+</element>"""
+    manifest = tmp_path / "rng-limits.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.rng", content=rng)
+        + '[schemas.embedded]\nrevision = "1"\nlanguage = "rng"\n'
+        + 'resource = "resource/entry@1"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "entry.rng").write_bytes(rng)
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    document = (
+        '<root><item id="1"><value>1</value></item><item id="2"><value>2</value></item></root>'
+    )
+    unlimited = source.compile()
+    assert unlimited.parse(StringIO(document)).is_valid
+
+    limits = RelaxNGLimits(max_derivative_states=1)
+    limited = source.compile(relaxng_limits=limits)
+    assert limited is not unlimited
+    assert source.compile(relaxng_limits=limits) is limited
+    with pytest.raises(RelaxNGLimitError) as caught:
+        limited.parse(StringIO(document))
+    assert caught.value.budget == "max_derivative_states"
+    assert caught.value.stage == "validate"
+
+    wider = source.compile(relaxng_limits=RelaxNGLimits(max_derivative_states=100))
+    assert wider is not limited
+    assert wider.parse(StringIO(document)).is_valid
+    assert source.compile(relaxng_limits=limits, fresh=True) is not limited
+    with pytest.raises(RelaxNGLimitError) as compile_error:
+        source.compile(relaxng_limits=RelaxNGLimits(max_pattern_nodes=1))
+    assert compile_error.value.stage == "compile"
+    assert compile_error.value.budget == "max_pattern_nodes"
+    with pytest.raises(TypeError, match="relaxng_limits"):
+        source.compile(relaxng_limits=object())  # type: ignore[arg-type]
+
+
+def test_compile_engine_settings_override_and_validation(tmp_path):
+    directory = tmp_path / "engine-override"
+    directory.mkdir()
+    (directory / "entry.xsd").write_bytes(XSD_RECT)
+    manifest = directory / "catalog.toml"
+    manifest.write_text(
+        HEADER + resource_block("entry", path="entry.xsd", content=XSD_RECT) + schema_block(),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    from pyxsd.relaxng import RelaxNGLimits
+
+    default = source.compile()
+    assert source.compile(relaxng_limits=RelaxNGLimits(max_pattern_nodes=1)) is default
+    override = source.compile(engine_settings={"xsd_version": "1.0"})
+    assert override is not default
+    assert source.compile(engine_settings={"xsd_version": "1.0"}) is override
+    assert not default.parse(StringIO("<only11>x</only11>")).report.has_errors
+    assert override.parse(StringIO("<only11>x</only11>")).report.has_errors
+    with pytest.raises(CatalogDefinitionError, match="xsd_version"):
+        source.compile(engine_settings={"xsd_version": "9.0"})
+    with pytest.raises(TypeError, match="engine_settings"):
+        source.compile(engine_settings=[])  # type: ignore[arg-type]
+
+
+def test_host_resource_policy_validation_and_compile_uses_host_store(tmp_path, embedded_catalog):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+
+    class InertPolicy:
+        def read(self, source, *, base, purpose):
+            raise AssertionError("unexpected read")
+
+        def parse(self, data, context):
+            raise AssertionError("unexpected parse")
+
+    catalog, _ = embedded_catalog
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "host-store"), ResourceLimits())
+    host = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store)
+    with pytest.raises(TypeError, match="resource_policy"):
+        catalog.schema_source(SCHEMA_ID, resource_policy=object())
+    with pytest.raises(ValueError, match="same catalog"):
+        _clone_catalog(catalog).schema_source(SCHEMA_ID, resource_policy=host)
+    with pytest.raises(ValueError, match="combined"):
+        catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache", resource_policy=host)
+    with pytest.raises(ValueError, match="combined"):
+        catalog.schema_source(SCHEMA_ID, remote_policy=RemoteResourcePolicy(), resource_policy=host)
+    with pytest.raises(TypeError, match="RemoteResourcePolicy"):
+        catalog.schema_source(
+            SCHEMA_ID,
+            resource_policy=CatalogResourcePolicy(
+                catalog,
+                InertPolicy(),
+                store=VerifiedResourceStore(
+                    ResourceCache(tmp_path / "inert-store"), ResourceLimits()
+                ),
+            ),
+        )
+
+    source = catalog.schema_source(SCHEMA_ID, resource_policy=host)
+    assert source._cache_root == store.cache.root
+    first = source.compile()
+    second = source.compile()
+    assert first is not second
+    assert not first.parse(StringIO(VALID_XML)).report.has_errors
+    views = source.fetch()
+    assert [str(view.record_id) for view in views] == [
+        ENTRY_RESOURCE,
+        IMPORTED_RESOURCE,
+    ]
+    assert host.store is store
+
+    tiny = VerifiedResourceStore(
+        ResourceCache(tmp_path / "tiny-store"), ResourceLimits(source_bytes=10)
+    )
+    tiny_source = catalog.schema_source(
+        SCHEMA_ID,
+        resource_policy=CatalogResourcePolicy(
+            catalog, RemoteResourcePolicy(), store=tiny, fetch_mode=FetchMode.OFFLINE
+        ),
+    )
+    with pytest.raises(ResourceVerificationError):
+        tiny_source.compile()
+
+
+def test_host_resource_policy_cached_remote_and_declared_origins(tmp_path):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+
+    cache = tmp_path / "shared-cache"
+    store = VerifiedResourceStore(ResourceCache(cache), ResourceLimits())
+    manifest = tmp_path / "remote.toml"
+    manifest.write_text(
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(
+            acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }'
+        ),
+        encoding="utf-8",
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({ROOT_URL: response(ROOT_URL, SIMPLE_XSD)})
+    seed = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver(), allowed_origins=[ORIGIN]),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    catalog.fetch([ENTRY_RESOURCE], store, seed)
+    assert transport.requests == [ROOT_URL]
+
+    host = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    source = catalog.schema_source(SCHEMA_ID, resource_policy=host)
+    schema = source.compile()
+    assert not schema.parse(StringIO("<root>ok</root>")).report.has_errors
+    views = source.fetch()
+    assert [str(view.record_id) for view in views] == [ENTRY_RESOURCE]
+    assert transport.requests == [ROOT_URL]
+
+    grant_only_manifest = tmp_path / "grant-only.toml"
+    grant_only_manifest.write_text(
+        HEADER + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD) + schema_block()
+    )
+    grant_only = Catalog.load([FileCatalogSource(grant_only_manifest)])
+    grant_host = CatalogResourcePolicy(
+        grant_only,
+        RemoteResourcePolicy(),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    grant_source = grant_only.schema_source(SCHEMA_ID, resource_policy=grant_host)
+    grant_schema = grant_source.compile()
+    assert not grant_schema.parse(StringIO("<root>ok</root>")).report.has_errors
+
+    wrong_manifest = tmp_path / "wrong-origin.toml"
+    wrong_manifest.write_text(
+        HEADER
+        + resource_block("entry", url=ROOT_URL, content=SIMPLE_XSD)
+        + schema_block(
+            acquisition='{ origins = ["https://b.example"], max_response_bytes = 1048576 }'
+        )
+    )
+    wrong = Catalog.load([FileCatalogSource(wrong_manifest)])
+    wrong_host = CatalogResourcePolicy(
+        wrong,
+        RemoteResourcePolicy(),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    wrong_source = wrong.schema_source(SCHEMA_ID, resource_policy=wrong_host)
+    with pytest.raises(CatalogDefinitionError, match=r"origin|acquisition") as caught:
+        wrong_source.compile()
+    assert caught.value.path == ("acquisition", "origins")
+    with pytest.raises(CatalogDefinitionError, match=r"origin|acquisition"):
+        wrong_source.fetch()
+
+    local_manifest = tmp_path / "local-acquisition.toml"
+    local_manifest.write_text(
+        HEADER
+        + resource_block("entry", path="entry.xsd", content=SIMPLE_XSD)
+        + schema_block(
+            acquisition='{ origins = ["https://a.example"], max_response_bytes = 1048576 }'
+        )
+    )
+    (tmp_path / "entry.xsd").write_bytes(SIMPLE_XSD)
+    local = Catalog.load([FileCatalogSource(local_manifest)])
+    local_host = CatalogResourcePolicy(
+        local,
+        RemoteResourcePolicy(),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    local_source = local.schema_source(SCHEMA_ID, resource_policy=local_host)
+    assert not local_source.compile().parse(StringIO("<root>ok</root>")).report.has_errors

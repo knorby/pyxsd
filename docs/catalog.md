@@ -457,23 +457,40 @@ source is trusted machine code; the manifests it offers remain declarative.
 
 ## Consume declarative schema sources
 
-`Catalog.schema_source(ref, *, cache_root=None, remote_policy=None)` returns an
-immutable `SchemaSource` for one schema record without fetching, importing a
-supplier, or compiling. `source.fetch()` explicitly acquires the declared
-resource closure into the verified store. `source.compile()` compiles the
-declared grammar offline using the record's binding, engine settings, resolver,
-and extension policy; `compile(allow_network=True)` is the explicit fetch-first
-convenience. Compilation is grammar-only by default, while
-`extensions="declared"` opts into the catalog's declared extension selection and
+`Catalog.schema_source(ref, *, cache_root=None, remote_policy=None,
+resource_policy=None)` returns an immutable `SchemaSource` for one schema record
+without fetching, importing a supplier, or compiling. `source.fetch()`
+explicitly acquires the declared resource closure into the verified store.
+`source.compile()` compiles the declared grammar offline using the record's
+binding, engine settings, resolver, and extension policy;
+`compile(allow_network=True)` is the explicit fetch-first convenience. Compile
+accepts `engine_settings` to override the record's native settings for that
+compilation and `relaxng_limits` to bound RELAX NG compilation and later instance
+parses. Compilation is grammar-only by default, while `extensions="declared"`
+opts into the catalog's declared extension selection and
 `extension_policy="off"` forces grammar-only compilation without importing a
 supplier. Successful compilations are cached per process unless `fresh=True` is
 passed; caller-supplied extension builders bypass the shared cache.
 
+A host surface can pass an authorized `resource_policy` instead of selecting a
+cache root or narrowing the remote policy. That policy's verified store and
+underlying `RemoteResourcePolicy` own reads and authorization, declared
+acquisition origins are still checked when present, cached grant resources
+without acquisition declarations can still compile, and shared process caching
+is bypassed. CLI validation and operations build this host policy from the
+configured response, source, and member budgets plus the union of explicit
+cross-origin grants, declared acquisition origins, and closure origins. MCP
+validation and operation execution pass their capture/grant policy so catalog
+cache grants authorize remote schema bytes.
+
 The same declarative source drives CLI validation and operation commands and
 MCP validation and operation execution, so binding, extension, cache, and
-offline policy stay consistent across surfaces. The separate `pyxsd-catalog`
-distribution supplies records through the `pyxsd-catalog` source entry point;
-external distributions use the `pyxsd.catalog` entry-point seam.
+offline policy stay consistent across surfaces. Native JSON Schema validation
+remains on the verified catalog resource policy instead of `SchemaSource`,
+because `SchemaSource.compile` compiles XSD and RELAX NG XML or compact
+grammars. The separate `pyxsd-catalog` distribution supplies records through
+the `pyxsd-catalog` source entry point; external distributions use the
+`pyxsd.catalog` entry-point seam.
 
 ## Type aliases
 

@@ -24,6 +24,9 @@ The package's PEP 561 `py.typed` marker lets type checkers resolve datatype impo
 ## Compact views and filtering
 
 `schema.stub(compact=True)` returns a readable description, not Python source.
+Catalog targets use `--emit-stubs --target REF`; their declarative record
+binding and engine settings govern compilation, and nondefault `--mode`,
+`--namespaces`, or `--xsd-version` overrides are usage errors.
 It uses one line per class/member, folds facet-only simple types onto their
 members, and includes an alias legend and root list. On the CLI, add
 `--stubs-compact` to `--emit-stubs`.

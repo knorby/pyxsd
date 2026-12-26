@@ -6,7 +6,9 @@ import copy
 import os
 import posixpath
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import unquote, urlsplit
@@ -23,6 +25,7 @@ from pyxsd.catalog.ids import CatalogRef
 from pyxsd.catalog.oasis import XmlCatalog, XmlCatalogResolver
 from pyxsd.catalog.policy import CatalogResourcePolicy, _LocationResolver
 from pyxsd.catalog.records import (
+    NativeValue,
     ResourceRecord,
     SchemaAcquisition,
     SchemaBinding,
@@ -41,7 +44,7 @@ from pyxsd.extension_policy import ExtensionPolicy
 from pyxsd.extensions import Extensions
 from pyxsd.namespaces import NamespaceContext
 from pyxsd.pipeline.errors import Remediation
-from pyxsd.relaxng import RelaxNGSchema
+from pyxsd.relaxng import RelaxNGLimits, RelaxNGSchema
 from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 from pyxsd.resource_policy import ResourceData, ResourcePurpose
 from pyxsd.resource_refs import classify_resource, resolve_reference
@@ -71,15 +74,17 @@ class SchemaSource:
     accepts explicit ``extensions="declared"`` activation or
     ``extension_policy="off"`` grammar-only override. Successful compilations
     are cached per process by schema, closure, cache root, acquisition mode,
-    binding, resolver, extension selection/policy, and remote-policy identity;
-    ``fresh=True`` recompiles, and private caller extension builders bypass the
-    shared cache.
+    binding, resolver, engine settings, RELAX NG limits, extension
+    selection/policy, and remote-policy identity; ``fresh=True`` recompiles,
+    and private caller extension builders or a host-authorized
+    ``resource_policy`` bypass the shared cache.
     """
 
     _catalog: Catalog
     _record: SchemaRecord
     _cache_root: Path
     _remote_policy: RemoteResourcePolicy | None
+    _resource_policy: CatalogResourcePolicy | None
 
     def __init__(self) -> None:
         raise TypeError("obtain a SchemaSource through Catalog.schema_source()")
@@ -143,6 +148,8 @@ class SchemaSource:
         if type(refresh) is not bool:
             raise TypeError("refresh must be a bool")
         closure = self.closure
+        if self._resource_policy is not None:
+            return self._fetch_with_host_policy(closure, refresh=refresh)
         effective, limits = self._effective_remote_policy(closure, require_acquisition=True)
         store = VerifiedResourceStore(ResourceCache(self._cache_root), limits)
         policy = CatalogResourcePolicy(
@@ -164,6 +171,8 @@ class SchemaSource:
         fresh: bool = False,
         extensions: Literal["declared"] | Extensions | None = None,
         extension_policy: ExtensionPolicy | Literal["off"] | None = None,
+        relaxng_limits: RelaxNGLimits | None = None,
+        engine_settings: Mapping[str, NativeValue] | None = None,
     ) -> Schema | RelaxNGSchema:
         """Compile this schema offline from its verified declared closure.
 
@@ -180,8 +189,16 @@ class SchemaSource:
         from its pinned closure resource, using the resource URL or a declared
         local ``base_uri`` as the resolver base.
 
-        :raises TypeError: A flag, extension builder, or policy has an invalid
-            type.
+        ``relaxng_limits`` supplies optional work and retention budgets for
+        RELAX NG compilation and every later instance parse; it is ignored for
+        XSD schemas. ``engine_settings`` overrides the record's native engine
+        settings for this compilation without changing the record.
+        A source constructed with a host-authorized ``resource_policy`` uses
+        that policy and verified store directly, validates any declared
+        acquisition origins, and bypasses the shared compile cache.
+
+        :raises TypeError: A flag, extension builder, policy, engine-settings
+            mapping, or RELAX NG limits value has an invalid type.
         :raises CatalogDefinitionError: The language, resolver, extension
             selection, binding, engine settings, or a relative dependency is
             unsupported or undeclared.
@@ -204,13 +221,20 @@ class SchemaSource:
                     raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
             elif not isinstance(extension_policy, ExtensionPolicy):
                 raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+        if relaxng_limits is not None and not isinstance(relaxng_limits, RelaxNGLimits):
+            raise TypeError("relaxng_limits must be a RelaxNGLimits value or None")
+        if engine_settings is not None and not isinstance(engine_settings, Mapping):
+            raise TypeError("engine_settings must be a mapping or None")
         record = self._record
         if record.language not in ("xsd", "rng", "rnc"):
             raise CatalogDefinitionError(
                 f"schema {record.id} language {record.language!r} is not supported "
                 "for direct compilation; supported languages are xsd, rng, and rnc"
             )
-        xsd_version = _xsd_version(record)
+        settings: object = (
+            record.engine_settings if engine_settings is None else dict(engine_settings)
+        )
+        xsd_version = _xsd_version(record, cast(Mapping[str, NativeValue], settings))
 
         declared_override = extensions == "declared" and extension_policy == "off"
         selection = None
@@ -238,18 +262,25 @@ class SchemaSource:
         if allow_network:
             self.fetch()
         closure = self.closure
-        effective, limits = self._effective_remote_policy(closure, require_acquisition=False)
+        if self._resource_policy is not None:
+            self._validate_host_acquisition(closure)
+            effective = cast(RemoteResourcePolicy, self._resource_policy.policy)
+            store = self._resource_policy.store
+            limits = store.limits
+        else:
+            effective, limits = self._effective_remote_policy(closure, require_acquisition=False)
+            store = _compile_store(self._cache_root, limits)
         entry = cast(ResourceRecord, self._catalog.resolve(record.resource))
         resolver_info = self._resolver_info(record, closure)
         resolver = record.resolver
         cache_key: tuple[object, ...] | None = None
-        if extension_key is not None:
+        if extension_key is not None and self._resource_policy is None:
             cache_key = (
-                "schema-source-v1",
+                "schema-source-v2",
                 str(record.id),
                 record.provenance,
                 record.language,
-                _native_key(record.engine_settings),
+                _native_key(settings),
                 _binding_key(record.binding),
                 tuple(_resource_key(item) for item in closure),
                 str(self._cache_root),
@@ -257,6 +288,7 @@ class SchemaSource:
                 resolver.kind if resolver is not None else None,
                 _resolver_key(resolver_info),
                 extension_key,
+                _relaxng_limits_key(relaxng_limits) if record.language != "xsd" else None,
                 _remote_policy_key(effective, limits),
             )
             if not fresh:
@@ -265,7 +297,6 @@ class SchemaSource:
                 if cached is not None:
                     return cached
 
-        store = _compile_store(self._cache_root, limits)
         base_policy = _SchemaResourcePolicy(
             self._catalog,
             effective,
@@ -320,11 +351,52 @@ class SchemaSource:
                 resource_policy=policy,
                 extensions=builder,
                 extension_policy=effective_policy,
+                limits=relaxng_limits,
             )
         if cache_key is not None:
             with _COMPILE_CACHE_LOCK:
                 _COMPILE_CACHE[cache_key] = compiled
         return compiled
+
+    def _fetch_with_host_policy(
+        self, closure: tuple[ResourceRecord, ...], *, refresh: bool
+    ) -> tuple[ResolvedResource, ...]:
+        host = self._resource_policy
+        assert host is not None
+        self._validate_host_acquisition(closure)
+        from pyxsd.catalog.fetch import _resolve_record
+
+        allow_network = host.fetch_mode is FetchMode.ON_DEMAND
+        views = tuple(
+            _resolve_record(
+                host,
+                record,
+                base=None,
+                purpose="schema",
+                refresh=refresh,
+                allow_network=allow_network,
+            )
+            for record in closure
+        )
+        for view in views:
+            view.read_bytes()
+        return views
+
+    def _validate_host_acquisition(self, closure: tuple[ResourceRecord, ...]) -> None:
+        acquisition = self._record.acquisition
+        if acquisition is None or not acquisition.origins:
+            return
+        declared = {_origin_key(origin) for origin in acquisition.origins}
+        for record in closure:
+            if record.url is None:
+                continue
+            origin = _origin_key(record.url)
+            if origin not in declared:
+                raise CatalogDefinitionError(
+                    f"resource {record.id} origin {_origin_text(origin)} is not allowed "
+                    f"by schema {self._record.id} acquisition origins",
+                    path=("acquisition", "origins"),
+                )
 
     def _resolver_info(
         self, record: SchemaRecord, closure: tuple[ResourceRecord, ...]
@@ -504,8 +576,7 @@ def _resolver_child_bytes(policy: _SchemaResourcePolicy, uri: str) -> bytes:
     return policy.read(str(record.id), base=base, purpose="schema").content
 
 
-def _xsd_version(record: SchemaRecord) -> str | None:
-    settings = record.engine_settings
+def _xsd_version(record: SchemaRecord, settings: Mapping[str, NativeValue]) -> str | None:
     if record.language != "xsd":
         if settings:
             name = next(iter(settings))
@@ -618,6 +689,14 @@ def _selection_key(catalog: Catalog, selection: ResolvedExtensions) -> tuple[obj
     )
 
 
+def _relaxng_limits_key(
+    limits: RelaxNGLimits | None,
+) -> tuple[tuple[str, int | None], ...] | None:
+    if limits is None:
+        return None
+    return tuple((item.name, getattr(limits, item.name)) for item in dataclass_fields(limits))
+
+
 def _remote_policy_key(
     effective: RemoteResourcePolicy, limits: ResourceLimits
 ) -> tuple[object, ...]:
@@ -653,21 +732,34 @@ def _new_schema_source(
     *,
     cache_root: str | os.PathLike[str] | None,
     remote_policy: RemoteResourcePolicy | None,
+    resource_policy: CatalogResourcePolicy | None,
 ) -> SchemaSource:
-    if cache_root is None:
-        root = resolve_cache_root(catalog.settings)
+    if resource_policy is not None:
+        if not isinstance(resource_policy, CatalogResourcePolicy):
+            raise TypeError("resource_policy must be a CatalogResourcePolicy or None")
+        if resource_policy.catalog is not catalog:
+            raise ValueError("resource_policy must belong to the same catalog")
+        if cache_root is not None or remote_policy is not None:
+            raise ValueError("resource_policy cannot be combined with cache_root or remote_policy")
+        if not isinstance(resource_policy.policy, RemoteResourcePolicy):
+            raise TypeError("resource_policy.policy must be a RemoteResourcePolicy")
+        root = resource_policy.store.cache.root
     else:
-        candidate = os.fspath(cache_root) if isinstance(cache_root, os.PathLike) else cache_root
-        if not isinstance(candidate, str):
-            raise TypeError("cache_root must be a path string or None")
-        root = resolve_cache_root(catalog.settings, candidate)
-    if remote_policy is not None and not isinstance(remote_policy, RemoteResourcePolicy):
-        raise TypeError("remote_policy must be a RemoteResourcePolicy or None")
+        if cache_root is None:
+            root = resolve_cache_root(catalog.settings)
+        else:
+            candidate = os.fspath(cache_root) if isinstance(cache_root, os.PathLike) else cache_root
+            if not isinstance(candidate, str):
+                raise TypeError("cache_root must be a path string or None")
+            root = resolve_cache_root(catalog.settings, candidate)
+        if remote_policy is not None and not isinstance(remote_policy, RemoteResourcePolicy):
+            raise TypeError("remote_policy must be a RemoteResourcePolicy or None")
     source = object.__new__(SchemaSource)
     object.__setattr__(source, "_catalog", catalog)
     object.__setattr__(source, "_record", record)
     object.__setattr__(source, "_cache_root", root)
     object.__setattr__(source, "_remote_policy", remote_policy)
+    object.__setattr__(source, "_resource_policy", resource_policy)
     return source
 
 

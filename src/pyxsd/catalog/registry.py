@@ -336,6 +336,7 @@ class Catalog:
         *,
         cache_root: str | os.PathLike[str] | None = None,
         remote_policy: RemoteResourcePolicy | None = None,
+        resource_policy: CatalogResourcePolicy | None = None,
     ) -> SchemaSource:
         """Return an immutable declarative schema source for a schema record.
 
@@ -345,13 +346,18 @@ class Catalog:
         resolving the caller's explicit cache root. ``cache_root`` selects the
         verified resource store root and ``remote_policy`` may narrow declared
         acquisition origins and response limits for an explicit fetch or
-        offline compile.
+        offline compile. ``resource_policy`` supplies an already-authorized
+        catalog resource policy and verified store for a host surface; it
+        cannot be combined with ``cache_root`` or ``remote_policy``, and its
+        policy must be a :class:`~pyxsd.remote.RemoteResourcePolicy`.
 
         :raises KeyError: ``ref`` names no record or alias target.
         :raises CatalogIdentityError: ``ref`` is relative or malformed.
         :raises CatalogDefinitionError: ``ref`` is not a schema record.
-        :raises TypeError: ``cache_root`` or ``remote_policy`` has an invalid
-            type.
+        :raises TypeError: ``cache_root``, ``remote_policy``, or
+            ``resource_policy`` has an invalid type.
+        :raises ValueError: ``resource_policy`` belongs to another catalog or
+            is combined with ``cache_root`` or ``remote_policy``.
         """
         from pyxsd.catalog.schema_source import _new_schema_source
 
@@ -365,6 +371,7 @@ class Catalog:
             target,
             cache_root=cache_root,
             remote_policy=remote_policy,
+            resource_policy=resource_policy,
         )
 
     def methods_for(

@@ -2020,8 +2020,6 @@ def test_catalog_validation_and_stubs_use_schema_source_policy(
         ),
         encoding="utf-8",
     )
-    from pathlib import Path
-
     cache = tmp_path / "schema-cache"
     events = _spy_schema_source(monkeypatch)
     status, _, error = _run(
@@ -2042,8 +2040,10 @@ def test_catalog_validation_and_stubs_use_schema_source_policy(
     assert marker.exists()
     validation = events[-1]
     assert validation["ref"] == XML
-    assert Path(validation["kwargs"]["cache_root"]) == cache
+    assert validation["kwargs"]["cache_root"] is None
     assert validation["kwargs"]["remote_policy"] is None
+    host_policy = validation["kwargs"]["resource_policy"]
+    assert host_policy.store.cache.root == cache
     assert validation["binding"] == "lax"
     compile_call = validation["compile"]["kwargs"]
     assert compile_call["allow_network"] is False
@@ -2071,8 +2071,9 @@ def test_catalog_validation_and_stubs_use_schema_source_policy(
     )
     assert status == 0, error
     network = events[-1]
-    assert network["kwargs"]["remote_policy"] is not None
-    origins = network["kwargs"]["remote_policy"].allowed_origins
+    assert network["kwargs"]["cache_root"] is None
+    assert network["kwargs"]["remote_policy"] is None
+    origins = network["kwargs"]["resource_policy"].policy.allowed_origins
     assert ("https", "example.test", 443) in origins
     assert network["compile"]["kwargs"]["allow_network"] is True
 
@@ -2091,9 +2092,232 @@ def test_catalog_validation_and_stubs_use_schema_source_policy(
     assert "class Rectangle" in text
     stub = events[-1]
     assert stub["ref"] == XML
-    assert Path(stub["kwargs"]["cache_root"]) == cache
+    assert stub["kwargs"]["cache_root"] is None
+    assert stub["kwargs"]["remote_policy"] is None
+    assert stub["kwargs"]["resource_policy"].store.cache.root == cache
     assert stub["binding"] == "lax"
     stub_compile = stub["compile"]["kwargs"]
     assert stub_compile["allow_network"] is False
     assert stub_compile["extensions"] is not None
     assert stub_compile["extension_policy"] == stub_compile["extensions"].extension_policy
+
+    for flag, value in (
+        ("--mode", "lax"),
+        ("--namespaces", "legacy"),
+        ("--xsd-version", "1.0"),
+    ):
+        status, _, error = _run(
+            capsys,
+            "--emit-stubs",
+            "--target",
+            XML,
+            "--installed-catalogs",
+            flag,
+            value,
+            "--json",
+        )
+        assert status == 2, (flag, error)
+        assert flag in json.loads(error)["error"]["message"]
+        assert "declarative schema record" in json.loads(error)["error"]["message"]
+
+
+def test_catalog_schema_host_policy_forwards_cli_limits_and_origins(
+    workspace, capsys, tmp_path, monkeypatch
+):
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    from pyxsd.catalog import (
+        Catalog,
+        FileCatalogSource,
+        ResourceCache,
+        ResourceLimits,
+        VerifiedResourceStore,
+    )
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.remote import RemoteResourcePolicy
+
+    _, _, drawing, _ = workspace
+    origin = "https://schemas.example.org"
+    cross_origin = "https://cdn.example.org"
+    url = f"{origin}/shapes.xsd"
+    manifest = tmp_path / "remote.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+manifest_id = "cli/remote"
+namespace = "remote"
+manifest_revision = "1"
+
+[resources.shapes]
+revision = "1"
+url = "{url}"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.shapes]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+acquisition = {{ origins = ["{origin}"], max_response_bytes = 1048576 }}
+""",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "remote-cache"
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    transport = FakeTransport({url: response(url, XSD)})
+    store = VerifiedResourceStore(ResourceCache(cache), ResourceLimits())
+    seed = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(
+            transport=transport,
+            resolver=Resolver(),
+            allowed_origins=[origin],
+        ),
+        store=store,
+        fetch_mode=FetchMode.ON_DEMAND,
+    )
+    catalog.fetch(["catalog:remote/resource/shapes@1"], store, seed)
+    assert transport.requests == [url]
+
+    events = _spy_schema_source(monkeypatch)
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        "catalog:remote/schema/shapes@1",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--max-response-bytes",
+        "4096",
+        "--max-source-bytes",
+        "65536",
+        "--max-member-bytes",
+        "32768",
+        "--allow-origin",
+        cross_origin,
+        "--json",
+    )
+    assert status == 0, error
+    event = events[-1]
+    host = event["kwargs"]["resource_policy"]
+    assert host.store.cache.root == cache
+    assert host.store.limits.source_bytes == 65536
+    assert host.store.limits.member_bytes == 32768
+    assert host.policy.limits.response_bytes == 4096
+    origins = host.policy.allowed_origins
+    assert ("https", "schemas.example.org", 443) in origins
+    assert ("https", "cdn.example.org", 443) in origins
+    assert event["compile"]["kwargs"]["allow_network"] is False
+
+    events.clear()
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        "catalog:remote/schema/shapes@1",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--max-response-bytes",
+        "2048",
+        "--json",
+    )
+    assert status == 0, error
+    host = events[-1]["kwargs"]["resource_policy"]
+    assert host.policy.limits.response_bytes == 2048
+    assert ("https", "schemas.example.org", 443) in host.policy.allowed_origins
+
+
+def test_cli_allow_network_remote_schema_fetches_through_host_policy(
+    workspace, capsys, tmp_path, monkeypatch
+):
+    from tests.test_remote_policy import FakeTransport, Resolver, response
+
+    from pyxsd import pipeline_cli as pc
+    from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
+
+    _, _, drawing, _ = workspace
+    origin = "https://schemas.example.org"
+    url = f"{origin}/shapes.xsd"
+    manifest = tmp_path / "remote-fetch.toml"
+    manifest.write_text(
+        f"""
+catalog_version = 1
+manifest_id = "cli/remote-fetch"
+namespace = "remote"
+manifest_revision = "1"
+
+[resources.shapes]
+revision = "1"
+url = "{url}"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.shapes]
+revision = "1"
+language = "xsd"
+resource = "resource/shapes@1"
+acquisition = {{ origins = ["{origin}"], max_response_bytes = 1048576 }}
+""",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "fetch-cache"
+    assert not cache.exists()
+    transport = FakeTransport({url: response(url, XSD)})
+
+    def make_policy(allow_network, *, response_bytes=None, allowed_origins=()):
+        assert allow_network is True
+        limits = (
+            RemoteLimits()
+            if response_bytes is None
+            else RemoteLimits(response_bytes=response_bytes)
+        )
+        return RemoteResourcePolicy(
+            allow_local_remote=allow_network,
+            allowed_origins=allowed_origins,
+            limits=limits,
+            transport=transport,
+            resolver=Resolver(),
+        )
+
+    monkeypatch.setattr(pc, "_make_policy", make_policy)
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        "catalog:remote/schema/shapes@1",
+        "--catalog",
+        str(manifest),
+        "--cache-root",
+        str(cache),
+        "--allow-network",
+        "--json",
+    )
+    assert status == 0, error
+    assert transport.requests == [url]
+    assert (cache / "objects" / "sha256" / sha256(XSD).hexdigest()).is_file()
+
+
+def test_json_schema_native_validation_stays_outside_schema_source(workspace, capsys, monkeypatch):
+    _, _, _, native = workspace
+    events = _spy_schema_source(monkeypatch)
+    status, _, error = _run(
+        capsys,
+        "validate",
+        str(native),
+        "--target",
+        NATIVE_SCHEMA,
+        "--installed-catalogs",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert events == []

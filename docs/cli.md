@@ -108,8 +108,11 @@ supplier. `--json` returns structured inventories, batches, verdicts, and
 errors in the same modes.
 
 `pyxsd --emit-stubs --target REF` compiles a catalog schema with the selected
-policy and emits extension member signatures without requiring an instance.
-Plain `-s` validation and its `--strict` base verdict are unchanged.
+policy and emits extension member signatures without requiring an instance. The
+declarative schema record supplies its binding preset and engine settings;
+nondefault `--mode`, `--namespaces`, and `--xsd-version` overrides are rejected
+for catalog targets so the compiled stub matches the record. Plain `-s`
+validation and its `--strict` base verdict are unchanged.
 
 ## Exit codes
 
@@ -320,10 +323,12 @@ pyxsd --emit-stubs inventory.pyi -s inventory.rng --schema-language relax-ng
 This schema-only mode compiles the selected language and reads no instance,
 printing no report. It writes full `.pyi` text, or a compact description with
 `--stubs-compact`; omitting the output path writes to stdout. XSD compilation
-options (`--mode`, `--namespaces`, `--xsd-version`, and `-c`) apply normally.
-`-s` is required, and `--stubs-compact` requires `--emit-stubs`; either misuse
-exits `2`. RELAX NG stub emission rejects nondefault XSD-only options just like
-the validation workflow.
+options (`--mode`, `--namespaces`, `--xsd-version`, and `-c`) apply normally
+with `-s`; a catalog `--target REF` uses the schema record's binding and engine
+settings and rejects nondefault overrides of those options. `-s` is required,
+and `--stubs-compact` requires `--emit-stubs`; either misuse exits `2`. RELAX NG
+stub emission rejects nondefault XSD-only options just like the validation
+workflow.
 
 Unreadable schemas, failed compilation, and unwritable output exit `1`.
 Recoverable schema findings do not prevent emission, and `--strict` has no

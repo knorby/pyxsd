@@ -2800,8 +2800,6 @@ class _MCPPathSchemaSourceSpy:
 
 
 def test_worker_schema_consumption_uses_schema_source(tmp_path, monkeypatch):
-    from pathlib import Path
-
     from pyxsd.catalog.registry import Catalog
     from pyxsd.mcp.config import Limits
     from pyxsd.mcp.contracts import ExtensionPolicyConfig, FileRef
@@ -2867,13 +2865,15 @@ binding = {{ preset = "lax" }}
     assert result["action"] == "describe"
     operation_event = events[-1]
     assert operation_event["ref"] == target
-    assert Path(operation_event["kwargs"]["cache_root"]) == root / ".pyxsd-cache"
+    assert operation_event["kwargs"]["cache_root"] is None
     assert operation_event["kwargs"]["remote_policy"] is None
+    assert operation_event["kwargs"]["resource_policy"].store.cache.root == root / ".pyxsd-cache"
     assert operation_event["binding"] == "lax"
     operation_compile = operation_event["compile"]["kwargs"]
     assert operation_compile["allow_network"] is False
     assert operation_compile["extensions"] is not None
     assert operation_compile["extension_policy"] == operation_compile["extensions"].extension_policy
+    assert operation_compile["relaxng_limits"] is not None
 
     events.clear()
     validation = ExtensionValidationRequest(
@@ -2895,9 +2895,234 @@ binding = {{ preset = "lax" }}
     assert raw["items"][0]["fault"] is None, raw
     validation_event = events[-1]
     assert validation_event["ref"] == target
-    assert Path(validation_event["kwargs"]["cache_root"]) == root / ".pyxsd-cache"
+    assert validation_event["kwargs"]["cache_root"] is None
+    assert validation_event["kwargs"]["remote_policy"] is None
+    assert validation_event["kwargs"]["resource_policy"].store.cache.root == root / ".pyxsd-cache"
     assert validation_event["binding"] == "lax"
     validation_compile = validation_event["compile"]["kwargs"]
     assert validation_compile["allow_network"] is False
     assert validation_compile["extensions"] is not None
     assert validation_compile["extension_policy"].extension_validation == "report"
+    assert validation_compile["relaxng_limits"] is not None
+
+
+def _extension_validation_item(
+    tmp_path, target, *, limits=None, grant=None, manifest_extra="", files=None, resources=""
+):
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.contracts import ExtensionPolicyConfig, FileRef
+    from pyxsd.mcp.execution import ExtensionValidationItem, ExtensionValidationRequest
+    from pyxsd.mcp.services.operations import execute_validation_request
+    from pyxsd.mcp.worker_protocol import CatalogCacheGrant
+
+    manifest = (
+        """
+catalog_version = 1
+manifest_id = "mcp/test_extension_operations/validation"
+namespace = "worker"
+manifest_revision = "1"
+"""
+        + resources
+        + manifest_extra
+    )
+    content = {
+        "catalog.toml": manifest,
+        "drawing.xml": _drawing(),
+    }
+    content.update(files or {})
+    capture = _direct_capture(tmp_path / "validation-capture", content)
+    request = ExtensionValidationRequest(
+        request_id="validation",
+        capture=capture,
+        limits=limits or Limits(),
+        workspace_id="workspace",
+        generation=0,
+        items=(
+            ExtensionValidationItem(
+                document=FileRef(path="drawing.xml"),
+                target=target,
+                extension_policy=ExtensionPolicyConfig(extension_validation="report"),
+            ),
+        ),
+        catalog_manifests=(FileRef(path="catalog.toml"),),
+        catalog_grant=CatalogCacheGrant(root=str(grant[0]), entries=grant[1]) if grant else None,
+    )
+    return execute_validation_request(request)["items"][0]
+
+
+def test_catalog_relaxng_target_honors_mcp_compile_and_parse_budgets(tmp_path):
+    from pyxsd.mcp.config import Limits
+
+    resources = f"""
+[resources.rng]
+revision = "1"
+path = "shapes.rng"
+sha256 = "{sha256(RNG_BYTES).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.rng]
+revision = "1"
+language = "rng"
+resource = "resource/rng@1"
+
+"""
+    files = {"shapes.rng": RNG_BYTES}
+    target = "catalog:worker/schema/rng@1"
+
+    compile_item = _extension_validation_item(
+        tmp_path / "compile",
+        target,
+        limits=Limits(enforced=True, workers=1, relaxng_pattern_nodes=1),
+        resources=resources,
+        files=files,
+    )
+    compile_fault = compile_item["fault"]
+    assert compile_fault["code"] == "limit_exceeded"
+    assert compile_fault["details"]["stage"] == "compile"
+    assert compile_fault["details"]["budget"] == "max_pattern_nodes"
+
+    parse_item = _extension_validation_item(
+        tmp_path / "parse",
+        target,
+        limits=Limits(enforced=True, workers=1, relaxng_derivative_states=1),
+        resources=resources,
+        files=files,
+    )
+    parse_fault = parse_item["fault"]
+    assert parse_fault["code"] == "limit_exceeded"
+    assert parse_fault["details"]["stage"] == "validate"
+    assert parse_fault["details"]["budget"] == "max_derivative_states"
+
+
+def test_catalog_remote_schema_validation_uses_grant_cache_entries(tmp_path):
+    import json as _json
+
+    from pyxsd.mcp.worker_protocol import CatalogCacheEntry, CatalogCacheOrigin
+
+    url = "https://example.test/remote.xsd"
+    digest = sha256(XSD).hexdigest()
+    resources = f"""
+[resources.remote]
+revision = "1"
+url = "{url}"
+sha256 = "{digest}"
+media_type = "application/xml"
+
+[schemas.remote]
+revision = "1"
+language = "xsd"
+resource = "resource/remote@1"
+"""
+    target = "catalog:worker/schema/remote@1"
+    root = tmp_path / "grant"
+    (root / "objects" / "sha256").mkdir(parents=True)
+    (root / "metadata").mkdir(parents=True)
+    (root / "objects" / "sha256" / digest).write_bytes(XSD)
+    (root / "metadata" / f"{digest}.json").write_text(
+        _json.dumps(
+            {
+                "format": 1,
+                "origins": [{"chain": [url, url], "source_id": "catalog.toml"}],
+                "entries": {},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    origin = CatalogCacheOrigin(chain=(url, url), source_id="catalog.toml")
+    entry = CatalogCacheEntry(
+        record_id="catalog:worker/resource/remote@1",
+        source_digest=digest,
+        origins=(origin,),
+        staged=f"objects/sha256/{digest}",
+    )
+    matched = _extension_validation_item(
+        tmp_path / "matched",
+        target,
+        grant=(root, (entry,)),
+        resources=resources,
+    )
+    assert matched["fault"] is None, matched
+    assert matched["base_valid"] is True
+
+    missing = _extension_validation_item(
+        tmp_path / "missing",
+        target,
+        grant=(root, ()),
+        resources=resources,
+    )
+    assert missing["fault"] is not None
+    assert missing["fault"]["code"] == "resource-denied"
+    assert "pyxsd_catalog_fetch" in missing["fault"]["message"]
+
+
+def test_catalog_archive_schema_provenance_uses_entry_digest(tmp_path):
+    import io
+    import zipfile
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dir/main.xsd", XSD)
+    archive_bytes = archive.getvalue()
+    main_digest = sha256(XSD).hexdigest()
+    archive_digest = sha256(archive_bytes).hexdigest()
+    resources = f"""
+[resources.archive]
+revision = "1"
+path = "schema.zip"
+sha256 = "{archive_digest}"
+media_type = "application/zip"
+archive_entry = "dir/main.xsd"
+entry_sha256 = "{main_digest}"
+
+[schemas.archive]
+revision = "1"
+language = "xsd"
+resource = "resource/archive@1"
+"""
+    item = _extension_validation_item(
+        tmp_path / "archive",
+        "catalog:worker/schema/archive@1",
+        resources=resources,
+        files={"schema.zip": archive_bytes},
+    )
+    assert item["fault"] is None, item
+    assert item["base_valid"] is True
+    assert item["provenance"]["schema_sha256"] == main_digest
+    assert item["provenance"]["schema_sha256"] != archive_digest
+
+    from pyxsd.catalog import Catalog, FileCatalogSource
+    from pyxsd.mcp.services.operations import _grammar_digest_for_record
+
+    manifest = (
+        'catalog_version = 1\nmanifest_id = "mcp/archive-digest"\n'
+        'namespace = "worker"\nmanifest_revision = "1"\n' + resources
+    )
+    path = tmp_path / "archive-catalog.toml"
+    path.write_text(manifest, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(path)])
+    record = catalog.resolve("catalog:worker/schema/archive@1")
+    assert _grammar_digest_for_record(catalog, record) == main_digest
+    plain_resources = f"""
+[resources.s]
+revision = "1"
+path = "shapes.xsd"
+sha256 = "{sha256(XSD).hexdigest()}"
+media_type = "application/xml"
+
+[schemas.s]
+revision = "1"
+language = "xsd"
+resource = "resource/s@1"
+"""
+    plain_path = tmp_path / "plain-catalog.toml"
+    plain_path.write_text(
+        'catalog_version = 1\nmanifest_id = "mcp/plain-digest"\n'
+        'namespace = "worker"\nmanifest_revision = "1"\n' + plain_resources,
+        encoding="utf-8",
+    )
+    plain = Catalog.load([FileCatalogSource(plain_path)])
+    assert (
+        _grammar_digest_for_record(plain, plain.resolve("catalog:worker/schema/s@1"))
+        == sha256(XSD).hexdigest()
+    )

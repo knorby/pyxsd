@@ -336,6 +336,8 @@ def _load_capture_document(
     policy: ExtensionPolicy | None,
     capture_policy: Any,
     path: str,
+    *,
+    relaxng_limits: Any = None,
 ) -> tuple[Any, str]:
     from pyxsd.catalog.records import SchemaRecord
     from pyxsd.operations_cli import (
@@ -368,7 +370,8 @@ def _load_capture_document(
             record,
             builder=builder,
             extension_policy=getattr(builder, "extension_policy", None),
-            cache_root=catalog_policy.store.cache.root,
+            resource_policy=catalog_policy,
+            relaxng_limits=relaxng_limits,
             allow_network=False,
         )
         validator = (
@@ -632,8 +635,16 @@ def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, J
             store=store,
             fetch_mode=FetchMode.OFFLINE,
         )
+        from ..config import relaxng_limits_for_mcp
+
         document, _binding = _load_capture_document(
-            catalog, catalog_policy, record, policy, capture_policy, request.document.path
+            catalog,
+            catalog_policy,
+            record,
+            policy,
+            capture_policy,
+            request.document.path,
+            relaxng_limits=relaxng_limits_for_mcp(request.limits),
         )
 
         def wire(value: object) -> Any:
@@ -1117,8 +1128,26 @@ def _grammar_digest_for_record(catalog: Any, record: Any) -> str:
 
     if isinstance(record, SchemaRecord):
         resource = catalog.resolve(record.resource)
+        if resource.archive_entry is not None and resource.entry_sha256 is not None:
+            return cast(str, resource.entry_sha256)
         return cast(str, resource.sha256)
     return hashlib.sha256(str(record.id).encode("utf-8")).hexdigest()
+
+
+def _resolved_grammar_digest(catalog_policy: Any, record: Any) -> str:
+    from pyxsd.catalog.fetch import _resolve_record
+    from pyxsd.catalog.records import ResourceRecord
+
+    resource = cast(ResourceRecord, catalog_policy.catalog.resolve(record.resource))
+    view = _resolve_record(
+        catalog_policy,
+        resource,
+        base=None,
+        purpose="schema",
+        refresh=False,
+        allow_network=False,
+    )
+    return view.digest
 
 
 def _safe_fault_message(exc: BaseException) -> str:
@@ -1126,7 +1155,7 @@ def _safe_fault_message(exc: BaseException) -> str:
 
 
 def _validation_fault(exc: Exception, message_bytes: int | None) -> dict[str, JsonValue]:
-    from pyxsd.catalog.errors import CatalogError
+    from pyxsd.catalog.errors import CatalogError, ResourceUnavailable
     from pyxsd.exceptions import PyXSDError
 
     from ..worker_main import _operational_fault
@@ -1134,6 +1163,8 @@ def _validation_fault(exc: Exception, message_bytes: int | None) -> dict[str, Js
     fault: Any
     if isinstance(exc, ToolError):
         fault = exc.fault
+    elif isinstance(exc, ResourceUnavailable):
+        fault = ToolError("resource-denied", _safe_fault_message(exc)).fault
     elif isinstance(exc, CatalogError):
         fault = _catalog_error(exc).fault
     elif isinstance(exc, InputPolicyError):
@@ -1157,6 +1188,8 @@ def _build_trusted_schema_from_catalog(
     from pyxsd import Extensions, Schema
     from pyxsd.operations_cli import _compile_catalog_schema
 
+    from ..config import relaxng_limits_for_mcp
+
     if builder is None:
         builder = Extensions()
     schema = _compile_catalog_schema(
@@ -1164,7 +1197,8 @@ def _build_trusted_schema_from_catalog(
         record,
         builder=builder,
         extension_policy=policy,
-        cache_root=context.catalog_policy.store.cache.root,
+        resource_policy=context.catalog_policy,
+        relaxng_limits=relaxng_limits_for_mcp(context.request.limits),
         allow_network=False,
     )
     if schema.report.has_errors:
@@ -1174,11 +1208,12 @@ def _build_trusted_schema_from_catalog(
         schema.resource_policy = composite
     else:
         schema = replace(schema, _resource_policy=composite)
-    schema_sha = _grammar_digest_for_record(context.catalog, record)
+    schema_sha = _resolved_grammar_digest(context.catalog_policy, record)
     return schema, schema_sha
 
 
 def _validate_one_item(context: _ValidationContext, item: Any) -> dict[str, Any]:
+    from pyxsd.catalog.errors import ResourceUnavailable
     from pyxsd.catalog.records import FormatRecord, SchemaRecord
     from pyxsd.exceptions import PyXSDError
     from pyxsd.extension_policy import _constrain
@@ -1256,6 +1291,8 @@ def _validate_one_item(context: _ValidationContext, item: Any) -> dict[str, Any]
                 if isinstance(schema, RelaxNGSchema)
                 else schema.parse(path)
             )
+        except ResourceUnavailable:
+            raise
         except (InputPolicyError, PyXSDError) as exc:
             _raise_operational(exc, "invalid_xml", request.limits.message_bytes)
         validation = parsed.validation

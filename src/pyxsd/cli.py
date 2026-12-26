@@ -505,6 +505,18 @@ def _catalog_stub_text(options: Any, compact: bool) -> str:
             raise pc._UsageError(
                 f"schema language {record.language!r} does not generate type stubs"
             )
+        overrides = []
+        if getattr(options, "mode", "strict") != "strict":
+            overrides.append("--mode")
+        if getattr(options, "namespaces", "strict") != "strict":
+            overrides.append("--namespaces")
+        if getattr(options, "xsdVersion", "1.1") != "1.1":
+            overrides.append("--xsd-version")
+        if overrides:
+            raise pc._UsageError(
+                "--emit-stubs --target uses the declarative schema record's binding and "
+                f"engine settings; remove {', '.join(overrides)}"
+            )
         catalog = ctx.catalog()
         binding = operations_cli._binding_for(record)
         builder, effective = operations_cli._extensions_for(catalog, record, policy, binding)
@@ -516,8 +528,7 @@ def _catalog_stub_text(options: Any, compact: bool) -> str:
             record,
             builder=builder,
             extension_policy=extension_policy,
-            cache_root=ctx.store().cache.root,
-            remote_policy=operations_cli._schema_remote_policy(ctx),
+            resource_policy=operations_cli._schema_host_policy(ctx, catalog, record),
             allow_network=bool(getattr(options, "allow_network", False)),
         )
         return built.stub(compact=compact)

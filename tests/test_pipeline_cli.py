@@ -3681,3 +3681,72 @@ def test_compile_allow_network_reads_through_policy(cli, workspace, capsys):
     assert cli([*argv, "--allow-network", "--json"]) == 0
     payload = read_stdout_json(capsys)
     assert "check-invoice" in [node["id"] for node in payload["nodes"]]
+
+
+def test_profile_compile_and_run_use_declarative_schema_source(
+    cli, workspace, fake_providers, capsys, monkeypatch
+):
+    from pyxsd.catalog.registry import Catalog
+
+    manifest = workspace.manifest
+    original = manifest.read_text(encoding="utf-8")
+    updated = original.replace(
+        '[schemas.invoice]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/schema@1"',
+        '[schemas.invoice]\nrevision = "1"\nlanguage = "xsd"\n'
+        'resource = "resource/schema@1"\nbinding = { preset = "lax" }',
+    )
+    assert updated != original
+    manifest.write_text(updated, encoding="utf-8")
+
+    events = []
+    original_source = Catalog.schema_source
+
+    class Spy:
+        def __init__(self, inner, event):
+            self._inner, self._event = inner, event
+
+        def compile(self, *args, **kwargs):
+            self._event["compile"] = {"args": args, "kwargs": kwargs}
+            return self._inner.compile(*args, **kwargs)
+
+    def spy(self, ref, **kwargs):
+        event = {"ref": str(ref), "kwargs": dict(kwargs)}
+        inner = original_source(self, ref, **kwargs)
+        event["binding"] = inner.binding.preset
+        event["closure"] = [str(record.id) for record in inner.closure]
+        events.append(event)
+        return Spy(inner, event)
+
+    monkeypatch.setattr(Catalog, "schema_source", spy)
+    argv = compile_argv(workspace, "--profile", PROFILE_ID)
+    assert cli([*argv, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert "check-invoice" in [node["id"] for node in payload["nodes"]]
+    event = events[-1]
+    assert event["ref"] == "catalog:demo/schema/invoice@1"
+    assert event["binding"] == "lax"
+    assert event["closure"] == ["catalog:demo/resource/schema@1"]
+    assert event["kwargs"].get("cache_root") is None
+    assert event["kwargs"].get("remote_policy") is None
+    host = event["kwargs"]["resource_policy"]
+    assert host.store.cache.root == workspace.cache
+    assert event["compile"]["kwargs"]["allow_network"] is False
+    assert event["compile"]["kwargs"]["engine_settings"] == {}
+
+    events.clear()
+    out = workspace.root / "profile-result.pdf"
+    run = run_argv(
+        workspace,
+        "--profile",
+        PROFILE_ID,
+        "--transform",
+        DIRECT_ID,
+        "--format",
+        UBL_ID,
+        result=out,
+    )
+    assert cli([*run, "--json"]) == 0
+    read_stdout_json(capsys)
+    assert events
+    assert events[-1]["ref"] == "catalog:demo/schema/invoice@1"
+    assert events[-1]["compile"]["kwargs"]["allow_network"] is False

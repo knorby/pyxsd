@@ -228,6 +228,68 @@ def scoped(tmp_path, name="scoped"):
     return directory
 
 
+def test_real_worker_profile_compile_and_run_use_schema_source(tmp_path, monkeypatch):
+    from pyxsd.catalog.registry import Catalog
+
+    schema_text = (
+        b'[schemas.invoice]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/schema@1"'
+    )
+    updated = manifest().replace(
+        schema_text,
+        schema_text + b'\nbinding = { preset = "lax" }',
+    )
+    assert updated != manifest()
+    scene = make_scene(tmp_path, files={"catalog.toml": updated})
+    events = []
+    original = Catalog.schema_source
+
+    class Spy:
+        def __init__(self, inner, event):
+            self._inner, self._event = inner, event
+
+        def compile(self, *args, **kwargs):
+            self._event["compile"] = {"args": args, "kwargs": kwargs}
+            return self._inner.compile(*args, **kwargs)
+
+    def spy(self, ref, **kwargs):
+        event = {"ref": str(ref), "kwargs": dict(kwargs)}
+        inner = original(self, ref, **kwargs)
+        event["binding"] = inner.binding.preset
+        event["closure"] = [str(record.id) for record in inner.closure]
+        events.append(event)
+        return Spy(inner, event)
+
+    monkeypatch.setattr(Catalog, "schema_source", spy)
+    compiled = direct(make_operation(scene, make_config(scene, profile=PROFILE_ID), "compile"))
+    assert "check-invoice" in {node["id"] for node in compiled["plan"]["nodes"]}
+    event = events[-1]
+    assert event["ref"] == "catalog:demo/schema/invoice@1"
+    assert event["binding"] == "lax"
+    assert event["closure"] == ["catalog:demo/resource/schema@1"]
+    assert event["kwargs"].get("cache_root") is None
+    assert event["kwargs"].get("remote_policy") is None
+    assert event["kwargs"]["resource_policy"].store.cache.root == scene.root / ".pyxsd-cache"
+    assert event["compile"]["kwargs"]["allow_network"] is False
+    assert event["compile"]["kwargs"]["engine_settings"] == {}
+
+    events.clear()
+    out_dir = scoped(tmp_path)
+    ran = direct(
+        make_operation(
+            scene,
+            make_config(scene, source_format=UBL_ID, profile=PROFILE_ID),
+            "run",
+            transform_ids=(TO_XHTML_ID,),
+            outputs=("result.xml",),
+            output_directory=str(out_dir),
+        )
+    )
+    assert ran["outputs"][0]["name"] == "result.xml"
+    assert events
+    assert events[-1]["ref"] == "catalog:demo/schema/invoice@1"
+    assert events[-1]["compile"]["kwargs"]["allow_network"] is False
+
+
 def test_real_worker_inspect_routes_and_compile(tmp_path):
     scene = make_scene(tmp_path, document=MODEL_PI + VALID)
     inspect_op = make_operation(scene, make_config(scene), "inspect")
