@@ -76,6 +76,7 @@ dev = [
     # declared here rather than inherited through pre-commit.
     "pyyaml>=6",
     "pytest-xdist>=3.8",
+    "pytest-timeout>=2.4",
     # Test provisioning for the optional bundle codec on Python versions
     # without stdlib Zstandard; end users install pyxsd[bundles] instead.
     "backports.zstd>=1.9,<2; python_version < '3.14'",
@@ -169,6 +170,9 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# Fail hung tests instead of wedging a suite run. Override with
+# `-- --timeout=SECONDS` (0 disables) for slow debugging sessions.
+timeout = 600
 # Repo root on sys.path so tests.conformance (the real-schema conformance
 # suite with its gitignored-downloads cache) is importable by test modules
 # and by ``python -m``; the conformance scripts share one import path with

@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import math
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+SUITE_TIMEOUT_ENV = "PYXSD_SUITE_TIMEOUT"
+DEFAULT_SUITE_TIMEOUT_SECONDS = 3600.0
+TERMINATION_GRACE_SECONDS = 10.0
+TIMEOUT_EXIT_CODE = 124
+_WINDOWS = os.name == "nt"
 
 DEVELOPMENT_SUITES = (
     "core",
@@ -217,8 +226,81 @@ def validate_coverage_data(directory: Path) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--ci-group", choices=tuple(CI_GROUPS))
+    parser.add_argument(
+        "--suite-timeout",
+        type=float,
+        metavar="SECONDS",
+        help=(
+            "terminate the pytest process tree after this many seconds "
+            f"(default: ${SUITE_TIMEOUT_ENV} or {DEFAULT_SUITE_TIMEOUT_SECONDS:g}; "
+            "0 disables)"
+        ),
+    )
     parser.add_argument("suites", nargs="*")
     return parser
+
+
+def _resolve_suite_timeout(
+    parser: argparse.ArgumentParser,
+    value: float | None,
+    environ: dict[str, str],
+) -> float:
+    if value is None:
+        raw = environ.get(SUITE_TIMEOUT_ENV)
+        if raw is None:
+            return DEFAULT_SUITE_TIMEOUT_SECONDS
+        try:
+            value = float(raw)
+        except ValueError:
+            parser.error(f"{SUITE_TIMEOUT_ENV} must be a number of seconds")
+    if not math.isfinite(value) or value < 0:
+        parser.error("suite timeout must be a non-negative finite number of seconds")
+    return value
+
+
+def _signal_process_group(process: subprocess.Popen[bytes], sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, sig)
+
+
+def _terminate_process_tree(process: subprocess.Popen[bytes], grace_seconds: float) -> None:
+    if _WINDOWS:
+        process.kill()
+        process.wait()
+        return
+    _signal_process_group(process, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=grace_seconds)
+    _signal_process_group(process, signal.SIGKILL)
+    process.wait()
+
+
+def _run_pytest(
+    command: list[str],
+    env: dict[str, str],
+    timeout: float,
+    *,
+    grace_seconds: float = TERMINATION_GRACE_SECONDS,
+) -> int:
+    if timeout == 0:
+        return subprocess.call(command, env=env)
+    process = subprocess.Popen(
+        command,
+        env=env,
+        start_new_session=not _WINDOWS,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if _WINDOWS else 0,
+    )
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(
+            f"test suite exceeded its {timeout:g}s deadline; terminating process tree "
+            f"(set {SUITE_TIMEOUT_ENV}=0 to disable or raise --suite-timeout).",
+            file=sys.stderr,
+            flush=True,
+        )
+        _terminate_process_tree(process, grace_seconds)
+        return TIMEOUT_EXIT_CODE
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -258,8 +340,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         environment["PYXSD_RUN_RELAXNG"] = "1"
     if "core" in selected:
         environment["PYXSD_RUN_SCHEMATRON"] = "1"
+    timeout = _resolve_suite_timeout(parser, arguments.suite_timeout, environment)
     command = [sys.executable, "-m", "pytest", *files, *pytest_args]
-    return subprocess.call(command, env=environment)
+    return _run_pytest(command, environment, timeout)
 
 
 if __name__ == "__main__":
