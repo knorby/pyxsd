@@ -102,7 +102,7 @@ def _view(record: ResourceRecord, name: str) -> ResolvedResource:
         raise ResourceVerificationError(f"{exc}; {_setup_hint(name, refresh=True)}") from exc
     if view is None:
         reason = f"Missing verified resource {record.id}; {_setup_hint(name)}"
-        if record.id == OASIS_CATALOG_ID:
+        if str(record.id) == OASIS_CATALOG_ID:
             reason += f". {OASIS_PUBLICATION_GATE}"
         raise FileNotFoundError(reason)
     return view
@@ -274,9 +274,9 @@ def missing_resources(name: str) -> tuple[str, ...]:
         raise KeyError(name)
     catalog = Catalog.discover()
     store = _store()
-    refs = [SOURCE_IDS[name]]
-    if name == "musicxml-schema":
-        refs.append(OASIS_CATALOG_ID)
+    # The family has one schema selection, whose closure includes the catalog's
+    # OASIS mapping for MusicXML's absolute XML/XLink imports.
+    refs = (SOURCE_IDS[name], OASIS_CATALOG_ID)
     missing = []
     for ref in refs:
         record = _catalog_record(catalog, ref, name)
@@ -322,7 +322,6 @@ def fetch_sources(
     """
     selected = tuple(SOURCE_IDS if only is None else only)
     refs = [SOURCE_IDS[name] for name in selected]
-    include_oasis = "musicxml-schema" in selected
     catalog = Catalog.discover()
     remote = RemoteResourcePolicy(
         allowed_origins=(
@@ -336,16 +335,15 @@ def fetch_sources(
     store = _store()
     policy = CatalogResourcePolicy(catalog, remote, store=store)
     seeded = None
-    if include_oasis:
-        root = _component_root(component_root)
-        if root is not None:
-            seeded = seed_component(component_root=root, refresh=force)
-        else:
-            refs.append(OASIS_CATALOG_ID)
+    root = _component_root(component_root)
+    if root is not None:
+        seeded = seed_component(component_root=root, refresh=force)
+    else:
+        refs.append(OASIS_CATALOG_ID)
     try:
         views = catalog.fetch(refs, store, policy, refresh=force)
     except ResourcePolicyError as exc:
-        if include_oasis and COMPONENT_RELATIVE in str(exc):
+        if COMPONENT_RELATIVE in str(exc):
             raise FileNotFoundError(
                 f"{OASIS_CATALOG_ID}: {OASIS_PUBLICATION_GATE} ({exc})"
             ) from exc

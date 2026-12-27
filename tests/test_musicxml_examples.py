@@ -694,6 +694,42 @@ def test_musicxml_readiness_reports_the_oasis_publication_gate(monkeypatch):
         sources.missing_resources("missing")
 
 
+def test_musicxml_readiness_reports_a_missing_non_oasis_resource(monkeypatch):
+    monkeypatch.setattr(sources, "_store", lambda: _FakeStore({sources.OASIS_CATALOG_ID}))
+    assert sources.missing_resources("musicxml-schema") == (XSD_ID,)
+    reason = sources.readiness_error("musicxml-schema")
+    assert reason is not None
+    assert XSD_ID in reason
+    assert sources.OASIS_PUBLICATION_GATE not in reason
+
+
+def test_musicxml_view_reads_a_local_resource_without_a_cache_lookup(monkeypatch):
+    class LocalStore:
+        def read_local(self, record, *, provenance):
+            return SimpleNamespace(record_id=record.id, provenance=provenance)
+
+    record = SimpleNamespace(id="catalog:test/resource/local@1", url=None, provenance=None)
+    monkeypatch.setattr(sources, "_store", lambda: LocalStore())
+    view = sources._view(record, "musicxml-schema")
+    assert view.record_id == record.id
+    assert view.provenance is None
+
+
+def test_musicxml_oasis_view_reports_the_publication_gate(monkeypatch):
+    class MissingStore:
+        def cached(self, record, *, provenance, authorize):
+            return None
+
+    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    monkeypatch.setattr(sources, "_store", lambda: MissingStore())
+    with pytest.raises(FileNotFoundError) as missing:
+        sources._view(record, "musicxml-schema")
+    reason = str(missing.value)
+    assert f"Missing verified resource {sources.OASIS_CATALOG_ID}" in reason
+    assert sources.OASIS_PUBLICATION_GATE in reason
+    assert "--only musicxml-schema" in reason
+
+
 def test_musicxml_component_hook_reports_missing_checkout_and_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
     monkeypatch.delenv(sources.COMPONENT_ROOT_ENV, raising=False)

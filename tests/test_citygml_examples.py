@@ -653,11 +653,6 @@ class _CityGmlFakeStore:
     def contains(self, record):
         return str(record.id) in self.present
 
-    def read_local(self, record, *, provenance=None):
-        if str(record.id) not in self.present:
-            raise FileNotFoundError(str(record.id))
-        return SimpleNamespace(record_id=record.id)
-
     def put(self, record, data, *, provenance, refresh=False):
         self.puts.append((record, data, provenance, refresh))
         self.present.add(str(record.id))
@@ -691,6 +686,38 @@ def test_citygml_readiness_reports_the_oasis_publication_gate(monkeypatch):
     assert sources.missing_resources("citygml-schema") == ()
     with pytest.raises(KeyError):
         sources.missing_resources("missing")
+
+
+def test_citygml_readiness_handles_samples_and_non_oasis_gaps(monkeypatch):
+    sample_ids = sources.SOURCE_IDS["citygml-samples"]
+    monkeypatch.setattr(sources, "_store", lambda: _CityGmlFakeStore(set(sample_ids)))
+    assert sources.missing_resources("citygml-samples") == ()
+    assert sources.readiness_error("citygml-samples") is None
+
+    schema_ids = sources.SOURCE_IDS["citygml-schema"]
+    missing_xsd = schema_ids[0]
+    present = {*schema_ids, sources.OASIS_CATALOG_ID} - {missing_xsd}
+    monkeypatch.setattr(sources, "_store", lambda: _CityGmlFakeStore(present))
+    assert sources.missing_resources("citygml-schema") == (missing_xsd,)
+    reason = sources.readiness_error("citygml-schema")
+    assert reason is not None
+    assert missing_xsd in reason
+    assert sources.OASIS_PUBLICATION_GATE not in reason
+
+
+def test_citygml_oasis_view_reports_the_publication_gate(monkeypatch):
+    class MissingStore:
+        def cached(self, record, *, provenance, authorize):
+            return None
+
+    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    monkeypatch.setattr(sources, "_store", lambda: MissingStore())
+    with pytest.raises(FileNotFoundError) as missing:
+        sources._view(record, "citygml-schema")
+    reason = str(missing.value)
+    assert f"Missing verified resource {sources.OASIS_CATALOG_ID}" in reason
+    assert sources.OASIS_PUBLICATION_GATE in reason
+    assert "--only citygml-schema" in reason
 
 
 def test_citygml_component_hook_reports_missing_checkout_and_bytes(tmp_path, monkeypatch):

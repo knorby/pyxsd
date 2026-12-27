@@ -45,8 +45,8 @@ a fresh cache cannot fetch the mapping over HTTPS. Seed its verified bytes
 offline from a local `pyxsd-catalog` checkout instead (the pinned SHA-256 is
 checked before admission):
 
-```sh
-PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog \
+```console
+$ PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog \
     uv run --with pyxsd-catalog python examples/citygml/download_sources.py \
     --only citygml-schema --only citygml-samples
 ```

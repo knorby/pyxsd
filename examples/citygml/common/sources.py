@@ -120,7 +120,7 @@ def _view(record: ResourceRecord, name: str) -> ResolvedResource:
         raise ResourceVerificationError(f"{exc}; {_setup_hint(name, refresh=True)}") from exc
     if view is None:
         reason = f"Missing verified resource {record.id}; {_setup_hint(name)}"
-        if record.id == OASIS_CATALOG_ID:
+        if str(record.id) == OASIS_CATALOG_ID:
             reason += f". {OASIS_PUBLICATION_GATE}"
         raise FileNotFoundError(reason)
     return view
@@ -305,12 +305,6 @@ def missing_resources(name: str) -> tuple[str, ...]:
     missing = []
     for ref in refs:
         record = _catalog_record(catalog, ref, name)
-        if record.url is None:
-            try:
-                store.read_local(record, provenance=record.provenance)
-            except (FileNotFoundError, ResourceVerificationError):
-                missing.append(ref)
-            continue
         if not store.contains(record):
             missing.append(ref)
     return tuple(missing)

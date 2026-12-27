@@ -404,6 +404,23 @@ def test_catalog_guide_documents_manifest_identity_recursion_and_route_graph():
         assert retired not in text, retired
 
 
+def test_component_root_placeholder_commands_use_console_fences():
+    found: set[str] = set()
+    for path in sorted((ROOT / "examples").rglob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"```(\w+)\n(.*?)```", text, re.S):
+            kind, body = match.groups()
+            if "PYXSD_CATALOG_COMPONENT_ROOT=" not in body:
+                continue
+            found.add(path.relative_to(ROOT).as_posix())
+            assert kind == "console", (path.relative_to(ROOT), kind)
+            lines = [line for line in body.splitlines() if line.strip()]
+            assert lines and lines[0].startswith("$ "), (path.relative_to(ROOT), body)
+            for line in lines[1:]:
+                assert line.startswith("    "), (path.relative_to(ROOT), line)
+    assert found == {"examples/citygml/README.md", "examples/musicxml/README.md"}
+
+
 def test_docs_and_examples_name_no_retired_catalog_model():
     pages = [
         ROOT / "README.md",
