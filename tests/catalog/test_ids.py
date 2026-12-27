@@ -225,6 +225,19 @@ def test_direct_construction_validates_fields(identity_type, field, value, error
         replace(identity, **{field: value})
 
 
+@pytest.mark.parametrize("kind", ["formula", "requirement"])
+def test_every_record_kind_parses_in_version_1_identities(kind):
+    spelling = f"catalog:demo/{kind}/bar-to-foo@1"
+    assert str(CatalogId.parse(spelling)) == spelling
+    assert str(CatalogRef.parse(spelling)) == spelling
+    relative = CatalogRef.parse(f"{kind}/bar-to-foo@1", default_namespace="demo")
+    assert relative.kind is CatalogKind(kind) and relative.relative is True
+    assert str(relative) == f"{kind}/bar-to-foo@1"
+    assert relative.to_id() == CatalogId.parse(spelling)
+    alias = CatalogRef.parse(f"{kind}/bar-to-foo", default_namespace="demo")
+    assert alias.revision is None and alias.relative is True
+
+
 def test_direct_id_requires_revision():
     with pytest.raises(TypeError, match="revision"):
         CatalogId("x", CatalogKind.SCHEMA, "n", None)
