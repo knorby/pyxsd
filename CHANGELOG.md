@@ -199,10 +199,22 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - Selected formula locks, bundles, preflight, and runtime now share the
   selected route's resource closure, including stylesheet and CSS resources
   that only transform settings name while excluding resources reached only
-  through alternative routes or transforms. A lock whose recorded resources
+  through alternative routes or transforms. The closure carries every declared
+  closure member of the validating schemas rather than only their entry
+  resources, so route planning, `catalog check`, lock verification, bundle
+  building and import, and the runtime recheck all block on a missing or
+  corrupt include while unrelated routes stay available, and offline
+  compilation fails closed without touching the network. A lock whose
+  recorded resources
   or transforms no longer match fails verification closed and is not rewritten
   silently; refresh it explicitly with `CatalogLock.update(...,
   resources=views)`.
+- A resource declared by a package-backed (installed) manifest must use a
+  package-relative `path`: an absolute path in any platform's spelling,
+  including Windows drive, UNC, drive-relative, and rooted forms, is rejected
+  when the manifest is read, before any host file can be opened, so an
+  installed manifest never resolves a file outside its package. Local file
+  manifests and records built in code keep their absolute host paths.
 - Executing a selected route never fetches a resource, even under an
   `ON_DEMAND` policy: missing verified bytes block the candidate with the
   explicit fetch remediation, and a caller provisions the selected closure

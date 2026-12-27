@@ -231,7 +231,11 @@ check` exits `1` when a requirement the formula needs is unavailable and `0`
 when every candidate mode is ready, and its report keeps the same setup
 instructions either way. The check is offline and performs no installation or
 conversion: setup commands are display-only guidance for operators and agents
-and are never evaluated.
+and are never evaluated. It verifies every content resource the selection
+reaches through the offline policy, including each declared closure member of
+the validating schemas rather than only their entry resources, so a missing
+or corrupt include blocks the routes that validate with that schema while
+unrelated routes stay available.
 
 The same report is available in Python:
 
@@ -388,7 +392,10 @@ exact sequence is re-resolved on verification, and a missing or changed edge
 fails closed rather than selecting another route), the resolved closure's
 records, its `resource_refs` (each formula resource binding and the resource
 record it resolves to), and the selected resource closure, together with the
-manifest, alias, and resource identities below. A lock for a profile selection
+manifest, alias, and resource identities below. That resource closure is
+every content resource the selection reaches, including each declared closure
+member of the validating schemas; the same closure fills a bundle. A lock for
+a profile selection
 records the profile and overlay instead. There is no implementation field and
 no provider release anywhere in a lock. For each contributing manifest, the
 lock records its source identity, logical `manifest_id`, revision, and exact
@@ -499,7 +506,13 @@ from silently falling back to the original reference.
 
 ## Keep local manifests safe
 
-A local resource `path` may be absolute; an absolute path is used as-is. A
+A local resource `path` in a file-backed manifest may be absolute; an
+absolute path is used as-is. A resource declared by a package-backed
+(installed) manifest must use a package-relative `path`. An absolute path of
+any platform's spelling, including a Windows drive, UNC, drive-relative, or
+rooted form, is rejected when the manifest is read, before any file is
+opened, so an installed manifest can never name a host file outside its
+package. A
 relative `path` resolves against the manifest source directory, must remain
 inside it, and may not contain a parent (`..`) segment or NUL. Archive entries
 must be canonical relative POSIX names, so absolute paths, backslashes, NUL,
