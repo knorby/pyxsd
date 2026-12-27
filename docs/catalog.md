@@ -512,7 +512,12 @@ absolute path is used as-is. A resource declared by a package-backed
 any platform's spelling, including a Windows drive, UNC, drive-relative, or
 rooted form, is rejected when the manifest is read, before any file is
 opened, so an installed manifest can never name a host file outside its
-package. A
+package. Reading a package resource resolves the member with every symbolic
+link on the final member and each intermediate directory expanded and rejects
+any result outside the resolved package root before opening a file; a
+contained link inside the package is read through its resolved path, and a
+virtual traversable such as a zip-imported package rejects any symbolic link
+it exposes. A
 relative `path` resolves against the manifest source directory, must remain
 inside it, and may not contain a parent (`..`) segment or NUL. Archive entries
 must be canonical relative POSIX names, so absolute paths, backslashes, NUL,

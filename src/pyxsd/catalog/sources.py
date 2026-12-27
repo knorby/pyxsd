@@ -17,6 +17,7 @@ from typing import BinaryIO, NoReturn, Protocol, cast, runtime_checkable
 from pyxsd.catalog.errors import CatalogConflict, CatalogDefinitionError
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.records import PackageLocator, _nonblank_text
+from pyxsd.catalog.resources import _contained_package_member, _is_symlink
 
 __all__ = [
     "CatalogSource",
@@ -213,11 +214,6 @@ def _open_resource(resource: Traversable) -> BinaryIO:
     return cast(BinaryIO, resource.open("rb"))
 
 
-def _is_symlink(resource: Traversable) -> bool:
-    predicate = getattr(resource, "is_symlink", None)
-    return bool(predicate()) if callable(predicate) else False
-
-
 def _package_resource_bytes(anchor: str, name: str, maximum: int) -> bytes | None:
     """Return the bounded bytes of one package-root resource, or ``None`` if absent.
 
@@ -225,9 +221,12 @@ def _package_resource_bytes(anchor: str, name: str, maximum: int) -> bytes | Non
     zip-imported packages work as well as directories. Import failures from
     the anchor propagate unchanged, a member that is not a regular file
     yields ``None``, and data beyond ``maximum`` bytes raises
-    :exc:`ValueError` naming the resource and the limit.
+    :exc:`ValueError` naming the resource and the limit. The member must
+    remain beneath the package root; an escaping symbolic link raises
+    :exc:`CatalogDefinitionError` before any host file is opened.
     """
-    member = importlib.resources.files(anchor).joinpath(name)
+    root = importlib.resources.files(anchor)
+    member = _contained_package_member(anchor, root, tuple(name.split("/")), f"{anchor}:{name}")
     if not member.is_file():
         return None
     parts: list[bytes] = []

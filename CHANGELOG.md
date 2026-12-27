@@ -213,7 +213,12 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   package-relative `path`: an absolute path in any platform's spelling,
   including Windows drive, UNC, drive-relative, and rooted forms, is rejected
   when the manifest is read, before any host file can be opened, so an
-  installed manifest never resolves a file outside its package. Local file
+  installed manifest never resolves a file outside its package. Package
+  resource reads, schema-source fetches and compiles, catalog fetches,
+  bundles, and release indices resolve each member and reject any symbolic
+  link on the final member or an intermediate directory that leaves the
+  resolved package root before opening a host file; virtual traversables such
+  as zip-imported packages reject a detectable symbolic link. Local file
   manifests and records built in code keep their absolute host paths.
 - Executing a selected route never fetches a resource, even under an
   `ON_DEMAND` policy: missing verified bytes block the candidate with the
