@@ -189,19 +189,27 @@ def test_suite_setup_is_scoped_to_the_group_that_needs_it():
             assert step["if"].startswith("matrix.group == 'examples'"), name
 
 
-def test_catalog_unit_tests_run_in_the_shared_python_matrix():
-    job = _workflow("ci.yml")["jobs"]["test"]
-    (step,) = (step for step in job["steps"] if step.get("name") == "Run catalog unit tests")
-    assert step["if"] == "matrix.group == 'data'"
-    assert "working-directory" not in step
-    command = step["run"]
-    assert command.startswith(
-        "uv run --locked --extra mcp --reinstall-package pyxsd-catalog pytest "
-    )
-    assert {
-        "catalog/tests/test_pandoc_formulas.py",
-        "catalog/tests/test_private_extension.py",
-    } <= set(command.split())
+def test_workflows_do_not_assume_the_removed_in_tree_catalog_checkout():
+    names = ("ci.yml", "mcp.yml", "docs.yml", "optional-integrations.yml")
+    for name in names:
+        workflow = _workflow(name)
+        commands = "\n".join(
+            step.get("run", "")
+            for job in workflow["jobs"].values()
+            if isinstance(job, dict)
+            for step in job.get("steps", [])
+            if isinstance(step, dict)
+        )
+        for forbidden in (
+            "catalog/tests",
+            "catalog/uv.lock",
+            "cd catalog",
+            "uv build catalog",
+            "pyxsd-catalog",
+            "pyxsd_catalog-",
+        ):
+            assert forbidden not in commands, (name, forbidden)
+    assert "private-catalog-pandoc" not in _workflow("ci.yml")["jobs"]
 
 
 @pytest.mark.parametrize("filename", ["ci.yml", "release.yml"])

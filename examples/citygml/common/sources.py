@@ -304,7 +304,11 @@ def missing_resources(name: str) -> tuple[str, ...]:
         refs.append(OASIS_CATALOG_ID)
     missing = []
     for ref in refs:
-        record = _catalog_record(catalog, ref, name)
+        try:
+            record = _catalog_record(catalog, ref, name)
+        except FileNotFoundError:
+            missing.append(ref)
+            continue
         if not store.contains(record):
             missing.append(ref)
     return tuple(missing)

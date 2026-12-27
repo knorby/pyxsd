@@ -662,7 +662,55 @@ class _CityGmlFakeStore:
         return SimpleNamespace(record_id=record.id)
 
 
-def test_citygml_readiness_reports_the_oasis_publication_gate(monkeypatch):
+OASIS_URL = "https://example.invalid/components/citygml/catalog.xml"
+OASIS_BYTES = b"<catalog/>"
+
+
+class _StubCatalog:
+    def __init__(self, records):
+        self.records = records
+
+    def get(self, ref):
+        return self.records[ref]
+
+
+@pytest.fixture
+def citygml_catalog_records(monkeypatch):
+    record = ResourceRecord(
+        "pyxsd-catalog",
+        "citygml-oasis-catalog",
+        "1",
+        sha256=sha256(OASIS_BYTES).hexdigest(),
+        media_type="application/xml",
+        url=OASIS_URL,
+    )
+
+    def stub(ref):
+        identity = CatalogId.parse(ref)
+        return ResourceRecord(
+            identity.namespace,
+            identity.name,
+            identity.revision,
+            sha256="0" * 64,
+            media_type="application/xml",
+            url=f"https://example.invalid/{identity.name}",
+        )
+
+    records = {
+        ref: stub(ref)
+        for ref in (*sources.SOURCE_IDS["citygml-schema"], *sources.SOURCE_IDS["citygml-samples"])
+    }
+    records[sources.OASIS_CATALOG_ID] = record
+    facade = type(
+        "_Facade",
+        (),
+        {"discover": staticmethod(lambda *args, **kwargs: _StubCatalog(records))},
+    )
+    monkeypatch.setattr(sources, "Catalog", facade)
+    return records
+
+
+def test_citygml_readiness_reports_the_oasis_publication_gate(monkeypatch, citygml_catalog_records):
     monkeypatch.setattr(
         sources,
         "_store",
@@ -688,7 +736,7 @@ def test_citygml_readiness_reports_the_oasis_publication_gate(monkeypatch):
         sources.missing_resources("missing")
 
 
-def test_citygml_readiness_handles_samples_and_non_oasis_gaps(monkeypatch):
+def test_citygml_readiness_handles_samples_and_non_oasis_gaps(monkeypatch, citygml_catalog_records):
     sample_ids = sources.SOURCE_IDS["citygml-samples"]
     monkeypatch.setattr(sources, "_store", lambda: _CityGmlFakeStore(set(sample_ids)))
     assert sources.missing_resources("citygml-samples") == ()
@@ -705,12 +753,25 @@ def test_citygml_readiness_handles_samples_and_non_oasis_gaps(monkeypatch):
     assert sources.OASIS_PUBLICATION_GATE not in reason
 
 
-def test_citygml_oasis_view_reports_the_publication_gate(monkeypatch):
+def test_citygml_missing_resources_without_installed_catalog(monkeypatch):
+    empty = Catalog.load([])
+    monkeypatch.setattr(
+        sources, "Catalog", type("_Facade", (), {"discover": staticmethod(lambda: empty)})
+    )
+    monkeypatch.setattr(sources, "_store", lambda: _CityGmlFakeStore(set()))
+    missing = sources.missing_resources("citygml-schema")
+    assert missing == (
+        *sources.SOURCE_IDS["citygml-schema"],
+        sources.OASIS_CATALOG_ID,
+    )
+
+
+def test_citygml_oasis_view_reports_the_publication_gate(monkeypatch, citygml_catalog_records):
     class MissingStore:
         def cached(self, record, *, provenance, authorize):
             return None
 
-    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    record = citygml_catalog_records[sources.OASIS_CATALOG_ID]
     monkeypatch.setattr(sources, "_store", lambda: MissingStore())
     with pytest.raises(FileNotFoundError) as missing:
         sources._view(record, "citygml-schema")
@@ -720,7 +781,9 @@ def test_citygml_oasis_view_reports_the_publication_gate(monkeypatch):
     assert "--only citygml-schema" in reason
 
 
-def test_citygml_component_hook_reports_missing_checkout_and_bytes(tmp_path, monkeypatch):
+def test_citygml_component_hook_reports_missing_checkout_and_bytes(
+    tmp_path, monkeypatch, citygml_catalog_records
+):
     monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
     monkeypatch.delenv(sources.COMPONENT_ROOT_ENV, raising=False)
     with pytest.raises(FileNotFoundError, match="component publication commit") as unset:
@@ -736,12 +799,14 @@ def test_citygml_component_hook_reports_missing_checkout_and_bytes(tmp_path, mon
         sources.seed_component(component_root=bad)
 
 
-def test_citygml_seed_component_verifies_and_stores_checkout_bytes(tmp_path, monkeypatch):
+def test_citygml_seed_component_verifies_and_stores_checkout_bytes(
+    tmp_path, monkeypatch, citygml_catalog_records
+):
     checkout = tmp_path / "pyxsd-catalog"
     component = checkout / "components" / "citygml" / "catalog.xml"
     component.parent.mkdir(parents=True)
-    component.write_bytes(b"<catalog/>")
-    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    component.write_bytes(OASIS_BYTES)
+    record = citygml_catalog_records[sources.OASIS_CATALOG_ID]
     store = _CityGmlFakeStore(set())
     monkeypatch.setattr(sources, "_store", lambda: store)
     view = sources.seed_component(component_root=checkout, refresh=True)
@@ -967,7 +1032,9 @@ def test_citygml_resolve_sample_rejects_unsafe_paths(relative):
         sources.resolve_sample("citygml-samples", relative)
 
 
-def test_citygml_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_path):
+def test_citygml_adapter_missing_catalog_and_cache_name_setup(
+    monkeypatch, tmp_path, citygml_catalog_records
+):
     with pytest.MonkeyPatch.context() as patch:
         empty = Catalog.discover(installed=False)
         patch.setattr(sources.Catalog, "discover", lambda: empty)
@@ -991,7 +1058,9 @@ def test_citygml_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_p
     assert "--only citygml-schema" in str(missing_cache.value)
 
 
-def test_citygml_adapter_cache_verification_failures_name_force_and_selection(monkeypatch):
+def test_citygml_adapter_cache_verification_failures_name_force_and_selection(
+    monkeypatch, citygml_catalog_records
+):
     class CorruptStore:
         def cached(self, record, *, provenance, authorize):
             raise ResourceVerificationError(f"resource {record.id} digest mismatch")

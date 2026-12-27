@@ -760,7 +760,37 @@ def test_opendrive_resolve_sample_rejects_unsafe_paths(relative):
         sources.resolve_sample("opendrive-data", relative)
 
 
-def test_opendrive_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_path):
+@pytest.fixture
+def stub_opendrive_catalog(monkeypatch):
+    records: dict[str, ResourceRecord] = {}
+
+    class StubCatalog:
+        def get(self, ref):
+            return records[ref]
+
+    for refs in sources.SOURCE_IDS.values():
+        for ref in refs:
+            identity = CatalogId.parse(ref)
+            records[ref] = ResourceRecord(
+                identity.namespace,
+                identity.name,
+                identity.revision,
+                sha256="0" * 64,
+                media_type="application/xml",
+                url=f"https://example.invalid/{identity.name}",
+            )
+    facade = type(
+        "_Facade",
+        (),
+        {"discover": staticmethod(lambda *args, **kwargs: StubCatalog())},
+    )
+    monkeypatch.setattr(sources, "Catalog", facade)
+    return records
+
+
+def test_opendrive_adapter_missing_catalog_and_cache_name_setup(
+    monkeypatch, tmp_path, stub_opendrive_catalog
+):
     with pytest.MonkeyPatch.context() as patch:
         empty = Catalog.discover(installed=False)
         patch.setattr(sources.Catalog, "discover", lambda: empty)
@@ -784,7 +814,9 @@ def test_opendrive_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp
     assert "--only opendrive-schema" in str(missing_cache.value)
 
 
-def test_opendrive_adapter_cache_verification_failures_name_force_and_selection(monkeypatch):
+def test_opendrive_adapter_cache_verification_failures_name_force_and_selection(
+    monkeypatch, stub_opendrive_catalog
+):
     class CorruptStore:
         def cached(self, record, *, provenance, authorize):
             raise ResourceVerificationError(f"resource {record.id} digest mismatch")

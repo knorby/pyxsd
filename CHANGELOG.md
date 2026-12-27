@@ -183,10 +183,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   catalog's `reportlab` extra now requires ReportLab 5 and its `weasyprint`
   extra requires WeasyPrint 70, closing the reported WeasyPrint advisories;
   its only other extra is `html5lib`, and format- or vocabulary-named extras
-  are gone. The root `uv.lock` and the temporary in-tree `catalog/uv.lock`
-  development snapshot are tracked, CI verifies both lockfiles until the
-  in-tree catalog copy is removed, CI runs locked installs, and external
-  GitHub Actions are pinned to immutable commit SHAs.
+  are gone. The root `uv.lock` is tracked, the obsolete in-tree catalog
+  snapshot and its path dependency are removed so core development is
+  independent of the separate `pyxsd-catalog` repository, CI runs locked
+  installs, and external GitHub Actions are pinned to immutable commit SHAs.
 - The MusicXML, BPMN, CityGML, and OpenDRIVE example families now select
   pinned `pyxsd-catalog` resources through `sources.toml` and thin verified
   source adapters rather than family-local downloaders or cache layouts.

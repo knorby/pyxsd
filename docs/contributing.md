@@ -89,29 +89,22 @@ Python 3.11 is the floor; CI tests 3.11–3.15.
 
 ### Lockfiles and dependency resolution
 
-The root `uv.lock` is tracked. This checkout also temporarily carries the
-in-tree `catalog/` development snapshot with `catalog/uv.lock`, and the root
-`pyproject.toml` still names it through a path dependency; that in-tree copy
-is not the published `pyxsd-catalog` distribution and is scheduled for removal
-when the core development setup consumes the external package directly. During
-this migration, verify both lockfiles: after changing a dependency in
-`pyproject.toml`, run `uv lock` from the repository root; to move a single
-package, use `uv lock --upgrade-package NAME`. While the snapshot exists,
-after changing `catalog/pyproject.toml`, run `uv lock` inside `catalog/` and
-refresh the root lock as well so its temporary path dependency stays current.
-Verify both locks with:
+The root `uv.lock` is tracked. The separate `pyxsd-catalog` distribution lives
+in its own repository, so core development and tests do not install it; the
+catalog-backed examples use an explicitly installed catalog distribution (for
+example `uv run --with 'pyxsd-catalog[reportlab]'`) or an isolated candidate
+wheel environment. After changing a dependency in `pyproject.toml`, run
+`uv lock` from the repository root; to move a single package, use
+`uv lock --upgrade-package NAME`. Verify the lock with:
 
 ```bash
 uv lock --check
-(cd catalog && uv lock --check)
 ```
 
-CI runs these same checks until the catalog snapshot cleanup removes the
-second lockfile. Locked CI jobs install and run with `--locked`, so a stale
-lockfile fails instead of silently resolving a new version. The
-optional-integration minimum and current jobs build the wheel and resolve clean
-environments outside the lockfiles so the declared floors and latest releases
-stay covered.
+Locked CI jobs install and run with `--locked`, so a stale lockfile fails
+instead of silently resolving a new version. The optional-integration minimum
+and current jobs build the wheel and resolve clean environments outside the
+lockfile so the declared floors and latest releases stay covered.
 
 ### Optional corpora and validation gates
 

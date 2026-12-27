@@ -1,1 +1,0 @@
-"""Official pyxsd catalog manifests."""

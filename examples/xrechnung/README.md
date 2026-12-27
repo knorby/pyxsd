@@ -20,7 +20,7 @@ uv run --with pyxsd-catalog python examples/xrechnung/download_sources.py --only
 uv run --with pyxsd-catalog python examples/xrechnung/render_html.py
 
 # 3. PDF invoice (optional extra) -> examples/xrechnung/out/invoice.pdf
-uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
+uv run --with 'pyxsd-catalog[reportlab]' python examples/xrechnung/render_pdf.py
 ```
 
 By default the example's source layer resolves the same verified cache
@@ -31,12 +31,12 @@ Both scripts accept any UBL invoice and an explicit destination:
 
 ```sh
 uv run --with pyxsd-catalog python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
-uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
+uv run --with 'pyxsd-catalog[reportlab]' python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
 ```
 
 Without an input argument both renderers use `01.01a-INVOICE_ubl.xml`, the
 catalog's pinned KoSIT test-suite member. The HTML command uses the base
-catalog; PDF rendering needs the `examples-xrechnung` group. Compiling UBL 2.3
+catalog; PDF rendering needs the catalog `reportlab` extra. Compiling UBL 2.3
 prints a handful of harmless descriptor-collision notices
 (`element descriptor for 'Condition' was bound as 'Condition|2'`): they come
 from the xmldsig/XAdES schemas that the UBL extension wildcard pulls in.
@@ -48,7 +48,7 @@ submitted invoice validation. It reuses this family's pinned UBL schema,
 sample corpus, and HTML/PDF renderers:
 
 ```sh
-uv run --group examples-fastapi --group examples-xrechnung \
+uv run --group examples-fastapi --with 'pyxsd-catalog[reportlab]' \
     uvicorn examples.xrechnung.server:app --port 8000
 ```
 
@@ -70,7 +70,7 @@ Tests:
 
 ```sh
 uv run pytest tests/test_xrechnung_examples.py tests/test_xrechnung_server.py -q
-uv run --group examples-xrechnung pytest tests/test_xrechnung_examples.py \
+uv run --with pyxsd-catalog pytest tests/test_xrechnung_examples.py \
     tests/test_xrechnung_server.py -q
 ```
 

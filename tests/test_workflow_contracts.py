@@ -136,11 +136,11 @@ def test_clean_environment_pytest_installs_include_timeout_plugin() -> None:
     assert checked >= 9
 
 
-def test_ci_checks_both_lockfiles() -> None:
+def test_ci_checks_root_lockfile() -> None:
     lock = _load_workflow("ci.yml")["jobs"]["lock"]
     commands = [line.strip() for run in _values(lock, "run") for line in run.splitlines()]
     assert "uv lock --check" in commands
-    assert "(cd catalog && uv lock --check)" in commands
+    assert not any("catalog" in command for command in commands)
 
 
 def test_current_mypy_is_one_dedicated_job() -> None:

@@ -553,24 +553,54 @@ def test_bpmn_resolve_sample_rejects_unsafe_paths(relative):
         sources.resolve_sample("bpmn-data", relative)
 
 
-def test_bpmn_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_path):
-    empty = Catalog.discover(installed=False)
-    monkeypatch.setattr(sources.Catalog, "discover", lambda: empty)
+@pytest.fixture
+def stub_bpmn_catalog(monkeypatch):
+    records: dict[str, ResourceRecord] = {}
+
+    class StubCatalog:
+        def get(self, ref):
+            return records[ref]
+
+    for refs in sources.SOURCE_IDS.values():
+        for ref in refs:
+            identity = CatalogId.parse(ref)
+            records[ref] = ResourceRecord(
+                identity.namespace,
+                identity.name,
+                identity.revision,
+                sha256="0" * 64,
+                media_type="application/xml",
+                url=f"https://example.invalid/{identity.name}",
+            )
+    facade = type(
+        "_Facade",
+        (),
+        {"discover": staticmethod(lambda *args, **kwargs: StubCatalog())},
+    )
+    monkeypatch.setattr(sources, "Catalog", facade)
+    return records
+
+
+def test_bpmn_adapter_missing_catalog_and_cache_name_setup(
+    monkeypatch, tmp_path, stub_bpmn_catalog
+):
     schema_ref = BPMN_SCHEMA_IDS["BPMN20.xsd"]
-    with pytest.raises(FileNotFoundError) as missing_catalog:
-        sources.resource("bpmn-schema")
-    assert schema_ref in str(missing_catalog.value)
-    assert "examples/bpmn/download_sources.py" in str(missing_catalog.value)
-    assert "pyxsd catalog fetch" in str(missing_catalog.value)
+    with pytest.MonkeyPatch.context() as patch:
+        empty = Catalog.discover(installed=False)
+        patch.setattr(sources.Catalog, "discover", lambda: empty)
+        with pytest.raises(FileNotFoundError) as missing_catalog:
+            sources.resource("bpmn-schema")
+        assert schema_ref in str(missing_catalog.value)
+        assert "examples/bpmn/download_sources.py" in str(missing_catalog.value)
+        assert "pyxsd catalog fetch" in str(missing_catalog.value)
 
-    with (
-        pytest.raises(FileNotFoundError) as missing_materialize,
-        sources.materialize("bpmn-schema"),
-    ):
-        pass
-    assert schema_ref in str(missing_materialize.value)
+        with (
+            pytest.raises(FileNotFoundError) as missing_materialize,
+            sources.materialize("bpmn-schema"),
+        ):
+            pass
+        assert schema_ref in str(missing_materialize.value)
 
-    monkeypatch.undo()
     monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path)
     with pytest.raises(FileNotFoundError) as missing_cache:
         sources.resource("bpmn-schema")
@@ -579,7 +609,9 @@ def test_bpmn_adapter_missing_catalog_and_cache_name_setup(monkeypatch, tmp_path
     assert "--only bpmn-schema" in str(missing_cache.value)
 
 
-def test_bpmn_adapter_cache_verification_failures_name_force_and_selection(monkeypatch):
+def test_bpmn_adapter_cache_verification_failures_name_force_and_selection(
+    monkeypatch, stub_bpmn_catalog
+):
     class CorruptStore:
         def cached(self, record, *, provenance, authorize):
             raise ResourceVerificationError("digest mismatch")

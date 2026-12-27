@@ -48,12 +48,13 @@ transform writes `document.md` in the working directory. Follow its README
 for setup and output paths.
 
 ```sh
-uv sync --group examples-matplotlib --group examples-fastapi --group examples-xrechnung
+uv sync --group examples-matplotlib --group examples-fastapi
 ```
 
 These groups do not add dependencies to the published library; each
 `uv sync` matches the groups named in that command, so omit one and it is
-removed from the environment.
+removed from the environment. PDF rendering uses the external catalog
+distribution's `reportlab` extra through `--with 'pyxsd-catalog[reportlab]'`.
 
 ## The families
 

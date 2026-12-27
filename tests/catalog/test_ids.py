@@ -33,10 +33,10 @@ def test_kind_members_and_manifest_table_names():
 
 
 def test_canonical_id_round_trip():
-    spelling = "catalog:pyxsd.official/schema/UBL-invoice_2@2.3"
+    spelling = "catalog:pyxsd-catalog/schema/UBL-invoice_2@2.3"
     identity = CatalogId.parse(Text(spelling))
     assert (identity.namespace, identity.kind, identity.name, identity.revision) == (
-        "pyxsd.official",
+        "pyxsd-catalog",
         CatalogKind.SCHEMA,
         "UBL-invoice_2",
         "2.3",

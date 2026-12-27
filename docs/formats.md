@@ -504,6 +504,4 @@ else:
 
 ```sh
 uv run --no-sync pytest tests/formats tests/schemaless/test_yaml_documentation.py tests/pipeline/test_yaml_import.py -q
-PYXSD_REQUIRE_HTML5LIB=1 uv run --no-sync pytest tests/catalog/test_html5lib_adapter.py tests/formats/test_html.py -q
-PYXSD_REQUIRE_PANDOC=1 uv run --no-sync pytest tests/catalog/test_pandoc_adapter.py -q
 ```
