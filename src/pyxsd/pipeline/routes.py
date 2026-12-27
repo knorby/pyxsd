@@ -26,8 +26,8 @@ from pyxsd.catalog.formulas import (
     _extension_dependencies,
     _extension_requirements,
     _formula_extensions,
-    _profile_dependencies,
     _profile_extensions,
+    _profile_resources,
     _requirement,
     _target,
     _transform_resources,
@@ -43,7 +43,6 @@ from pyxsd.catalog.records import (
     ProfileRecord,
     ProviderRecord,
     ResourceRecord,
-    SchemaRecord,
     TransformRecord,
 )
 from pyxsd.catalog.resources import VerifiedResourceStore
@@ -841,9 +840,7 @@ class RoutePlanner:
         only_trusted = needs_trusted if blocked else True
         resources = list(formula.resources.values())
         if formula.profile is not None:
-            for record in _profile_dependencies(self.catalog, formula.profile):
-                if isinstance(record, SchemaRecord):
-                    resources.append(cast(ResourceRecord, _target(self.catalog, record.resource)))
+            resources.extend(_profile_resources(self.catalog, formula.profile))
         resources.extend(
             record
             for record in _extension_dependencies(self.catalog, tuple(extensions))

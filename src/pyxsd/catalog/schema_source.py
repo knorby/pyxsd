@@ -32,7 +32,7 @@ from pyxsd.catalog.records import (
     SchemaRecord,
     SchemaResolver,
 )
-from pyxsd.catalog.registry import Catalog
+from pyxsd.catalog.registry import Catalog, _schema_resources
 from pyxsd.catalog.resources import (
     ResolvedResource,
     VerifiedResourceStore,
@@ -102,10 +102,7 @@ class SchemaSource:
     @property
     def closure(self) -> tuple[ResourceRecord, ...]:
         """Return the ordered closure as resolved resource records."""
-        return tuple(
-            cast(ResourceRecord, self._catalog._resolve_ref(reference))
-            for reference in cast(tuple[CatalogRef, ...], self._record.closure)
-        )
+        return _schema_resources(self._catalog, self._record)
 
     @property
     def binding(self) -> SchemaBinding:

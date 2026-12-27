@@ -16,7 +16,7 @@ from pyxsd.catalog.formulas import (
     ResolvedFormula,
     _extension_dependencies,
     _extension_requirements,
-    _profile_dependencies,
+    _profile_resources,
     _requirement,
     _target,
 )
@@ -24,11 +24,9 @@ from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.preflight import FormulaPreflight, _Outcome
 from pyxsd.catalog.records import (
-    ProfileRecord,
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
-    SchemaRecord,
     TransformRecord,
 )
 from pyxsd.catalog.resources import ResolvedResource
@@ -301,14 +299,6 @@ def _select_transport(
     fallback = record.modes[0].transport if record.modes else "in-process"
     unique = tuple(dict.fromkeys(failures))
     return fallback, unique, bool(unique) and needs_trusted
-
-
-def _profile_resources(catalog, profile: ProfileRecord) -> tuple[ResourceRecord, ...]:
-    resources = []
-    for record in _profile_dependencies(catalog, profile):
-        if isinstance(record, SchemaRecord):
-            resources.append(cast(ResourceRecord, _target(catalog, record.resource)))
-    return tuple(resources)
 
 
 def _prepare_route(

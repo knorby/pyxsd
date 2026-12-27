@@ -32,7 +32,7 @@ from pyxsd.catalog.formulas import (
     _formula_extensions,
     _named_resources,
     _profile,
-    _profile_dependencies,
+    _profile_resources,
     _requirement,
     _target,
     _target_record,
@@ -48,7 +48,6 @@ from pyxsd.catalog.records import (
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
-    SchemaRecord,
     TransformRecord,
 )
 from pyxsd.catalog.settings import FetchMode
@@ -982,10 +981,8 @@ class FormulaPreflight:
                 record.id: record for record in resolved.resources.values()
             }
             if resolved.profile is not None:
-                for dependency in _profile_dependencies(catalog, resolved.profile):
-                    if isinstance(dependency, SchemaRecord):
-                        resource = cast(ResourceRecord, _target(catalog, dependency.resource))
-                        shared_resources[resource.id] = resource
+                for resource in _profile_resources(catalog, resolved.profile):
+                    shared_resources[resource.id] = resource
             for dependency in _extension_dependencies(catalog, extensions):
                 if isinstance(dependency, ResourceRecord):
                     shared_resources[dependency.id] = dependency
@@ -1577,10 +1574,8 @@ class FormulaPreflight:
         resources = {record.id: record for record in _named_resources(catalog, formula).values()}
         profile = _profile(catalog, formula)
         if profile is not None:
-            for record in _profile_dependencies(catalog, profile):
-                if isinstance(record, SchemaRecord):
-                    resource = cast(ResourceRecord, _target(catalog, record.resource))
-                    resources[resource.id] = resource
+            for resource in _profile_resources(catalog, profile):
+                resources[resource.id] = resource
         state: SetupState = "available"
         evidence = [f"bundle codec {codec_evidence}"]
         for identity in sorted(resources, key=str):

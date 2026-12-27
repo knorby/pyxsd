@@ -31,7 +31,7 @@ from pyxsd.catalog.records import (
     SchemaRecord,
     TransformRecord,
 )
-from pyxsd.catalog.registry import Catalog
+from pyxsd.catalog.registry import Catalog, _schema_resources
 from pyxsd.extension_policy import _OFF, _PolicyInput
 
 __all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
@@ -261,6 +261,19 @@ def _profile_dependencies(catalog: Catalog, profile: ProfileRecord) -> Iterator[
             yield _target(catalog, ref)
 
 
+def _profile_resources(catalog: Catalog, profile: ProfileRecord) -> tuple[ResourceRecord, ...]:
+    """Return the closure resources of every schema a profile validates with.
+
+    Resources appear in profile action order and, within one schema, in the
+    schema's declared closure order. Nothing is read.
+    """
+    resources: list[ResourceRecord] = []
+    for record in _profile_dependencies(catalog, profile):
+        if isinstance(record, SchemaRecord):
+            resources.extend(_schema_resources(catalog, record))
+    return tuple(resources)
+
+
 def _transform_resources(
     catalog: Catalog, record: TransformRecord, named: Mapping[str, ResourceRecord]
 ) -> dict[str, ResourceRecord]:
@@ -335,7 +348,7 @@ def _dependencies(catalog: Catalog, record: CatalogRecord) -> Iterator[CatalogRe
     elif isinstance(record, ProfileRecord):
         yield from _profile_dependencies(catalog, record)
     elif isinstance(record, SchemaRecord):
-        yield _target(catalog, record.resource)
+        yield from _schema_resources(catalog, record)
     elif isinstance(record, RequirementRecord) and record.kind in _TARGET_KEYS:
         yield _target_record(catalog, record)
 
@@ -522,9 +535,9 @@ def _closure(
     declared requirements, and the selected route transforms. Follow profile
     actions and bundle requirements to their declared dependencies. Resources
     are the content those records name: formula resources, data requirements,
-    profile schemas, and the resources a selected transform declares or its
-    settings pin. Unselected transforms are never reached. Nothing is read or
-    probed or routed.
+    every declared closure member of the profile schemas, and the resources a
+    selected transform declares or its settings pin. Unselected transforms are
+    never reached. Nothing is read or probed or routed.
     """
     selections: tuple[CatalogRecord, ...] = (resolved.formula,)
     if extensions is None:

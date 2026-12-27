@@ -966,6 +966,78 @@ def test_profile_schema_resource_is_checked_for_formula_routes(tmp_path, monkeyp
     assert not scene.calls
 
 
+def test_schema_closure_resource_gates_formula_routes_at_planning_and_runtime(
+    tmp_path, monkeypatch
+):
+    include_url = "https://resources.example/bar-include.xsd"
+    include = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>\n'
+    manifest = (
+        CATALOG.replace(
+            'resource = "resource/bar-xsd@1"\nnamespaces = ["urn:demo:bar"]',
+            'resource = "resource/bar-xsd@1"\n'
+            'closure = ["resource/bar-xsd@1", "resource/bar-include@1"]\n'
+            'namespaces = ["urn:demo:bar"]',
+        )
+        + f"""
+[resources.bar-include]
+revision = "1"
+url = "{include_url}"
+sha256 = "{sha256(include).hexdigest()}"
+media_type = "application/xml"
+
+[transforms.plain-edge]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[formulas.plain-formula]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    transport = FakeTransport({include_url: response(include_url, include)})
+    remote = RemoteResourcePolicy(transport=transport, resolver=Resolver())
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    policy = CatalogResourcePolicy(
+        catalog=scene.catalog, policy=remote, store=store, fetch_mode=FetchMode.ON_DEMAND
+    )
+    scene.pipeline = Pipeline(
+        catalog=scene.catalog, providers=scene.providers, resource_policy=policy
+    )
+    # Planning never fetches the closure member and blocks only the dependent formula.
+    listing = routes(scene, formula=FORMULA)
+    assert listing.available == ()
+    assert all(
+        any(ref("resource", "bar-include") in item.summary for item in route.remediation)
+        for route in listing.blocked
+    )
+    assert chains(routes(scene, formula=ref("formula", "plain-formula"))) == {("plain-edge",)}
+    assert transport.requests == [] and not scene.calls
+
+    fetched = scene.catalog.fetch([ref("resource", "bar-include")], store, policy)
+    assert transport.requests == [include_url]
+    listing = routes(scene, formula=FORMULA)
+    selected = route_for(listing, "bar-to-foo-direct")
+    assert selected.status == "available"
+    assert scene.pipeline.run_route(selected, scene.document).final_document is not None
+    calls = list(scene.calls)
+    assert calls and transport.requests == [include_url]
+
+    # A closure member that disappears after planning blocks the runtime recheck
+    # before any conversion, without falling back to the network.
+    store.cache._object_path(fetched[0].source_digest).unlink()
+    assert routes(scene, formula=FORMULA).available == ()
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(selected, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert ref("resource", "bar-include") in caught.value.remediation.summary
+    assert scene.calls == calls and transport.requests == [include_url]
+
+
 def test_clean_untrusted_formula_reports_external_mode_requires_trusted(tmp_path, monkeypatch):
     manifest = CATALOG.replace(
         """modes = [

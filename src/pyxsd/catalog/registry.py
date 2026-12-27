@@ -854,6 +854,20 @@ def _resolved_reference_id(reference: CatalogRef, aliases: Mapping[str, str]) ->
     return aliases.get(key, key)
 
 
+def _schema_resources(catalog: Catalog, record: SchemaRecord) -> tuple[ResourceRecord, ...]:
+    """Return a schema's declared closure as resource records, in declared order.
+
+    This is the one projection of a schema record onto the content it needs.
+    The closure already contains the entry resource exactly once, so the entry
+    is not added again, and every member follows a manifest or configured alias
+    once. Nothing is read.
+    """
+    return tuple(
+        cast(ResourceRecord, catalog._resolve_ref(reference))
+        for reference in cast(tuple[CatalogRef, ...], record.closure)
+    )
+
+
 def _check_schema_closures(
     selected: Mapping[str, CatalogRecord], aliases: Mapping[str, str]
 ) -> None:
