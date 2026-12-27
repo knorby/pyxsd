@@ -25,7 +25,7 @@ bindings for later steps.
 A **transform** is one atomic format edge: it names its input and output
 formats, a **provider** and the capability it needs, required bindings, named
 resources such as stylesheets, the guarantees it supplies, and one or more
-transport modes with their own requirements. An **formula** names the input and
+transport modes with their own requirements. A **formula** names the input and
 output formats of a conversion goal and declares what every candidate must
 satisfy: an optional profile, required bindings, named resources, guarantees,
 and shared requirements. It never names a chain. Full transform chains are
