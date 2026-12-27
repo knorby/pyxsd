@@ -16,6 +16,7 @@ Subsequent example runs reuse verified content offline.
 | --- | --- | --- | --- |
 | `citygml-schema` | [OGC CityGML 2.0 schema archive](https://schemas.opengis.net/citygml/citygml-2_0_0.zip) archive members plus the [schemas.opengis.net](https://schemas.opengis.net/) GML 3.1.1 closure, w3.org `xml.xsd`/`xlink.xsd`, and [OASIS xAL](https://docs.oasis-open.org/election/external/xAL.xsd) | OGC copyright notice (below); W3C and OASIS notices in each file | No — download-only |
 | `citygml-samples` | OGC CityGML 2.0 archive examples under `citygml/examples/2.0/building/` | OGC copyright notice (below) | No — download-only |
+| `citygml-schema` OASIS mapping | `components/citygml/catalog.xml` in the `pyxsd-catalog` repository | Apache-2.0 (catalog-owned) | No — publication-gated component |
 
 The CityGML archive is pinned by SHA-256
 `bc716b2578c16fde3de96587c8b0ff9302bb10ca244b384535a4bec4af587e62`; its
@@ -28,6 +29,19 @@ bytes enter the verified cache. The verified OASIS catalog maps absolute
 schema references to the pinned resources, and schema compilation localizes
 those references only inside a temporary materialized tree; cached bytes and
 the archive hierarchy stay unchanged.
+
+## Pre-publication component gate
+
+The catalog-owned OASIS mapping `citygml-oasis-catalog@1` pins a
+`raw.githubusercontent.com/knorby/pyxsd-catalog/<commit>/components/citygml/catalog.xml`
+URL for the component publication commit, which is not published yet. Until
+publication, fetch the pinned archives normally and seed the mapping's
+verified bytes from a local `pyxsd-catalog` checkout by setting
+`PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog` (or passing
+`--component-root PATH`) to `download_sources.py`; `store.put` verifies the
+pinned SHA-256 before admitting the bytes. Without the hook the mapping is
+reported as a publication-gated missing resource (and real-schema tests skip
+with that reason) instead of suggesting the unpublished URL is live.
 
 ## Verbatim license evidence
 

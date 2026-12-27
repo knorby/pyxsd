@@ -14,6 +14,7 @@ Subsequent example runs reuse verified content offline.
 | Section | Origin | License | Redistributed by this repo? |
 | --- | --- | --- | --- |
 | `musicxml-schema` | [W3C MusicXML 4.0](https://github.com/w3c-cg/musicxml) release zip | W3C Community Final Specification Agreement | No — download-only |
+| `musicxml-schema` OASIS mapping | `components/musicxml/catalog.xml` in the `pyxsd-catalog` repository | Apache-2.0 (catalog-owned) | No — publication-gated component |
 
 This family additionally reads the committed public-domain Bach chorale
 (`instance.xml`) that already ships with the long-standing MusicXML
@@ -35,6 +36,19 @@ in the temporary materialization used for compilation through the catalog's
 OASIS mapping to the pinned archive member resources. The verified archive
 bytes remain unchanged, and the temporary tree expires when compilation's
 scope ends.
+
+## Pre-publication component gate
+
+The catalog-owned OASIS mapping `musicxml-oasis-catalog@1` pins a
+`raw.githubusercontent.com/knorby/pyxsd-catalog/<commit>/components/musicxml/catalog.xml`
+URL for the component publication commit, which is not published yet. Until
+publication, fetch the W3C archive normally and seed the mapping's verified
+bytes from a local `pyxsd-catalog` checkout by setting
+`PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog` (or passing
+`--component-root PATH`) to `download_sources.py`; `store.put` verifies the
+pinned SHA-256 before admitting the bytes. Without the hook the mapping is
+reported as a publication-gated missing resource (and real-schema tests skip
+with that reason) instead of suggesting the unpublished URL is live.
 
 ## Data hygiene
 

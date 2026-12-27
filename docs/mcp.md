@@ -1294,4 +1294,11 @@ retried automatically and produces no partial artifact.
 - **Execution:** disabled by default; trusted-local stdio previews require explicit
   opt-in. Remote user-code execution is not included.
 - **Network transports:** none. The server speaks stdio only; there is no HTTP,
-  OAuth/JWKS, multi-tenant, or remote execution mode.
+  OAuth/JWKS, multi-tenant, or remote execution mode. Network *access* is also
+  disabled for workspace and clean-worker reads, `schemaLocation`/include/import
+  resolution, inspection, schema verification, and route execution. The one
+  explicit exception is `pyxsd_catalog_fetch` with `allow_network=true`, which
+  selects `RemoteResourcePolicy` with `FetchMode.ON_DEMAND` and an
+  `HttpClientTransport` to fetch the named catalog resources into the verified
+  session cache; without it a cache miss fails with fetch remediation, and
+  later work reuses the cache offline.

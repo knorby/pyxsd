@@ -89,21 +89,26 @@ Python 3.11 is the floor; CI tests 3.11–3.15.
 
 ### Lockfiles and dependency resolution
 
-Both `uv.lock` at the repository root and `catalog/uv.lock` for the separate
-official catalog package are tracked. After changing a dependency in
+The root `uv.lock` is tracked. This checkout also temporarily carries the
+in-tree `catalog/` development snapshot with `catalog/uv.lock`, and the root
+`pyproject.toml` still names it through a path dependency; that in-tree copy
+is not the published `pyxsd-catalog` distribution and is scheduled for removal
+when the core development setup consumes the external package directly. During
+this migration, verify both lockfiles: after changing a dependency in
 `pyproject.toml`, run `uv lock` from the repository root; to move a single
-package, use `uv lock --upgrade-package NAME`. After changing
-`catalog/pyproject.toml`, run `uv lock` inside `catalog/` and refresh the root
-lock as well so its path dependency on the catalog stays current. Verify both
-locks with:
+package, use `uv lock --upgrade-package NAME`. While the snapshot exists,
+after changing `catalog/pyproject.toml`, run `uv lock` inside `catalog/` and
+refresh the root lock as well so its temporary path dependency stays current.
+Verify both locks with:
 
 ```bash
 uv lock --check
 (cd catalog && uv lock --check)
 ```
 
-CI runs these same checks. Locked CI jobs install and run with `--locked`, so a
-stale lockfile fails instead of silently resolving a new version. The
+CI runs these same checks until the catalog snapshot cleanup removes the
+second lockfile. Locked CI jobs install and run with `--locked`, so a stale
+lockfile fails instead of silently resolving a new version. The
 optional-integration minimum and current jobs build the wheel and resolve clean
 environments outside the lockfiles so the declared floors and latest releases
 stay covered.

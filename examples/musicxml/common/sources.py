@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from collections.abc import Iterable, Iterator
@@ -26,6 +27,7 @@ from pyxsd.catalog import (
     resolve_cache_root,
 )
 from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
+from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 
 _SELECTION = tomllib.loads(
     (Path(__file__).resolve().parents[1] / "sources.toml").read_text(encoding="utf-8")
@@ -36,6 +38,15 @@ SOURCE_IDS = {name: spec["resource"] for name, spec in _SELECTION.items()}
 #: The catalog's OASIS mapping for MusicXML's absolute XML/XLink imports.
 OASIS_CATALOG_ID = "catalog:pyxsd-catalog/resource/musicxml-oasis-catalog@1"
 OASIS_CATALOG_URI = "https://www.musicxml.org/xsd/catalog.xml"
+#: Environment hook pointing at a local pyxsd-catalog checkout for seeding the
+#: catalog-owned component while its pinned URL is publication-gated.
+COMPONENT_ROOT_ENV = "PYXSD_CATALOG_COMPONENT_ROOT"
+COMPONENT_RELATIVE = "musicxml/catalog.xml"
+OASIS_PUBLICATION_GATE = (
+    "The catalog-owned MusicXML OASIS mapping URL is unpublished before the "
+    "pyxsd-catalog component publication commit; seed the verified bytes offline "
+    f"from a local pyxsd-catalog checkout with {COMPONENT_ROOT_ENV}=/path/to/pyxsd-catalog."
+)
 #: Explicit cache-root override for this family; ``None`` follows *SETTINGS*.
 CACHE_ROOT: Path | None = None
 #: Catalog settings the family's store resolves against.
@@ -90,7 +101,10 @@ def _view(record: ResourceRecord, name: str) -> ResolvedResource:
     except ResourceVerificationError as exc:
         raise ResourceVerificationError(f"{exc}; {_setup_hint(name, refresh=True)}") from exc
     if view is None:
-        raise FileNotFoundError(f"Missing verified resource {record.id}; {_setup_hint(name)}")
+        reason = f"Missing verified resource {record.id}; {_setup_hint(name)}"
+        if record.id == OASIS_CATALOG_ID:
+            reason += f". {OASIS_PUBLICATION_GATE}"
+        raise FileNotFoundError(reason)
     return view
 
 
@@ -198,20 +212,117 @@ def resolve_sample(name: str, relative: str) -> ResolvedResource:
         raise FileNotFoundError(f"Missing {name} sample {relative!r}; {_setup_hint(name)}") from exc
 
 
+def _component_root(component_root: Path | None = None) -> Path | None:
+    """Return an explicit component checkout root or the environment hook."""
+    if component_root is not None:
+        return Path(component_root)
+    raw = os.environ.get(COMPONENT_ROOT_ENV)
+    return Path(raw) if raw else None
+
+
+def component_path(component_root: Path | None = None) -> Path:
+    """Return the catalog-owned OASIS mapping inside a local checkout.
+
+    :raises FileNotFoundError: No checkout hook is set or the component is absent.
+    """
+    root = _component_root(component_root)
+    if root is None:
+        raise FileNotFoundError(
+            f"{OASIS_PUBLICATION_GATE} Set {COMPONENT_ROOT_ENV} to a pyxsd-catalog checkout."
+        )
+    path = root / "components" / COMPONENT_RELATIVE
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing catalog component {path}. {OASIS_PUBLICATION_GATE} "
+            f"Set {COMPONENT_ROOT_ENV} to a pyxsd-catalog checkout containing "
+            f"components/{COMPONENT_RELATIVE}."
+        )
+    return path
+
+
+def seed_component(
+    *, component_root: Path | None = None, refresh: bool = False
+) -> ResolvedResource:
+    """Verify and store the OASIS mapping bytes from a local checkout.
+
+    The pinned digest is checked by :meth:`VerifiedResourceStore.put` before
+    admission, so altered local bytes fail closed.
+
+    :raises FileNotFoundError: No checkout hook is set or the component is absent.
+    :raises ResourceVerificationError: The local bytes do not match the pin.
+    """
+    catalog = Catalog.discover()
+    record = _catalog_record(catalog, OASIS_CATALOG_ID, "musicxml-schema")
+    path = component_path(component_root)
+    assert record.url is not None
+    store = _store()
+    store.put(
+        record,
+        ResourceData(record.url, path.read_bytes()),
+        provenance=record.provenance,
+        refresh=refresh,
+    )
+    return _view(record, "musicxml-schema")
+
+
+def missing_resources(name: str) -> tuple[str, ...]:
+    """Return the closure resource IDs of *name* absent from the verified cache.
+
+    :raises KeyError: *name* is not a family source.
+    """
+    if name not in _SELECTION:
+        raise KeyError(name)
+    catalog = Catalog.discover()
+    store = _store()
+    refs = [SOURCE_IDS[name]]
+    if name == "musicxml-schema":
+        refs.append(OASIS_CATALOG_ID)
+    missing = []
+    for ref in refs:
+        record = _catalog_record(catalog, ref, name)
+        if not store.contains(record):
+            missing.append(ref)
+    return tuple(missing)
+
+
+def readiness_error(name: str) -> str | None:
+    """Return a skip/fetch reason for *name*, or ``None`` when it is cached.
+
+    A missing MusicXML OASIS mapping names its pre-publication gate and the
+    local component checkout hook.
+    """
+    missing = missing_resources(name)
+    if not missing:
+        return None
+    reason = f"Missing verified resources {', '.join(missing)}; {_setup_hint(name)}"
+    if OASIS_CATALOG_ID in missing:
+        reason += f". {OASIS_PUBLICATION_GATE}"
+    return reason
+
+
 def fetch_sources(
-    *, only: Iterable[str] | None = None, force: bool = False
+    *,
+    only: Iterable[str] | None = None,
+    force: bool = False,
+    component_root: Path | None = None,
 ) -> tuple[ResolvedResource, ...]:
     """Explicitly fetch and verify the pinned MusicXML schema closure.
 
     Cached content is verified and reused unless *force* requests a refresh.
     The ``musicxml-schema`` selection includes the catalog's OASIS mapping that
-    localizes MusicXML's absolute XML/XLink imports.
+    localizes MusicXML's absolute XML/XLink imports. While the catalog-owned
+    mapping URL is publication-gated, pass *component_root* or set
+    ``PYXSD_CATALOG_COMPONENT_ROOT`` to a local pyxsd-catalog checkout to seed
+    the verified bytes from ``components/musicxml/catalog.xml`` instead of
+    fetching that URL.
+
     :raises KeyError: A name in *only* is not a family source.
+    :raises FileNotFoundError: The publication-gated mapping is missing and no
+        local checkout hook was supplied.
     """
     selected = tuple(SOURCE_IDS if only is None else only)
-    refs = tuple(SOURCE_IDS[name] for name in selected)
-    if "musicxml-schema" in selected:
-        refs += (OASIS_CATALOG_ID,)
+    refs = [SOURCE_IDS[name] for name in selected]
+    include_oasis = "musicxml-schema" in selected
     catalog = Catalog.discover()
     remote = RemoteResourcePolicy(
         allowed_origins=(
@@ -224,4 +335,21 @@ def fetch_sources(
     )
     store = _store()
     policy = CatalogResourcePolicy(catalog, remote, store=store)
-    return catalog.fetch(refs, store, policy, refresh=force)
+    seeded = None
+    if include_oasis:
+        root = _component_root(component_root)
+        if root is not None:
+            seeded = seed_component(component_root=root, refresh=force)
+        else:
+            refs.append(OASIS_CATALOG_ID)
+    try:
+        views = catalog.fetch(refs, store, policy, refresh=force)
+    except ResourcePolicyError as exc:
+        if include_oasis and COMPONENT_RELATIVE in str(exc):
+            raise FileNotFoundError(
+                f"{OASIS_CATALOG_ID}: {OASIS_PUBLICATION_GATE} ({exc})"
+            ) from exc
+        raise
+    if seeded is not None:
+        views = (*views, seeded)
+    return views

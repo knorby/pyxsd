@@ -465,17 +465,16 @@ LOCALIZED_MUSICXML_SHA = "27d038551bdffe4ec96a144e86d5bf3bb03537583f0734163cfa6a
 LOCALIZED_OPUS_SHA = "40b90240778ca4e3d0f2c273da803078951716ea6866f2b69c07293893df5aa5"
 
 
+_MUSICXML_SKIP_REASON = sources.readiness_error("musicxml-schema")
+
+
 def _musicxml_schema_ready() -> bool:
-    try:
-        sources.resource("musicxml-schema")
-    except FileNotFoundError:
-        return False
-    return True
+    return _MUSICXML_SKIP_REASON is None
 
 
 requires_musicxml_schema = pytest.mark.skipif(
     not _musicxml_schema_ready(),
-    reason=sources.SETUP_HINT,
+    reason=_MUSICXML_SKIP_REASON or sources.SETUP_HINT,
 )
 
 
@@ -669,6 +668,136 @@ def test_musicxml_localize_uses_oasis_mapping_and_leaves_unknown_urls(monkeypatc
     assert untouched.read_text(encoding="utf-8") == (
         '<xs:schema schemaLocation="http://example.invalid/other.xsd"/>'
     )
+
+
+class _FakeStore:
+    def __init__(self, present: set[str]) -> None:
+        self.present = present
+
+    def contains(self, record):
+        return str(record.id) in self.present
+
+
+def test_musicxml_readiness_reports_the_oasis_publication_gate(monkeypatch):
+    monkeypatch.setattr(sources, "_store", lambda: _FakeStore({XSD_ID}))
+    missing = sources.missing_resources("musicxml-schema")
+    assert missing == (sources.OASIS_CATALOG_ID,)
+    reason = sources.readiness_error("musicxml-schema")
+    assert reason is not None
+    assert sources.OASIS_CATALOG_ID in reason
+    assert "unpublished before the pyxsd-catalog component publication commit" in reason
+    assert sources.COMPONENT_ROOT_ENV in reason
+    monkeypatch.setattr(sources, "_store", lambda: _FakeStore({XSD_ID, sources.OASIS_CATALOG_ID}))
+    assert sources.readiness_error("musicxml-schema") is None
+    assert sources.missing_resources("musicxml-schema") == ()
+    with pytest.raises(KeyError):
+        sources.missing_resources("missing")
+
+
+def test_musicxml_component_hook_reports_missing_checkout_and_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.delenv(sources.COMPONENT_ROOT_ENV, raising=False)
+    with pytest.raises(FileNotFoundError, match="component publication commit") as unset:
+        sources.component_path()
+    assert sources.COMPONENT_ROOT_ENV in str(unset.value)
+    with pytest.raises(FileNotFoundError, match="Missing catalog component") as missing:
+        sources.component_path(tmp_path)
+    assert "components/musicxml/catalog.xml" in str(missing.value)
+    bad = tmp_path / "bad"
+    (bad / "components" / "musicxml").mkdir(parents=True)
+    (bad / "components" / "musicxml" / "catalog.xml").write_bytes(b"<not-the-pin/>")
+    with pytest.raises(sources.ResourceVerificationError):
+        sources.seed_component(component_root=bad)
+
+
+class _RecordingStore:
+    def __init__(self, present: set[str] | None = None) -> None:
+        self.present = present or set()
+        self.puts: list[tuple[object, object, object, bool]] = []
+
+    def contains(self, record):
+        return str(record.id) in self.present
+
+    def put(self, record, data, *, provenance, refresh=False):
+        self.puts.append((record, data, provenance, refresh))
+        self.present.add(str(record.id))
+        return SimpleNamespace(record_id=record.id)
+
+    def cached(self, record, *, provenance, authorize):
+        return SimpleNamespace(record_id=record.id)
+
+
+def test_musicxml_seed_component_verifies_and_stores_checkout_bytes(tmp_path, monkeypatch):
+    checkout = tmp_path / "pyxsd-catalog"
+    component = checkout / "components" / "musicxml" / "catalog.xml"
+    component.parent.mkdir(parents=True)
+    component.write_bytes(b"<catalog/>")
+    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    store = _RecordingStore()
+    monkeypatch.setattr(sources, "_store", lambda: store)
+    view = sources.seed_component(component_root=checkout, refresh=True)
+    assert str(view.record_id) == sources.OASIS_CATALOG_ID
+    assert len(store.puts) == 1
+    stored_record, data, provenance, refresh = store.puts[0]
+    assert stored_record.id == record.id
+    assert data.source_id == record.url
+    assert data.content == b"<catalog/>"
+    assert provenance == record.provenance
+    assert refresh is True
+
+
+def test_musicxml_fetch_sources_uses_component_hook_and_reports_publication_gate(
+    tmp_path, monkeypatch
+):
+    checkout = tmp_path / "pyxsd-catalog"
+    checkout.mkdir()
+    monkeypatch.setenv(sources.COMPONENT_ROOT_ENV, str(checkout))
+    calls = []
+
+    def fake_fetch(self, refs, store, policy, *, refresh=False):
+        calls.append((tuple(refs), store, policy, refresh))
+        return tuple(SimpleNamespace(record_id=ref) for ref in refs)
+
+    seeded = SimpleNamespace(record_id=sources.OASIS_CATALOG_ID)
+    seen = []
+
+    def fake_seed(*, component_root=None, refresh=False):
+        seen.append((component_root, refresh))
+        return seeded
+
+    monkeypatch.setattr(Catalog, "fetch", fake_fetch)
+    monkeypatch.setattr(sources, "seed_component", fake_seed)
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
+    selected = sources.fetch_sources(only=["musicxml-schema"], force=True)
+    assert [item.record_id for item in selected] == [XSD_ID, sources.OASIS_CATALOG_ID]
+    assert calls[-1][0] == (XSD_ID,)
+    assert calls[-1][3] is True
+    assert seen == [(checkout, True)]
+
+    monkeypatch.delenv(sources.COMPONENT_ROOT_ENV)
+    seen.clear()
+
+    def fake_fetch_failure(self, refs, store, policy, *, refresh=False):
+        calls.append((tuple(refs), store, policy, refresh))
+        if sources.OASIS_CATALOG_ID in refs:
+            raise sources.ResourcePolicyError(
+                "the remote resource 'https://example.invalid/components/musicxml/catalog.xml' "
+                "returned status 404"
+            )
+        return tuple(SimpleNamespace(record_id=ref) for ref in refs)
+
+    monkeypatch.setattr(Catalog, "fetch", fake_fetch_failure)
+    with pytest.raises(FileNotFoundError) as gated:
+        sources.fetch_sources(only=["musicxml-schema"])
+    assert "unpublished before the pyxsd-catalog component publication commit" in str(gated.value)
+    assert sources.OASIS_CATALOG_ID in str(gated.value)
+
+    def fake_unrelated(self, refs, store, policy, *, refresh=False):
+        raise sources.ResourcePolicyError("unrelated remote failure")
+
+    monkeypatch.setattr(Catalog, "fetch", fake_unrelated)
+    with pytest.raises(sources.ResourcePolicyError, match="unrelated remote failure"):
+        sources.fetch_sources(only=["musicxml-schema"])
 
 
 def test_musicxml_member_resolution_rejects_missing_or_non_archive_entries():

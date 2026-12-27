@@ -428,6 +428,38 @@ def test_cli_exit_codes_and_route_selection_are_documented():
         assert topic in normalized, topic
 
 
+def test_mcp_docs_document_the_explicit_catalog_fetch_network_boundary():
+    deployment = _normalized(_read("docs/mcp-deployment.md"))
+    for token in (
+        "offline",
+        "pyxsd_catalog_fetch",
+        "allow_network=true",
+        "remoteresourcepolicy",
+        "fetchmode.on_demand",
+        "httpclienttransport",
+        "schemalocation",
+        "include",
+        "import",
+        "no inspection, schema resolution, or route execution fetches implicitly",
+    ):
+        assert token in deployment, token
+    assert "offline by construction" not in deployment
+    assert "never selects `remoteresourcepolicy`" not in deployment
+    guide = _normalized(_read("docs/mcp.md"))
+    for token in (
+        "network transports:** none",
+        "pyxsd_catalog_fetch",
+        "allow_network=true",
+        "remoteresourcepolicy",
+        "fetchmode.on_demand",
+        "httpclienttransport",
+        "cache miss fails with fetch remediation",
+    ):
+        assert token in guide, token
+    assert "the server is wholly offline" not in guide
+    assert "no network loader" not in guide
+
+
 def test_mcp_pipeline_guidance_covers_artifacts_and_trust():
     normalized = _normalized(_read("docs/mcp.md"))
     for topic in (

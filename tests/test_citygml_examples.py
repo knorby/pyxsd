@@ -223,17 +223,25 @@ LOD1_SAMPLE = "citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml"
 GARAGE_SAMPLE = "citygml/examples/2.0/building/Building_and_garage_LOD2-EPSG25832.gml"
 
 
-def _sources_ready() -> bool:
+def _sources_skip_reason() -> str | None:
+    for name in ("citygml-schema", "citygml-samples"):
+        reason = sources.readiness_error(name)
+        if reason is not None:
+            return reason
     try:
         with sources.materialize("citygml-schema"):
             pass
         sources.resolve_sample("citygml-samples", LOD2_SAMPLE)
-    except FileNotFoundError:
-        return False
-    return True
+    except (FileNotFoundError, ResourceVerificationError) as exc:
+        return str(exc)
+    return None
 
 
-requires_cache = pytest.mark.skipif(not _sources_ready(), reason=sources.SETUP_HINT)
+_SKIP_REASON = _sources_skip_reason()
+
+requires_cache = pytest.mark.skipif(
+    _SKIP_REASON is not None, reason=_SKIP_REASON or sources.SETUP_HINT
+)
 
 
 @pytest.fixture(scope="module")
@@ -637,6 +645,143 @@ def test_sample_paths_are_ascii():
         assert Path(path).as_posix().isascii()
 
 
+class _CityGmlFakeStore:
+    def __init__(self, present: set[str]) -> None:
+        self.present = present
+        self.puts: list[tuple[object, object, object, bool]] = []
+
+    def contains(self, record):
+        return str(record.id) in self.present
+
+    def read_local(self, record, *, provenance=None):
+        if str(record.id) not in self.present:
+            raise FileNotFoundError(str(record.id))
+        return SimpleNamespace(record_id=record.id)
+
+    def put(self, record, data, *, provenance, refresh=False):
+        self.puts.append((record, data, provenance, refresh))
+        self.present.add(str(record.id))
+        return SimpleNamespace(record_id=record.id)
+
+    def cached(self, record, *, provenance, authorize):
+        return SimpleNamespace(record_id=record.id)
+
+
+def test_citygml_readiness_reports_the_oasis_publication_gate(monkeypatch):
+    monkeypatch.setattr(
+        sources,
+        "_store",
+        lambda: _CityGmlFakeStore(set(sources.SOURCE_IDS["citygml-schema"])),
+    )
+    missing = sources.missing_resources("citygml-schema")
+    assert missing == (sources.OASIS_CATALOG_ID,)
+    reason = sources.readiness_error("citygml-schema")
+    assert reason is not None
+    assert sources.OASIS_CATALOG_ID in reason
+    assert "unpublished before the pyxsd-catalog component publication commit" in reason
+    assert sources.COMPONENT_ROOT_ENV in reason
+    monkeypatch.setattr(
+        sources,
+        "_store",
+        lambda: _CityGmlFakeStore(
+            {*sources.SOURCE_IDS["citygml-schema"], sources.OASIS_CATALOG_ID}
+        ),
+    )
+    assert sources.readiness_error("citygml-schema") is None
+    assert sources.missing_resources("citygml-schema") == ()
+    with pytest.raises(KeyError):
+        sources.missing_resources("missing")
+
+
+def test_citygml_component_hook_reports_missing_checkout_and_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
+    monkeypatch.delenv(sources.COMPONENT_ROOT_ENV, raising=False)
+    with pytest.raises(FileNotFoundError, match="component publication commit") as unset:
+        sources.component_path()
+    assert sources.COMPONENT_ROOT_ENV in str(unset.value)
+    with pytest.raises(FileNotFoundError, match="Missing catalog component") as missing:
+        sources.component_path(tmp_path)
+    assert "components/citygml/catalog.xml" in str(missing.value)
+    bad = tmp_path / "bad"
+    (bad / "components" / "citygml").mkdir(parents=True)
+    (bad / "components" / "citygml" / "catalog.xml").write_bytes(b"<not-the-pin/>")
+    with pytest.raises(sources.ResourceVerificationError):
+        sources.seed_component(component_root=bad)
+
+
+def test_citygml_seed_component_verifies_and_stores_checkout_bytes(tmp_path, monkeypatch):
+    checkout = tmp_path / "pyxsd-catalog"
+    component = checkout / "components" / "citygml" / "catalog.xml"
+    component.parent.mkdir(parents=True)
+    component.write_bytes(b"<catalog/>")
+    record = Catalog.discover().get(sources.OASIS_CATALOG_ID)
+    store = _CityGmlFakeStore(set())
+    monkeypatch.setattr(sources, "_store", lambda: store)
+    view = sources.seed_component(component_root=checkout, refresh=True)
+    assert str(view.record_id) == sources.OASIS_CATALOG_ID
+    assert len(store.puts) == 1
+    stored_record, data, provenance, refresh = store.puts[0]
+    assert stored_record.id == record.id
+    assert data.source_id == record.url
+    assert data.content == b"<catalog/>"
+    assert provenance == record.provenance
+    assert refresh is True
+
+
+def test_citygml_fetch_sources_uses_component_hook_and_reports_publication_gate(
+    tmp_path, monkeypatch
+):
+    checkout = tmp_path / "pyxsd-catalog"
+    checkout.mkdir()
+    monkeypatch.setenv(sources.COMPONENT_ROOT_ENV, str(checkout))
+    calls = []
+
+    def fake_fetch(self, refs, store, policy, *, refresh=False):
+        calls.append((tuple(refs), store, policy, refresh))
+        return tuple(SimpleNamespace(record_id=ref) for ref in refs)
+
+    seeded = SimpleNamespace(record_id=sources.OASIS_CATALOG_ID)
+    seen = []
+
+    def fake_seed(*, component_root=None, refresh=False):
+        seen.append((component_root, refresh))
+        return seeded
+
+    monkeypatch.setattr(Catalog, "fetch", fake_fetch)
+    monkeypatch.setattr(sources, "seed_component", fake_seed)
+    monkeypatch.setattr(sources, "CACHE_ROOT", tmp_path / "cache")
+    selected = sources.fetch_sources(only=["citygml-schema"], force=True)
+    expected = (*sources.SOURCE_IDS["citygml-schema"], sources.OASIS_CATALOG_ID)
+    assert [item.record_id for item in selected] == list(expected)
+    assert calls[-1][0] == sources.SOURCE_IDS["citygml-schema"]
+    assert calls[-1][3] is True
+    assert seen == [(checkout, True)]
+
+    monkeypatch.delenv(sources.COMPONENT_ROOT_ENV)
+    seen.clear()
+
+    def fake_fetch_failure(self, refs, store, policy, *, refresh=False):
+        if sources.OASIS_CATALOG_ID in refs:
+            raise sources.ResourcePolicyError(
+                "the remote resource 'https://example.invalid/components/citygml/catalog.xml' "
+                "returned status 404"
+            )
+        return tuple(SimpleNamespace(record_id=ref) for ref in refs)
+
+    monkeypatch.setattr(Catalog, "fetch", fake_fetch_failure)
+    with pytest.raises(FileNotFoundError) as gated:
+        sources.fetch_sources(only=["citygml-schema"])
+    assert "unpublished before the pyxsd-catalog component publication commit" in str(gated.value)
+    assert sources.OASIS_CATALOG_ID in str(gated.value)
+
+    def fake_unrelated(self, refs, store, policy, *, refresh=False):
+        raise sources.ResourcePolicyError("unrelated remote failure")
+
+    monkeypatch.setattr(Catalog, "fetch", fake_unrelated)
+    with pytest.raises(sources.ResourcePolicyError, match="unrelated remote failure"):
+        sources.fetch_sources(only=["citygml-schema"])
+
+
 @pytest.fixture
 def synthetic_citygml_catalog(monkeypatch, tmp_path):
     contents: dict[str, bytes] = {}
@@ -862,10 +1007,11 @@ def test_citygml_fetch_sources_builds_explicit_policy_and_selection(monkeypatch,
     monkeypatch.setattr(Catalog, "fetch", fake_fetch)
     selected = sources.fetch_sources()
     all_refs = tuple(ref for refs in sources.SOURCE_IDS.values() for ref in refs)
-    assert [item.record_id for item in selected] == list(all_refs)
+    schema_refs = (*all_refs, sources.OASIS_CATALOG_ID)
+    assert [item.record_id for item in selected] == list(schema_refs)
     assert len(all_refs) == 61
     refs, store, policy, refresh = calls[-1]
-    assert refs == all_refs
+    assert refs == schema_refs
     assert refresh is False
     assert isinstance(policy, sources.CatalogResourcePolicy)
     assert policy.store is store
@@ -874,6 +1020,7 @@ def test_citygml_fetch_sources_builds_explicit_policy_and_selection(monkeypatch,
             ("https", "schemas.opengis.net", 443),
             ("https", "www.w3.org", 443),
             ("https", "docs.oasis-open.org", 443),
+            ("https", "raw.githubusercontent.com", 443),
         }
     )
     assert policy.policy.limits.response_bytes == sources._SOURCE_BYTES
@@ -892,23 +1039,28 @@ def test_citygml_fetch_sources_builds_explicit_policy_and_selection(monkeypatch,
 def test_citygml_download_cli_prints_verified_records(monkeypatch, capsys):
     calls = []
 
-    def fake_fetch(*, only=None, force=False):
-        calls.append((only, force))
+    def fake_fetch(*, only=None, force=False, component_root=None):
+        calls.append((only, force, component_root))
         names = only or ["citygml-schema"]
         return tuple(SimpleNamespace(record_id=f"catalog:test/{name}") for name in names)
 
     monkeypatch.setattr(download_sources, "fetch_sources", fake_fetch)
     assert download_sources.main(["--only", "citygml-samples", "--force"]) == 0
-    assert calls[-1] == (["citygml-samples"], True)
+    assert calls[-1] == (["citygml-samples"], True, None)
     assert capsys.readouterr().out == "verified: catalog:test/citygml-samples\n"
 
     assert download_sources.main([]) == 0
-    assert calls[-1] == (None, False)
+    assert calls[-1] == (None, False, None)
     assert capsys.readouterr().out == "verified: catalog:test/citygml-schema\n"
+
+    root = Path("/tmp/checkout")
+    assert download_sources.main(["--component-root", str(root)]) == 0
+    assert calls[-1] == (None, False, root)
+    capsys.readouterr()
 
 
 def test_citygml_download_script_runs_as_main(monkeypatch, capsys):
-    def fake_fetch(*, only=None, force=False):
+    def fake_fetch(*, only=None, force=False, component_root=None):
         return (SimpleNamespace(record_id="catalog:test/citygml-schema"),)
 
     monkeypatch.setattr(sources, "fetch_sources", fake_fetch)

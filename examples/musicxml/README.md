@@ -23,6 +23,24 @@ verified catalog cache shared with the `pyxsd` CLI:
 $ uv run --with pyxsd-catalog python examples/musicxml/download_sources.py --only musicxml-schema
 ```
 
+**Pre-publication component gate:** the schema's absolute XML/XLink imports
+are mapped through the catalog-owned OASIS catalog
+`catalog:pyxsd-catalog/resource/musicxml-oasis-catalog@1`, whose pinned URL
+under `raw.githubusercontent.com/knorby/pyxsd-catalog` is not live until the
+component publication commit is published. Until then that URL returns 404, so
+a fresh cache cannot fetch the mapping over HTTPS. Seed its verified bytes
+offline from a local `pyxsd-catalog` checkout instead (the pinned SHA-256 is
+checked before admission):
+
+```console
+$ PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog \
+    uv run --with pyxsd-catalog python examples/musicxml/download_sources.py --only musicxml-schema
+```
+
+The same checkout path can be passed as `--component-root PATH`. Real-schema
+tests skip with this publication-gate reason when the verified mapping is
+absent, rather than reporting an unrelated missing-resource error.
+
 ## Run it
 
 From the repository root:

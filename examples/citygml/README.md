@@ -36,6 +36,25 @@ family `CACHE_ROOT` override. Repeating the command verifies cached content
 without network access. [`SOURCES.md`](SOURCES.md) records the license
 evidence and attribution.
 
+**Pre-publication component gate:** the schema closure includes the
+catalog-owned OASIS mapping
+`catalog:pyxsd-catalog/resource/citygml-oasis-catalog@1`, whose pinned URL
+under `raw.githubusercontent.com/knorby/pyxsd-catalog` is not live until the
+component publication commit is published. Until then that URL returns 404, so
+a fresh cache cannot fetch the mapping over HTTPS. Seed its verified bytes
+offline from a local `pyxsd-catalog` checkout instead (the pinned SHA-256 is
+checked before admission):
+
+```sh
+PYXSD_CATALOG_COMPONENT_ROOT=/path/to/pyxsd-catalog \
+    uv run --with pyxsd-catalog python examples/citygml/download_sources.py \
+    --only citygml-schema --only citygml-samples
+```
+
+The same checkout path can be passed as `--component-root PATH`. Real-schema
+tests skip with this publication-gate reason when the verified mapping is
+absent.
+
 ## Run
 
 ```sh
