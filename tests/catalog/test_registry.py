@@ -316,6 +316,39 @@ def test_an_installed_source_cannot_override():
     assert "installed:demo-dist:official:demo/manifest" in message
 
 
+def test_an_installed_package_rejects_absolute_resource_paths_before_any_host_read(
+    tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside.xml"
+    outside.write_bytes(b"host file")
+    body = (
+        f'[resources.base]\nrevision = "1"\npath = "{outside}"\n'
+        f'sha256 = "{DIGEST}"\nmedia_type = "text/plain"\n'
+    )
+    install_package(tmp_path, "fake_absolute_package", body)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    opened = []
+    real_open = Path.open
+
+    def spy(self, *args, **kwargs):
+        opened.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    try:
+        with pytest.raises(CatalogDefinitionError, match="package-relative") as caught:
+            Catalog.discover(
+                entry_points=lambda: [
+                    entry_point("fake_absolute_package", dist=("demo-dist", "3.0"))
+                ]
+            )
+    finally:
+        sys.modules.pop("fake_absolute_package", None)
+    assert caught.value.pointer == "/resources/base/path"
+    assert caught.value.path == ("path",)
+    assert opened and outside not in opened
+
+
 def test_an_override_must_define_its_id(tmp_path):
     owner = write(tmp_path, "owner.toml", resource() + schema())
     declarer = write(tmp_path, "declarer.toml", schema(name="other"))

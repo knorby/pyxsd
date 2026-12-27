@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import KW_ONLY, dataclass, field
 from datetime import date, datetime, time
 from ipaddress import AddressValueError, IPv6Address
+from pathlib import PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -550,6 +551,34 @@ def _resource_path(value: str) -> str:
     return path
 
 
+def _absolute_path(value: str) -> bool:
+    """Return whether a resource path is absolute under POSIX or Windows rules.
+
+    Drive-relative (``C:name``) and rooted (``\\\\name``, ``/name``) Windows
+    forms count as absolute: a host would resolve each of them outside the
+    package that declared it, whichever platform reads the manifest.
+    """
+    windows = PureWindowsPath(value)
+    return PurePosixPath(value).is_absolute() or bool(windows.drive) or bool(windows.root)
+
+
+def _package_relative_path(path: str, provenance: ManifestProvenance | None) -> None:
+    """Require a package-relative path for a resource of a package-backed manifest.
+
+    A package-backed manifest resolves ``path`` through its package anchor, so
+    an absolute path could only name a host file outside that package. Local
+    file manifests and records built in code keep their host paths.
+
+    :raises CatalogDefinitionError: ``provenance`` is package-backed and ``path``
+        is absolute under POSIX or Windows rules.
+    """
+    if provenance is not None and provenance.package is not None and _absolute_path(path):
+        raise CatalogDefinitionError(
+            "path must be package-relative for a package-backed manifest resource",
+            path=("path",),
+        )
+
+
 def _target_kinds(kind: CatalogKind | tuple[CatalogKind, ...]) -> tuple[CatalogKind, ...]:
     return (kind,) if isinstance(kind, CatalogKind) else kind
 
@@ -787,7 +816,11 @@ class ResourceRecord(_Record):
     """A checksummed resource at exactly one HTTPS URL or local path.
 
     The absolute HTTPS URL must have a valid host and no userinfo or fragment;
-    a local path cannot contain NUL or parent segments. Digests are 64 lowercase
+    a local path cannot contain NUL or parent segments. A resource declared by
+    a package-backed manifest must use a package-relative path, because an
+    absolute path of any platform's spelling could only name a host file
+    outside the package; local file manifests and records built in code may
+    name an absolute host path. Digests are 64 lowercase
     hex digits. ``entry_sha256`` requires a canonical POSIX ``archive_entry``.
     ``media_type`` is a normalized ASCII type/subtype without parameters,
     ``byte_size`` is a non-negative integer excluding booleans, and optional
@@ -795,7 +828,8 @@ class ResourceRecord(_Record):
     data including dictionaries and lists; all containers are copied and frozen.
 
     :raises CatalogIdentityError: An identity part is not a valid token.
-    :raises CatalogDefinitionError: A native value violates a resource rule.
+    :raises CatalogDefinitionError: A native value violates a resource rule,
+        or a package-backed record declares an absolute path.
     :raises TypeError: A value has an unsupported Python type.
     """
 
@@ -848,7 +882,9 @@ class ResourceRecord(_Record):
         if self.url is not None:
             object.__setattr__(self, "url", _resource_url(self.url))
         if self.path is not None:
-            object.__setattr__(self, "path", _resource_path(self.path))
+            path = _resource_path(self.path)
+            _package_relative_path(path, self.provenance)
+            object.__setattr__(self, "path", path)
         object.__setattr__(self, "sha256", _sha256(self.sha256, "sha256"))
         object.__setattr__(self, "media_type", _media_type(self.media_type))
         if self.archive_entry is not None:

@@ -25,6 +25,7 @@ from pyxsd.catalog.records import (
     ManifestProvenance,
     PackageLocator,
     ResourceRecord,
+    _package_relative_path,
     _resource_url,
     validate_archive_entry,
 )
@@ -246,7 +247,9 @@ class VerifiedResourceStore:
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record is not file-backed.
-        :raises CatalogDefinitionError: A relative path has no anchor or escapes its base.
+        :raises CatalogDefinitionError: A relative path has no anchor or
+            escapes its base, or a package-backed record declares an
+            absolute path.
         :raises OSError: The path cannot be resolved.
         """
         _check_record(record, provenance)
@@ -269,7 +272,9 @@ class VerifiedResourceStore:
         relative path raises here without opening the file. A package-backed
         path stays lazy and is reported as
         ``package:<anchor>:<directory>/<path>``, or ``package:<anchor>:<path>``
-        when the locator directory is empty.
+        when the locator directory is empty; an absolute path under
+        package-backed evidence raises here, so a package never anchors a host
+        file.
         Direct bytes remain lazy. A selected ZIP member is verified on
         resolution and read again on access. Local and package reads never
         write the cache. When *content* is supplied, verify those bytes
@@ -277,7 +282,9 @@ class VerifiedResourceStore:
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record declares no ``path``.
-        :raises CatalogDefinitionError: A relative path has no anchor or escapes its base.
+        :raises CatalogDefinitionError: A relative path has no anchor or
+            escapes its base, or a package-backed record declares an
+            absolute path.
         :raises OSError: The source cannot be read.
         :raises ResourceVerificationError: A pin, ZIP check, or byte limit fails.
         """
@@ -596,9 +603,16 @@ def _read_file(path: Path, record: ResourceRecord, limits: ResourceLimits, field
 
 
 def _package_path(path: str, provenance: ManifestProvenance | None) -> PackageLocator | None:
-    if provenance is not None and not Path(path).is_absolute():
-        return provenance.package
-    return None
+    """Return the package anchor of a package-backed path, or ``None`` for a file-backed one.
+
+    A package-backed provenance never anchors a host path: an absolute path
+    under it is a definition error even when the record itself was built
+    without that evidence and a caller supplies it here.
+    """
+    if provenance is None or provenance.package is None:
+        return None
+    _package_relative_path(path, provenance)
+    return provenance.package
 
 
 def _package_source(package: PackageLocator, path: str) -> str:

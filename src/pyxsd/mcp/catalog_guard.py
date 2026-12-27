@@ -5,9 +5,11 @@ Workspace manifests are untrusted captured content. D3 permits an absolute
 name a host file outside the operation capture. Workspace catalogs must
 stay relocatable instead: every local resource path has to be relative to
 its manifest. Installed catalog packages are operator-supplied sources, not
-workspace files, so their records are exempt from this restriction. Relative
-paths keep D3's existing manifest-base containment; absolute record URLs are
-already HTTPS-only by D3 construction, so no URL branch belongs here.
+workspace files, so their records are exempt from this restriction; their
+package-backed manifests already reject absolute resource paths when they are
+read. Relative paths keep D3's existing manifest-base containment; absolute
+record URLs are already HTTPS-only by D3 construction, so no URL branch
+belongs here.
 """
 
 from collections.abc import Iterable

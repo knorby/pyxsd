@@ -24,9 +24,11 @@ from pyxsd.catalog import (
     PackageLocator,
     ProfileRecord,
     ProviderRecord,
+    ResourceCache,
     ResourceRecord,
     SchemaRecord,
     TransformRecord,
+    VerifiedResourceStore,
 )
 from pyxsd.catalog.manifest import _read_manifest_stream
 from pyxsd.pipeline.errors import Remediation
@@ -103,6 +105,65 @@ def test_manifest_id_is_logical_evidence_separate_from_location():
     )
     assert manifest.manifest_id == manifest.provenance.manifest_id == "family/schema"
     assert manifest.provenance.manifest_path == "family/manifests/schema.toml"
+
+
+# Every absolute spelling a host could resolve: POSIX, Windows drive, UNC,
+# drive-relative, and rooted without a drive.
+ABSOLUTE_PATHS = (
+    "/outside/package/schema.xsd",
+    "C:\\outside\\schema.xsd",
+    "\\\\server\\share\\schema.xsd",
+    "C:drive-relative.xsd",
+    "\\rooted-without-drive.xsd",
+)
+
+
+def resource_with_path(path):
+    # A TOML literal string keeps every backslash as written.
+    return '[resources.host]\nrevision = "1"\n' + f"path = '{path}'\n" + RESOURCE
+
+
+@pytest.mark.parametrize("path", ABSOLUTE_PATHS)
+def test_package_backed_manifests_reject_absolute_resource_paths(path):
+    with pytest.raises(CatalogDefinitionError, match="package-relative") as caught:
+        read(
+            ENVELOPE + resource_with_path(path),
+            package=PackageLocator("acme_catalog", "family/manifests"),
+            manifest_path="family/manifests/schema.toml",
+        )
+    assert caught.value.pointer == "/resources/host/path"
+    assert caught.value.path == ("path",)
+    assert type(caught.value.__cause__) is CatalogDefinitionError
+    assert caught.value.__cause__.path == ("path",)
+    # The same manifest read as a local file keeps its host path.
+    local = read(ENVELOPE + resource_with_path(path), base_directory="/elsewhere")
+    assert local.records[CatalogId.parse("catalog:demo/resource/host@1")].path == path
+    # A package-relative path stays package-backed.
+    packaged = read(
+        ENVELOPE + resource_with_path("assets/schema.xsd"),
+        package=PackageLocator("acme_catalog", "family/manifests"),
+    )
+    assert packaged.records[CatalogId.parse("catalog:demo/resource/host@1")].path == (
+        "assets/schema.xsd"
+    )
+
+
+def test_local_manifest_resource_reads_its_absolute_host_path(tmp_path):
+    content = b"<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'/>"
+    target = tmp_path / "schema.xsd"
+    target.write_bytes(content)
+    source = (
+        f'[resources.host]\nrevision = "1"\npath = "{target}"\n'
+        f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "application/xml"\n'
+    )
+    manifest = read(ENVELOPE + source, base_directory=str(tmp_path / "manifests"))
+    record = manifest.records[CatalogId.parse("catalog:demo/resource/host@1")]
+    view = VerifiedResourceStore(ResourceCache(tmp_path / "cache")).read_local(
+        record, provenance=manifest.provenance
+    )
+    assert view.source == str(target)
+    assert view.base_directory is None and view.package is None
+    assert view.read_bytes() == content
 
 
 def test_complete_manifest_retains_native_values_and_shared_evidence():
