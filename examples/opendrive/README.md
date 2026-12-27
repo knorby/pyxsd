@@ -20,14 +20,14 @@ Python, so the example also shows how much of a CAD/GIS pipeline is just
 From a pyxsd checkout:
 
 ```sh
-uv run --with ./catalog python examples/opendrive/download_sources.py \
+uv run --with pyxsd-catalog python examples/opendrive/download_sources.py \
     --only opendrive-schema --only opendrive-data
 ```
 
 That verifies and fetches the pinned XSDs and sample networks from the
-official catalog's verified resources into the shared catalog cache.
+the installed `pyxsd-catalog` distribution's verified resources into the shared catalog cache.
 Re-running the command verifies the cached content without network access.
-The catalog manifest (`catalog/src/pyxsd_catalog/manifests/opendrive.toml`)
+The catalog manifest (`src/pyxsd_catalog/opendrive/manifests/schema.toml` in the `pyxsd-catalog` repository)
 supplies the origin URLs, revisions, SHA-256 digests, licenses, and roles;
 [`sources.toml`](sources.toml) selects the canonical resource IDs and sample
 roles, and [`SOURCES.md`](SOURCES.md) records the license evidence. The
@@ -43,9 +43,9 @@ Render any local `.xodr` file (the default output is
 `examples/opendrive/out/<name>.svg`):
 
 ```sh
-uv run --with ./catalog python examples/opendrive/render_map.py path/to/network.xodr
+uv run --with pyxsd-catalog python examples/opendrive/render_map.py path/to/network.xodr
 
-uv run --with ./catalog python examples/opendrive/render_map.py path/to/network.xodr \
+uv run --with pyxsd-catalog python examples/opendrive/render_map.py path/to/network.xodr \
     -o /tmp/network.svg
 ```
 
@@ -53,7 +53,7 @@ Plot the profiles (default output is
 `examples/opendrive/out/<name>-profiles.png`):
 
 ```sh
-uv run --with ./catalog python examples/opendrive/plot_profiles.py path/to/network.xodr
+uv run --with pyxsd-catalog python examples/opendrive/plot_profiles.py path/to/network.xodr
 ```
 
 Selected pinned samples materialize from the catalog cache for the duration
@@ -86,7 +86,7 @@ from each document's header revision. It reuses this family's pinned
 schemas, sample networks, map renderer, and profile plot:
 
 ```sh
-uv run --group examples-fastapi --group examples-matplotlib --with ./catalog \
+uv run --group examples-fastapi --group examples-matplotlib --with pyxsd-catalog \
     uvicorn examples.opendrive.server:app --port 8000
 ```
 
@@ -199,5 +199,5 @@ Every schema and `.xodr` file is fetched at runtime, verified against its
 catalog record digest, and never committed. Provenance, revisions, and
 verbatim license evidence (CARLA MIT, esmini MPL-2.0, ASAM schema terms) live
 in [`SOURCES.md`](SOURCES.md); origin URLs and SHA-256 digests are in the
-catalog manifest `catalog/src/pyxsd_catalog/manifests/opendrive.toml`, and
+catalog manifest `src/pyxsd_catalog/opendrive/manifests/schema.toml` in the `pyxsd-catalog` repository, and
 [`sources.toml`](sources.toml) selects the canonical record IDs.

@@ -1,6 +1,6 @@
 # XRechnung example sources
 
-The XRechnung examples use the official catalog's verified resources.
+The XRechnung examples use the installed `pyxsd-catalog` distribution's verified resources.
 [`sources.toml`](sources.toml) selects the schema and sample records; the
 catalog manifests supply the origin URLs, revisions, digests, and licenses.
 `download_sources.py` fetches the pinned archives into the catalog cache,

@@ -8,7 +8,7 @@ BPMN DI is authoritative -- no auto-layout is attempted.
 
 Run from a pyxsd checkout after fetching the pinned catalog resources::
 
-    uv run --with ./catalog python examples/bpmn/render_svg.py <file.bpmn> [-o out.svg]
+    uv run --with pyxsd-catalog python examples/bpmn/render_svg.py <file.bpmn> [-o out.svg]
 """
 
 from __future__ import annotations

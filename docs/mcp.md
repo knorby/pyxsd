@@ -439,8 +439,10 @@ paths; absolute record paths in a workspace manifest are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
 catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same
-explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list routes
-for one catalog contract, or add `implementation` to consider only that chain.
+explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list
+every discovered route for one catalog goal, including direct and indirect
+candidates with their discovered transform IDs and per-step transports; there
+is no implementation selector.
 
 To list records from both sources, upload `catalog.toml` to the workspace and
 call `pyxsd_catalog_records` with:

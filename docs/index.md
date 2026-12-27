@@ -56,7 +56,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   `urn:pyxsd:nvdl:extensions:1`: {doc}`nvdl`.
 - Discover a document's own schema, stylesheet, and catalog associations
   under explicit resource policy: {doc}`associations`.
-- Resolve catalog formats, profiles, and conversion formulas, and reuse
+- Resolve catalog formats, profiles, declarative schema sources, and
+  conversion goals, discover every direct and indirect route, and reuse
   verified resources offline: {doc}`catalog` includes complete OASIS XML
   Catalogs 1.1 URI, system, and public entries (rewrite, suffix, delegate,
   preference, `xml:base`, groups, `nextCatalog`) with `ResolutionStep`

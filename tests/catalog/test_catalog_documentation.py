@@ -17,9 +17,20 @@ RECORD_TYPES = (
     "ProfileRecord",
     "TransformRecord",
     "ProviderRecord",
+    "FormulaRecord",
+    "RequirementRecord",
 )
 
-MANIFEST_TABLES = ("resources", "schemas", "formats", "profiles", "transforms", "providers")
+MANIFEST_TABLES = (
+    "resources",
+    "schemas",
+    "formats",
+    "profiles",
+    "transforms",
+    "providers",
+    "requirements",
+    "formulas",
+)
 
 SUPPORTED_OASIS = (
     "catalog",
@@ -354,3 +365,94 @@ def test_catalog_guide_documents_schema_sources_and_public_node_helpers():
         "do not implement XML ID typing, XLink, or XInclude",
     ):
         assert token in api_text, token
+
+
+def test_catalog_guide_documents_manifest_identity_recursion_and_route_graph():
+    text = _flat(_doc("catalog.md"))
+    for token in (
+        "catalog_version = 1",
+        "manifest_id",
+        "installed:{distribution}:{entry_point}:{manifest_id}",
+        "recursive=True",
+        "manifests",
+        "PackageCatalogSource",
+        "FileCatalogSource",
+        "overrides=",
+        "closure",
+        "binding",
+        "acquisition",
+        "resolver",
+        "extensions",
+        "atomic format edge",
+        "goal",
+        "discovered",
+        "lock_version = 1",
+        "transforms",
+        "display-only",
+    ):
+        assert token in text, token
+    for retired in (
+        "pyxsd.official",
+        "ImplementationRecord",
+        "implementation=",
+        "--implementation",
+        "implementation_id",
+        "catalog_version = 2",
+        "lock_version = 2",
+        "lock version `2`",
+    ):
+        assert retired not in text, retired
+
+
+def test_docs_and_examples_name_no_retired_catalog_model():
+    pages = [
+        ROOT / "README.md",
+        ROOT / "docs" / "catalog.md",
+        ROOT / "docs" / "pipelines.md",
+        ROOT / "docs" / "mcp.md",
+        ROOT / "docs" / "mcp-deployment.md",
+        ROOT / "docs" / "api.md",
+        ROOT / "docs" / "supported.md",
+        ROOT / "docs" / "formats.md",
+        ROOT / "docs" / "nvdl.md",
+        ROOT / "docs" / "cli.md",
+        ROOT / "docs" / "providers.md",
+        ROOT / "docs" / "rendering-examples.md",
+        ROOT / "docs" / "integrations.md",
+        ROOT / "docs" / "index.md",
+    ]
+    examples = [
+        path
+        for path in sorted((ROOT / "examples").rglob("*"))
+        if path.is_file()
+        and path.suffix in {".py", ".toml", ".md"}
+        and "out" not in path.parts
+        and "__pycache__" not in path.parts
+    ]
+    assert examples, "expected example families in the core checkout"
+    retired_tokens = (
+        "pyxsd.official",
+        "ImplementationRecord",
+        "implementation=",
+        "--implementation",
+        "implementation_id",
+        "pyxsd_catalog.adapters",
+        "pyxsd_catalog._schemas",
+        "pyxsd-catalog[xrechnung]",
+        "pyxsd-catalog[weasyprint,reportlab]",
+        "catalog_version = 2",
+        "lock_version = 3",
+        "lock version `2`",
+        "version-2 lock",
+    )
+    retired_patterns = (
+        r"pyxsd_catalog\.[a-z_]+\.(?:compile_schema|fetch_schema)",
+        r"from pyxsd_catalog\.[a-z_]+\.schemas",
+    )
+    for path in [*pages, *examples]:
+        text = path.read_text(encoding="utf-8")
+        lowered = text.lower()
+        for token in retired_tokens:
+            assert token.lower() not in lowered, (path.relative_to(ROOT), token)
+        for pattern in retired_patterns:
+            assert not re.search(pattern, text), (path.relative_to(ROOT), pattern)

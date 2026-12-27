@@ -11,7 +11,7 @@ matplotlib is imported inside :func:`plot_city_3d` so importing this module
 
 Run it directly::
 
-    uv run --with ./catalog python examples/citygml/plot_city3d.py [sample.gml] [-o out.png]
+    uv run --with pyxsd-catalog python examples/citygml/plot_city3d.py [sample.gml] [-o out.png]
 """
 
 from __future__ import annotations

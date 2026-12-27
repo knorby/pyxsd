@@ -14,10 +14,10 @@ From the repository root:
 
 ```sh
 # 1. Fetch the pinned schema and sample corpus into the verified catalog cache.
-uv run --with ./catalog python examples/xrechnung/download_sources.py --only ubl-schema --only ubl-data
+uv run --with pyxsd-catalog python examples/xrechnung/download_sources.py --only ubl-schema --only ubl-data
 
 # 2. HTML invoice -> examples/xrechnung/out/invoice.html
-uv run --with ./catalog python examples/xrechnung/render_html.py
+uv run --with pyxsd-catalog python examples/xrechnung/render_html.py
 
 # 3. PDF invoice (optional extra) -> examples/xrechnung/out/invoice.pdf
 uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py
@@ -30,7 +30,7 @@ with `SETTINGS` (`CatalogSettings.cache_root`) or the `CACHE_ROOT` override.
 Both scripts accept any UBL invoice and an explicit destination:
 
 ```sh
-uv run --with ./catalog python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
+uv run --with pyxsd-catalog python examples/xrechnung/render_html.py path/to/invoice.xml --out out/custom.html
 uv run --group examples-xrechnung python examples/xrechnung/render_pdf.py path/to/invoice.xml --out out/custom.pdf
 ```
 
@@ -134,16 +134,16 @@ elements, order, cardinality, lexical datatypes — not that the invoice is a
 legal XRechnung. Documents that fail XRechnung rule validation routinely
 pass the XSD, and a CIUS can only narrow, never widen, the schema.
 
-The official catalog's XRechnung profile and formula run the EN 16931 and
+The installed `pyxsd-catalog` XRechnung profile and formula run the EN 16931 and
 XRechnung Schematron rules; see the
-[official catalog documentation](../../catalog/README.md). Use
+[pyxsd-catalog documentation](https://github.com/knorby/pyxsd-catalog). Use
 [KoSIT's validator configuration](https://github.com/itplr-kosit/validator-configuration-xrechnung)
 when you need KoSIT's scenario selection and aggregate report.
 
 ## Limits
 
 - These example scripts compile only the XSD and render from it; Schematron
-  validation is provided by the official catalog's XRechnung profile and
+  validation is provided by the installed `pyxsd-catalog` XRechnung profile and
   formula, not by these scripts. Signature validation and PDF/A-3 packaging
   remain out of scope.
 - `ext:UBLExtensions` and signature fragments are not rendered.

@@ -1,6 +1,6 @@
 [ubl-schema]
-resource = "catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15"
+resource = "catalog:pyxsd-catalog/resource/ubl-invoice-2.3-xsd@2021-06-15"
 
 [ubl-data]
-resource = "catalog:pyxsd.official/resource/kosit-xrechnung-sample@v2026-08-31"
+resource = "catalog:pyxsd-catalog/resource/kosit-xrechnung-sample@v2026-08-31"
 sample_prefix = "xrechnung-testsuite-2026-08-31/src/test/"

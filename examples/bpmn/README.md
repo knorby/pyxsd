@@ -13,16 +13,16 @@ saved and turns them into SVG glyphs.
 ## Setup
 
 ```sh
-uv run --with ./catalog python examples/bpmn/download_sources.py \
+uv run --with pyxsd-catalog python examples/bpmn/download_sources.py \
     --only bpmn-schema --only bpmn-data
 ```
 
 This verifies and fetches the five-schema closure (via the Apache-2.0
 Camunda mirror) and four real MIT-licensed bpmn-io diagrams from the
-official catalog's verified resources into the shared catalog cache.
+the installed `pyxsd-catalog` distribution's verified resources into the shared catalog cache.
 Re-running the command verifies the cached content without network access.
-The catalog manifest
-(`catalog/src/pyxsd_catalog/manifests/bpmn.toml`) supplies the origin URLs,
+The `pyxsd-catalog` manifest
+(`src/pyxsd_catalog/bpmn/manifests/schema.toml` in the `pyxsd-catalog` repository) supplies the origin URLs,
 revisions, SHA-256 digests, licenses, and roles; [`sources.toml`](sources.toml)
 selects the canonical resource IDs and sample roles, and
 [`SOURCES.md`](SOURCES.md) records the license evidence.
@@ -30,9 +30,9 @@ selects the canonical resource IDs and sample roles, and
 ## Render
 
 ```sh
-uv run --with ./catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn \
+uv run --with pyxsd-catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn \
     -o examples/bpmn/out/diagram.svg
-uv run --with ./catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn --width 1600
+uv run --with pyxsd-catalog python examples/bpmn/render_svg.py path/to/diagram.bpmn --width 1600
 ```
 
 The CLI compiles the verified schema closure, parses the file, and refuses
@@ -46,7 +46,7 @@ submitted XML validation. It reuses this family's verified schema, sample
 resources, and SVG renderer:
 
 ```sh
-uv run --group examples-fastapi --with ./catalog uvicorn examples.bpmn.server:app --port 8000
+uv run --group examples-fastapi --with pyxsd-catalog uvicorn examples.bpmn.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser. Rendering is

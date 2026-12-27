@@ -27,8 +27,8 @@ from pyxsd.remote import RemoteLimits, RemoteResourcePolicy
 _SELECTION = tomllib.loads(
     (Path(__file__).resolve().parents[1] / "sources.toml").read_text(encoding="utf-8")
 )
-EN16931_RULES = "catalog:pyxsd.official/resource/en16931-ubl-validation@validation-1.3.16"
-XRECHNUNG_RULES = "catalog:pyxsd.official/resource/xrechnung-ubl-validation@2.6.0"
+EN16931_RULES = "catalog:pyxsd-catalog/resource/en16931-ubl-validation@validation-1.3.16"
+XRECHNUNG_RULES = "catalog:pyxsd-catalog/resource/xrechnung-ubl-validation@2.6.0"
 SOURCE_IDS = {
     "ubl-schema": _SELECTION["ubl-schema"]["resource"],
     "ubl-data": _SELECTION["ubl-data"]["resource"],
@@ -43,7 +43,7 @@ _ARCHIVE_BYTES = 80 * 1024 * 1024  # The UBL 2.3 distribution exceeds 64 MiB.
 
 
 def _setup_hint(*names: str, refresh: bool = False) -> str:
-    command = "uv run --with ./catalog python examples/xrechnung/download_sources.py"
+    command = "uv run --with pyxsd-catalog python examples/xrechnung/download_sources.py"
     if refresh:
         command += " --force"
     options = " ".join(f"--only {name}" for name in names)
@@ -66,14 +66,14 @@ def _store() -> VerifiedResourceStore:
 
 
 def _authorize_pinned_origin(_record: ResourceRecord, _origins: tuple[ResourceOrigin, ...]) -> None:
-    """Accept offline origins already matched by the store to an exact official pin."""
+    """Accept offline origins already matched by the store to an exact catalog pin."""
 
 
 def resource(name: str) -> ResolvedResource:
     """Return the selected archive member from the verified cache, offline.
 
     :raises KeyError: *name* is not a family source.
-    :raises FileNotFoundError: The official catalog or cached resource is missing.
+    :raises FileNotFoundError: The installed catalog or cached resource is missing.
     :raises ResourceVerificationError: The cached bytes fail verification.
     """
     ref = SOURCE_IDS[name]
@@ -82,7 +82,7 @@ def resource(name: str) -> ResolvedResource:
         record = cast(ResourceRecord, catalog.get(ref))
     except KeyError as exc:
         raise FileNotFoundError(
-            f"Official catalog resource {ref} not installed; {_setup_hint(name)}"
+            f"Catalog resource {ref} not installed; {_setup_hint(name)}"
         ) from exc
     try:
         view = _store().cached(

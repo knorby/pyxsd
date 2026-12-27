@@ -111,7 +111,7 @@ def test_docs_describe_family_servers_not_domain_dispatch():
 def test_rendering_docs_name_every_catalog_backed_family() -> None:
     guide = GUIDE.read_text(encoding="utf-8")
     flat = " ".join(guide.split()).lower()
-    assert "official catalog" in flat
+    assert "pyxsd-catalog" in flat
     assert "verified" in flat
     assert "sources.toml" in flat
     for family in FAMILIES:
@@ -122,7 +122,7 @@ def test_rendering_docs_name_every_catalog_backed_family() -> None:
         sources = " ".join(
             (EXAMPLES / family / "SOURCES.md").read_text(encoding="utf-8").split()
         ).lower()
-        assert "official catalog" in sources, family
+        assert "pyxsd-catalog" in sources, family
         assert "catalog manifest" in sources, family
     for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
         text = (ROOT / relative).read_text(encoding="utf-8")

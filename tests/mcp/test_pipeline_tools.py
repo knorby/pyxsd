@@ -54,15 +54,6 @@ REMOTE_URL = "https://example.test/remote.xsd"
 UBL_ID = "catalog:demo/format/ubl@1"
 XHTML_ID = "catalog:demo/format/xhtml@1"
 PDF_ID = "catalog:demo/format/pdf@1"
-OFFICIAL_FORMULA_ID = "catalog:pyxsd.official/formula/xhtml-pdf@1"
-OFFICIAL_SOURCE_FORMAT = "catalog:pyxsd.official/format/xhtml-package@1"
-OFFICIAL_PDF_FORMAT = "catalog:pyxsd.official/format/pdf@1"
-OFFICIAL_IMPLEMENTATION_ID = "catalog:pyxsd.official/implementation/xhtml-pdf-weasyprint@adapter-1"
-OFFICIAL_TRANSFORM_ID = "catalog:pyxsd.official/transform/xhtml-pdf@1"
-OFFICIAL_XHTML = (
-    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Invoice</title></head>'
-    "<body><p>Amount due</p></body></html>"
-)
 PROFILE_ID = "catalog:demo/profile/invoice@1"
 SCHEMA_ID = "catalog:demo/schema/invoice@1"
 SCHEMA_RES = "catalog:demo/resource/schema@1"

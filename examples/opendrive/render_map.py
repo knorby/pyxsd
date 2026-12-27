@@ -26,7 +26,7 @@ geometry attributes.
 Run the map renderer from a checkout after fetching the pinned catalog
 resources::
 
-    uv run --with ./catalog python examples/opendrive/render_map.py <network.xodr> [-o out.svg]
+    uv run --with pyxsd-catalog python examples/opendrive/render_map.py <network.xodr> [-o out.svg]
 
 Sources are fetched with ``examples/opendrive/download_sources.py``; see
 ``SOURCES.md`` for provenance and licenses.

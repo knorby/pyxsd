@@ -279,7 +279,7 @@ def test_missing_sources_have_sanitized_setup_response(tmp_path):
     for response in (render, validate):
         assert response.status_code == 503
         assert "pyxsd catalog fetch" in response.text
-        assert "catalog:pyxsd.official/resource/ubl-invoice-2.3-xsd@2021-06-15" in response.text
+        assert "catalog:pyxsd-catalog/resource/ubl-invoice-2.3-xsd@2021-06-15" in response.text
         assert secret not in response.text
 
 

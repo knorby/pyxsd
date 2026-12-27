@@ -13,14 +13,14 @@ cross-namespace imports.
 ## Fetch the schema
 
 The MusicXML 4.0 schema set is large (~380 KB), so it is not committed.
-[`sources.toml`](sources.toml) selects the official catalog's verified
+[`sources.toml`](sources.toml) selects the installed `pyxsd-catalog` distribution's verified
 MusicXML 4.0 resource; the catalog manifest carries its archive URL, member
 digests, revision, license, and OASIS mappings (`SOURCES.md` records the
 license evidence). `download_sources.py` fetches the pinned archive into the
 verified catalog cache shared with the `pyxsd` CLI:
 
 ```console
-$ uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
+$ uv run --with pyxsd-catalog python examples/musicxml/download_sources.py --only musicxml-schema
 ```
 
 ## Run it
@@ -28,7 +28,7 @@ $ uv run --with ./catalog python examples/musicxml/download_sources.py --only mu
 From the repository root:
 
 ```console
-$ uv run --with ./catalog python examples/musicxml/note_stats.py
+$ uv run --with pyxsd-catalog python examples/musicxml/note_stats.py
 ```
 
 The command writes `examples/musicxml/out/note-stats.xml` (override with
@@ -52,8 +52,8 @@ submitted score validation. It reuses this family's pinned schema, the
 committed score, and the WAV/preview renderers:
 
 ```sh
-uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
-uv run --group examples-fastapi --with ./catalog uvicorn examples.musicxml.server:app --port 8000
+uv run --with pyxsd-catalog python examples/musicxml/download_sources.py --only musicxml-schema
+uv run --group examples-fastapi --with pyxsd-catalog uvicorn examples.musicxml.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser.
@@ -89,8 +89,8 @@ bound tree, so a missing or mistyped pitch does not reach the WAV: what
 you hear is what pyxsd accepted. Both scripts are stdlib-only:
 
 ```console
-$ uv run --with ./catalog python examples/musicxml/synthesize.py [-o out.wav]
-$ uv run --with ./catalog python examples/musicxml/render_preview.py [-o out.svg]
+$ uv run --with pyxsd-catalog python examples/musicxml/synthesize.py [-o out.wav]
+$ uv run --with pyxsd-catalog python examples/musicxml/render_preview.py [-o out.svg]
 ```
 
 Each parses `examples/musicxml/instance.xml` by default, prints the

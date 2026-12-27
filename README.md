@@ -155,12 +155,15 @@ makes validation errors fail the command; a bare run does not write XML.
   and catalog-transform post-actions gated on candidate validity, without
   implicit sinks, downloads, or automatic installs.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
-  formats, validation profiles, and conversion formulas in TOML. Compare
-  implementations of the same formula and reuse verified resources offline
-  with portable locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
+  formats, validation profiles, declarative schema sources, atomic transform
+  edges, and goal formulas in TOML. Discover every direct and indirect route
+  for a goal and select one explicitly, compile declared schemas offline after
+  explicit fetch, and reuse verified resources offline with portable
+  version-1 locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
   resolution includes rewrite, suffix, delegate, preference, `xml:base`,
   groups, and `nextCatalog` entries with `ResolutionStep` evidence and no DTD
-  validation. See the [official catalog README](catalog/README.md) for the
+  validation. See the
+  [pyxsd-catalog README](https://github.com/knorby/pyxsd-catalog) for the
   records and adapters that distribution ships.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
@@ -208,7 +211,7 @@ For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, document and diagram rendering, healthcare conversion and diagnosis,
 and analytical workflows. Each family documents its inputs and setup.
 Catalog-backed MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering
-families select pinned official catalog resources through their `sources.toml`
+families select pinned `pyxsd-catalog` resources through their `sources.toml`
 files and verified caches.
 
 ## Scope and limits

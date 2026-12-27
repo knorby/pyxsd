@@ -1,8 +1,8 @@
 # MusicXML example sources
 
-The MusicXML examples use the official catalog's verified resources.
+The MusicXML examples use the installed `pyxsd-catalog` distribution's verified resources.
 [`sources.toml`](sources.toml) selects the schema record; the catalog
-manifest (`catalog/src/pyxsd_catalog/manifests/musicxml.toml`) supplies the
+manifest (`src/pyxsd_catalog/musicxml/manifests/schema.toml` in the `pyxsd-catalog` repository) supplies the
 origin URL, revisions, SHA-256 digests, license, OASIS URL mappings, and
 roles. `download_sources.py` fetches the pinned archive into the catalog
 cache, which defaults to the same location as the `pyxsd` CLI cache and can

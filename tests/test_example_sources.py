@@ -32,7 +32,7 @@ def test_xrechnung_render_module_exposes_esc_only():
     assert not hasattr(render, "num") and not hasattr(render, "svg")
 
 
-MUSICXML_RESOURCE = "catalog:pyxsd.official/resource/musicxml-4.0-xsd@4.0"
+MUSICXML_RESOURCE = "catalog:pyxsd-catalog/resource/musicxml-4.0-xsd@4.0"
 
 
 def test_musicxml_selects_only_the_verified_catalog_schema():
@@ -89,7 +89,7 @@ def test_musicxml_family_has_no_legacy_cache_or_downloader_code(relative):
 BPMN_SCHEMA_COMMIT = "ee4826e5e76c2348a1510ef46a2f4ccd3b080e48"
 BPMN_JS_COMMIT = "e7b7435ed60f662b3d80caaefe5dccba5d3a4c75"
 BPMN_EXAMPLES_COMMIT = "e6a99f5c6741599476859c65c6c05a17e2186ae5"
-BPMN_RESOURCE = "catalog:pyxsd.official/resource/"
+BPMN_RESOURCE = "catalog:pyxsd-catalog/resource/"
 BPMN_SCHEMA_SELECTION = {
     "bpmn-schema": {
         "entry": "BPMN20.xsd",
@@ -208,7 +208,7 @@ def test_bpmn_family_has_no_stale_cache_paths(relative):
 
 CITYGML_ARCHIVE_REVISION = "2012-03-09"
 CITYGML_GML_REVISION = "2026-11-03"
-CITYGML_RESOURCE = "catalog:pyxsd.official/resource/"
+CITYGML_RESOURCE = "catalog:pyxsd-catalog/resource/"
 CITYGML_SAMPLE_PATHS = (
     "citygml/examples/2.0/building/Building_LOD0-EPSG25832.gml",
     "citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml",
@@ -328,7 +328,7 @@ def test_citygml_family_has_no_stale_cache_paths(relative):
 OPENDRIVE_SCHEMA_COMMIT = "8baf0a5ccd8d7867427d66c874d713af1d8e3491"
 OPENDRIVE_CARLA_COMMIT = "5929b67cc414b611b701ad251fe1e6d30f465bba"
 OPENDRIVE_ESMINI_COMMIT = "d1d4423bf1104473840f59855a3b12bd6618a170"
-OPENDRIVE_RESOURCE = "catalog:pyxsd.official/resource/"
+OPENDRIVE_RESOURCE = "catalog:pyxsd-catalog/resource/"
 OPENDRIVE_SCHEMA_FILES = (
     ("OpenDRIVE_1.4H.xsd", f"{OPENDRIVE_RESOURCE}opendrive-1.4h-xsd@{OPENDRIVE_SCHEMA_COMMIT}"),
     ("OpenDRIVE_1.5M.xsd", f"{OPENDRIVE_RESOURCE}opendrive-1.5m-xsd@{OPENDRIVE_SCHEMA_COMMIT}"),

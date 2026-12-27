@@ -318,10 +318,13 @@ explicit route choice or an explicit ordered chain. Without either choice
 the CLI lists the routes and reports an ambiguous selection instead of
 running one.
 
-A direct route has one transform step. A chained route applies transforms
-in order through named intermediate formats, and the run provenance records
-every intermediate format, the route ID, and the provider probes observed
-at execution. Fidelity outranks directness: routes rank first by declared
+A direct route has one transform step. A chained route applies the discovered
+atomic transforms
+in order through named intermediate formats. Each candidate carries
+`step_transports`, one transport per step, and the run provenance records the
+optional `formula_id`, every discovered `transform_id`, every intermediate
+format, and the per-step transports; routes carry no implementation ID, and a
+new atomic edge extends the candidates without any authored chain. Fidelity outranks directness: routes rank first by declared
 fidelity (`lossless` 4, `faithful` 3, `rendering` 2, `lossy` 1, with
 accepted-loss and cost preferences applied), so a shorter lossy route does
 not beat a longer faithful one merely for being direct. Blocked routes stay
@@ -394,11 +397,17 @@ edge keyed by resolved URI and content digest, or maps to a matching catalog
 transform that names the same resource. See {doc}`providers` for capability
 probes and execution boundaries.
 
-Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to restrict planning
-to the formula's authored implementation chains. Add `implementation=`
-(`--implementation`) to consider only one chain. The planner reports
+Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to plan under a
+catalog formula. The formula resolves to its ports, profile, bindings,
+resources, guarantees, and requirements and then constrains the same graph
+search: every direct and indirect candidate that satisfies the goal is
+returned, each with its discovered transform IDs and per-step transports, and
+ranking never hides one behind another. No implementation selector exists,
+because no catalog record authors a chain. The planner reports
 available and blocked routes with setup details. The run rechecks eligibility
-in its execution environment before using the selected route.
+and resources in its execution environment before using the selected route,
+never fetches a missing resource, and never falls back to another provider or
+route.
 
 ## CLI: inspect, route, compile, and run
 

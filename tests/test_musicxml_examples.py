@@ -458,7 +458,7 @@ class TestPreview:
 INSTANCE = Path(__file__).resolve().parents[1] / "examples" / "musicxml" / "instance.xml"
 
 
-XSD_ID = "catalog:pyxsd.official/resource/musicxml-4.0-xsd@4.0"
+XSD_ID = "catalog:pyxsd-catalog/resource/musicxml-4.0-xsd@4.0"
 ARCHIVE_SHA = "4c815790c6cdcceef6b5c6a3c17b7229f52c2754eb31b61a63d30f60ef41acbc"
 MUSICXML_SHA = "bfe37ed25a9ec00e6f2591d53df260b84efe12aed209ba3ac0a76f9287665a99"
 LOCALIZED_MUSICXML_SHA = "27d038551bdffe4ec96a144e86d5bf3bb03537583f0734163cfa6af30f448d78"
@@ -687,7 +687,7 @@ def test_musicxml_member_resolution_rejects_missing_or_non_archive_entries():
             return self.record
 
     archive = SimpleNamespace(entries={"schema/xml.xsd": object()})
-    target = "catalog:pyxsd.official/resource/musicxml-4.0-xml-xsd@4.0"
+    target = "catalog:pyxsd-catalog/resource/musicxml-4.0-xml-xsd@4.0"
     assert sources._member_for(Resolver(None), FakeCatalog(None), archive, "u") is None
     assert (
         sources._member_for(Resolver("https://example.invalid/u"), FakeCatalog(None), archive, "u")
@@ -746,10 +746,13 @@ def test_musicxml_fetch_sources_reuses_cache_without_network(monkeypatch, capsys
         pytest.fail("verified cache reuse must not access the network")
 
     monkeypatch.setattr(HttpClientTransport, "fetch", no_network)
-    (selected,) = sources.fetch_sources()
+    selected, oasis = sources.fetch_sources()
     assert str(selected.record_id) == XSD_ID
+    assert str(oasis.record_id) == sources.OASIS_CATALOG_ID
     assert download_sources.main(["--only", "musicxml-schema"]) == 0
-    assert capsys.readouterr().out == f"verified: {XSD_ID}\n"
+    assert capsys.readouterr().out == (
+        f"verified: {XSD_ID}\nverified: {sources.OASIS_CATALOG_ID}\n"
+    )
 
     script = str(Path(download_sources.__file__))
     monkeypatch.setattr(sys, "argv", [script, "--only", "musicxml-schema"])
@@ -757,7 +760,9 @@ def test_musicxml_fetch_sources_reuses_cache_without_network(monkeypatch, capsys
     with pytest.raises(SystemExit) as raised:
         runpy.run_path(script, run_name="__main__")
     assert raised.value.code == 0
-    assert capsys.readouterr().out == f"verified: {XSD_ID}\n"
+    assert capsys.readouterr().out == (
+        f"verified: {XSD_ID}\nverified: {sources.OASIS_CATALOG_ID}\n"
+    )
 
 
 def test_musicxml_mxl_fixture_imports_with_shared_format():

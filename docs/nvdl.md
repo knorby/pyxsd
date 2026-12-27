@@ -340,7 +340,7 @@ payload, not an NVDL extension.
 ```xml
 <pyx:bind name="invoice" adapter="auto"/>
 <pyx:transform name="html"
-               ref="catalog:pyxsd.official/transform/ubl-xhtml@1"
+               ref="catalog:pyxsd-catalog/transform/ubl-invoice-xhtml@1"
                require-valid="true"/>
 ```
 

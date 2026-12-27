@@ -4,247 +4,247 @@ entry = "citygml/building/2.0/building.xsd"
 
 [[citygml-schema.files]]
 path = "citygml/building/2.0/building.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/2.0/cityGMLBase.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-citygmlbase-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-citygmlbase-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/appearance/2.0/appearance.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-appearance-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-appearance-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/bridge/2.0/bridge.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-bridge-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-bridge-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/cityfurniture/2.0/cityFurniture.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-cityfurniture-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-cityfurniture-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/cityobjectgroup/2.0/cityObjectGroup.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-cityobjectgroup-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-cityobjectgroup-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/examples/2.0/ade/noise-ade/CityGML-NoiseADE.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-noise-ade-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-noise-ade-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/examples/2.0/ade/robotics-ade/stdOp.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-robotics-stdop-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-robotics-stdop-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/examples/2.0/ade/robotics-ade/unr.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-robotics-unr-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-robotics-unr-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/generics/2.0/generics.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-generics-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-generics-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/landuse/2.0/landUse.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-landuse-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-landuse-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/profiles/base/2.0/CityGML.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-profile-base-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-profile-base-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/relief/2.0/relief.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-relief-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-relief-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/texturedsurface/2.0/texturedSurface.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-texturedsurface-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-texturedsurface-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/transportation/2.0/transportation.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-transportation-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-transportation-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/tunnel/2.0/tunnel.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-tunnel-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-tunnel-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/vegetation/2.0/vegetation.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-vegetation-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-vegetation-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/waterbody/2.0/waterBody.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-waterbody-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-waterbody-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "citygml/xAL/xAL.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-xal-xsd@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-xal-xsd@2012-03-09"
 
 [[citygml-schema.files]]
 path = "1999/xlink.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-w3c-xlink-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-w3c-xlink-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "2001/xml.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-w3c-xml-2001-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-w3c-xml-2001-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "2009/01/xml.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-w3c-xml-2009-01-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-w3c-xml-2009-01-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "election/external/xAL.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-oasis-xal-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-oasis-xal-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/basicTypes.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-basictypes-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-basictypes-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateOperations.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-coordinateoperations-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-coordinateoperations-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateReferenceSystems.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-coordinatereferencesystems-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-coordinatereferencesystems-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/coordinateSystems.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-coordinatesystems-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-coordinatesystems-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/coverage.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-coverage-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-coverage-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/dataQuality.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-dataquality-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-dataquality-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/datums.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-datums-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-datums-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/defaultStyle.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-defaultstyle-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-defaultstyle-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/dictionary.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-dictionary-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-dictionary-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/direction.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-direction-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-direction-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/dynamicFeature.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-dynamicfeature-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-dynamicfeature-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/feature.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-feature-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-feature-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryAggregates.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-geometryaggregates-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-geometryaggregates-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryBasic0d1d.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-geometrybasic0d1d-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-geometrybasic0d1d-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryBasic2d.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-geometrybasic2d-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-geometrybasic2d-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryComplexes.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-geometrycomplexes-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-geometrycomplexes-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/geometryPrimitives.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-geometryprimitives-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-geometryprimitives-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/gml.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-gml-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-gml-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/gmlBase.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-gmlbase-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-gmlbase-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/grids.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-grids-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-grids-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/measures.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-measures-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-measures-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/observation.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-observation-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-observation-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/referenceSystems.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-referencesystems-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-referencesystems-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/temporal.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-temporal-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-temporal-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/temporalReferenceSystems.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-temporalreferencesystems-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-temporalreferencesystems-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/temporalTopology.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-temporaltopology-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-temporaltopology-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/topology.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-topology-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-topology-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/units.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-units-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-units-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/base/valueObjects.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-valueobjects-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-valueobjects-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/smil/smil20-language.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-smil20-language-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-smil20-language-xsd@2026-11-03"
 
 [[citygml-schema.files]]
 path = "gml/3.1.1/smil/smil20.xsd"
-resource = "catalog:pyxsd.official/resource/citygml-gml-smil20-xsd@2026-11-03"
+resource = "catalog:pyxsd-catalog/resource/citygml-gml-smil20-xsd@2026-11-03"
 
 [citygml-samples]
 entry = "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD0-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod0-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod0-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD1-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod1-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod1-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD1-LocalEngineeringCRS.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod1-local-crs-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod1-local-crs-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD2-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod2-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod2-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD3-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod3-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod3-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_LOD4-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-lod4-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-lod4-gml@2012-03-09"
 
 [[citygml-samples.files]]
 path = "citygml/examples/2.0/building/Building_and_garage_LOD2-EPSG25832.gml"
-resource = "catalog:pyxsd.official/resource/citygml-2.0-building-garage-lod2-gml@2012-03-09"
+resource = "catalog:pyxsd-catalog/resource/citygml-2.0-building-garage-lod2-gml@2012-03-09"

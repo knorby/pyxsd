@@ -1661,8 +1661,9 @@ class FormulaRecord(_Record):
     ``input`` and ``output`` refer to formats. The optional ``profile`` is the
     profile that validates the input and supplies bindings. ``resources`` maps
     nonblank, unique names to resources. ``required_bindings`` names the
-    bindings the conversion needs, ``guarantees`` the properties every
-    candidate edge must supply, and ``requirements`` the shared requirement
+    bindings the conversion needs, ``guarantees`` the properties a discovered
+    route must supply (each guarantee is satisfied when any edge of the
+    candidate route declares it), and ``requirements`` the shared requirement
     references. Reference strings are parsed relative to this namespace.
     Lists accept nonblank strings, and the resource table is copied into a
     read-only mapping that keeps its declaration order.

@@ -415,7 +415,7 @@ def test_render_svg_with_no_di_geometry_is_still_well_formed():
 BPMN_SCHEMA_COMMIT = "ee4826e5e76c2348a1510ef46a2f4ccd3b080e48"
 BPMN_JS_COMMIT = "e7b7435ed60f662b3d80caaefe5dccba5d3a4c75"
 BPMN_EXAMPLES_COMMIT = "e6a99f5c6741599476859c65c6c05a17e2186ae5"
-BPMN_RESOURCE = "catalog:pyxsd.official/resource/"
+BPMN_RESOURCE = "catalog:pyxsd-catalog/resource/"
 BPMN_SCHEMA_IDS = {
     "BPMN20.xsd": f"{BPMN_RESOURCE}bpmn-2.0-bpmn20-xsd@{BPMN_SCHEMA_COMMIT}",
     "BPMNDI.xsd": f"{BPMN_RESOURCE}bpmn-2.0-bpmndi-xsd@{BPMN_SCHEMA_COMMIT}",

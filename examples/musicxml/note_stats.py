@@ -7,8 +7,8 @@ schema (installed in the verified catalog cache by ``download_sources.py``) in n
 
 Run from the repository root (the schema is fetched first):
 
-    uv run --with ./catalog python examples/musicxml/download_sources.py --only musicxml-schema
-    uv run --with ./catalog python examples/musicxml/note_stats.py
+    uv run --with pyxsd-catalog python examples/musicxml/download_sources.py --only musicxml-schema
+    uv run --with pyxsd-catalog python examples/musicxml/note_stats.py
 
 The transform replaces the parsed score with a small ``noteStats`` summary
 tree, so the transformed output is easy to inspect.

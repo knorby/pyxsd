@@ -413,7 +413,7 @@ def test_render_map_labels_roads_and_is_deterministic(tmp_path):
 SCHEMA_COMMIT = "8baf0a5ccd8d7867427d66c874d713af1d8e3491"
 CARLA_COMMIT = "5929b67cc414b611b701ad251fe1e6d30f465bba"
 ESMINI_COMMIT = "d1d4423bf1104473840f59855a3b12bd6618a170"
-RESOURCE = "catalog:pyxsd.official/resource/"
+RESOURCE = "catalog:pyxsd-catalog/resource/"
 SCHEMA_FILES = {
     "OpenDRIVE_1.4H.xsd": (
         f"{RESOURCE}opendrive-1.4h-xsd@{SCHEMA_COMMIT}",

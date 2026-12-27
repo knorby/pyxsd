@@ -47,7 +47,7 @@ _SECTION_RESOURCES = {name: dict(files) for name, files in SECTION_FILES.items()
 _ENTRY_REFS = {name: _SECTION_RESOURCES[name][entry] for name, entry in SECTION_ENTRIES.items()}
 _SELECTED_PATHS = {resource: path for files in SECTION_FILES.values() for path, resource in files}
 #: The catalog's OASIS mapping for CityGML, GML, W3C, and OASIS schema URLs.
-OASIS_CATALOG_ID = "catalog:pyxsd.official/resource/citygml-oasis-catalog@1"
+OASIS_CATALOG_ID = "catalog:pyxsd-catalog/resource/citygml-oasis-catalog@1"
 OASIS_CATALOG_URI = "https://schemas.opengis.net/citygml/catalog.xml"
 #: Explicit cache-root override for this family; ``None`` follows *SETTINGS*.
 CACHE_ROOT: Path | None = None
@@ -62,7 +62,7 @@ _ALLOWED_ORIGINS = (
 
 
 def _setup_hint(*names: str, refresh: bool = False) -> str:
-    command = "uv run --with ./catalog python examples/citygml/download_sources.py"
+    command = "uv run --with pyxsd-catalog python examples/citygml/download_sources.py"
     if refresh:
         command += " --force"
     options = " ".join(f"--only {name}" for name in names)
@@ -84,15 +84,15 @@ def _store() -> VerifiedResourceStore:
 
 
 def _authorize_pinned_origin(_record: ResourceRecord, _origins: tuple[ResourceOrigin, ...]) -> None:
-    """Accept offline origins already matched by the store to an exact official pin."""
+    """Accept offline origins already matched by the store to an exact catalog pin."""
 
 
-def _official_record(catalog: Catalog, ref: str, name: str) -> ResourceRecord:
+def _catalog_record(catalog: Catalog, ref: str, name: str) -> ResourceRecord:
     try:
         return cast(ResourceRecord, catalog.get(ref))
     except KeyError as exc:
         raise FileNotFoundError(
-            f"Official catalog resource {ref} not installed; {_setup_hint(name)}"
+            f"Catalog resource {ref} not installed; {_setup_hint(name)}"
         ) from exc
 
 
@@ -115,12 +115,12 @@ def resource(name: str) -> ResolvedResource:
     """Return the selected entry resource from the verified cache, offline.
 
     :raises KeyError: *name* is not a family source.
-    :raises FileNotFoundError: The official catalog or cached resource is missing.
+    :raises FileNotFoundError: The installed catalog or cached resource is missing.
     :raises ResourceVerificationError: The cached bytes fail verification.
     """
     ref = _ENTRY_REFS[name]
     catalog = Catalog.discover()
-    return _view(_official_record(catalog, ref, name), name)
+    return _view(_catalog_record(catalog, ref, name), name)
 
 
 def _schema_locations(text: str) -> Iterator[str]:
@@ -143,7 +143,7 @@ def _relative_target(source: Path, root: Path, entry: str) -> str:
 
 
 def _localize(root: Path, catalog: Catalog) -> None:
-    catalog_record = _official_record(catalog, OASIS_CATALOG_ID, "citygml-schema")
+    catalog_record = _catalog_record(catalog, OASIS_CATALOG_ID, "citygml-schema")
     catalog_data = _view(catalog_record, "citygml-schema").read_bytes()
     resolver = XmlCatalogResolver(XmlCatalog.parse(catalog_data, uri=OASIS_CATALOG_URI))
     for path in sorted(root.rglob("*.xsd")):
@@ -170,7 +170,7 @@ def materialize(name: str) -> Iterator[Path]:
     exits.
 
     :raises KeyError: *name* is not a family source.
-    :raises FileNotFoundError: The official catalog or cached resource is missing.
+    :raises FileNotFoundError: The installed catalog or cached resource is missing.
     :raises ResourceVerificationError: The cached bytes fail verification.
     """
     files = SECTION_FILES[name]
@@ -178,7 +178,7 @@ def materialize(name: str) -> Iterator[Path]:
         root = Path(directory)
         catalog = Catalog.discover()
         for relative, ref in files:
-            selected = _view(_official_record(catalog, ref, name), name)
+            selected = _view(_catalog_record(catalog, ref, name), name)
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(selected.read_bytes())
@@ -198,7 +198,7 @@ def samples(name: str) -> tuple[ResolvedResource, ...]:
     if name != "citygml-samples":
         return ()
     catalog = Catalog.discover()
-    return tuple(_view(_official_record(catalog, ref, name), name) for ref in SOURCE_IDS[name])
+    return tuple(_view(_catalog_record(catalog, ref, name), name) for ref in SOURCE_IDS[name])
 
 
 def resolve_sample(name: str, relative: str) -> ResolvedResource:
@@ -219,7 +219,7 @@ def resolve_sample(name: str, relative: str) -> ResolvedResource:
     except KeyError as exc:
         raise FileNotFoundError(f"Missing {name} sample {relative!r}; {_setup_hint(name)}") from exc
     catalog = Catalog.discover()
-    return _view(_official_record(catalog, ref, name), name)
+    return _view(_catalog_record(catalog, ref, name), name)
 
 
 def fetch_sources(

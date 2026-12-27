@@ -1,9 +1,9 @@
 # OpenDRIVE example sources
 
-The OpenDRIVE examples use the official catalog's verified resources.
+The OpenDRIVE examples use the installed `pyxsd-catalog` distribution's verified resources.
 [`sources.toml`](sources.toml) selects the schema closure and sample
 network records; the catalog manifest
-(`catalog/src/pyxsd_catalog/manifests/opendrive.toml`) supplies the origin
+(`src/pyxsd_catalog/opendrive/manifests/schema.toml` in the `pyxsd-catalog` repository) supplies the origin
 URLs, revisions, SHA-256 digests, licenses, and roles. `download_sources.py`
 fetches the pinned files into the catalog cache, which defaults to the same
 location as the `pyxsd` CLI cache and can be selected through catalog settings

@@ -1,10 +1,10 @@
 """Render a UBL invoice as a PDF report through the catalog ReportLab adapter.
 
-The PDF renderer is provided by the ``pyxsd-catalog[xrechnung]`` extra, not
+The PDF renderer is provided by the ``pyxsd-catalog[reportlab]`` extra, not
 by a core dependency. This module stays importable without that extra: the
 adapter is imported lazily inside :func:`render_pdf`, which delegates the
 rendering to
-:func:`pyxsd_catalog.adapters.xrechnung_reportlab.render_pdf_bytes` and
+:func:`pyxsd_catalog.xrechnung.presentation.render_pdf_bytes` and
 writes the returned bytes to the destination. ``render_html.py`` stays
 dependency-free.
 """
@@ -30,7 +30,7 @@ from examples.xrechnung.render_html import (
 
 def render_pdf(document: Document, dest: Path) -> Path:
     """Render *document* as a PDF report and return the written path."""
-    from pyxsd_catalog.adapters.xrechnung_reportlab import render_pdf_bytes
+    from pyxsd_catalog.xrechnung.presentation import render_pdf_bytes
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)

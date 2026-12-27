@@ -443,6 +443,29 @@ def test_mcp_pipeline_guidance_covers_artifacts_and_trust():
     assert "does not expose coordinated processing plans" not in normalized
 
 
+def test_pipelines_document_discovered_routes_without_implementation_selector():
+    pipelines = _normalized(_read("docs/pipelines.md"))
+    for token in (
+        "atomic transform",
+        "direct and indirect",
+        "step_transports",
+        "transform_id",
+        "formula_id",
+        "discovered",
+        "no implementation selector exists",
+        "never falls back",
+    ):
+        assert token in pipelines, token
+    mcp = _normalized(_read("docs/mcp.md"))
+    assert "no implementation selector" in mcp
+    assert "implementation` to consider" not in mcp
+    for page in ("docs/pipelines.md", "docs/catalog.md", "docs/mcp.md", "docs/cli.md"):
+        text = _read(page)
+        assert "--implementation" not in text, page
+        assert "implementation=" not in text, page
+        assert "implementation_id" not in text, page
+
+
 def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
     providers = _read("docs/providers.md")
     pipelines = _read("docs/pipelines.md")
@@ -465,10 +488,10 @@ def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
 def test_catalog_lock_records_formula_selection_without_provider_releases():
     normalized = _normalized(_read("docs/catalog.md"))
     assert "resource-only" not in normalized
-    assert "lock version `2`" in normalized
-    assert "lock version `1`" in normalized
-    assert "resource_refs" in normalized and "steps" in normalized
-    assert "implementation" in normalized and "formula" in normalized
+    assert "lock_version = 1" in normalized
+    assert "lock_version = 2" not in normalized and "lock version `2`" not in normalized
+    assert "resource_refs" in normalized and "transforms" in normalized
+    assert "implementation field" in normalized and "formula" in normalized
     assert "provider release" in normalized
     assert "never" in normalized and "lock" in normalized
 

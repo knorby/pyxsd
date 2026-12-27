@@ -1,9 +1,9 @@
 # CityGML example sources
 
-The CityGML examples use the official catalog's verified resources.
+The CityGML examples use the installed `pyxsd-catalog` distribution's verified resources.
 [`sources.toml`](sources.toml) selects the schema closure and OGC sample
 records; the catalog manifest
-(`catalog/src/pyxsd_catalog/manifests/citygml.toml`) supplies the origin URLs,
+(`src/pyxsd_catalog/citygml/manifests/schema.toml` in the `pyxsd-catalog` repository) supplies the origin URLs,
 revisions, SHA-256 digests, archive members, license, OASIS URL mappings, and
 roles. `download_sources.py` fetches the pinned resources into the catalog
 cache, which defaults to the same location as the `pyxsd` CLI cache and can

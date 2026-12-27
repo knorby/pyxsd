@@ -39,9 +39,13 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   enumerate ranked available and blocked routes to a typed target, and run
   one selected route or an exact ordered transform chain — through Python,
   the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
-  identities and remediation. Select a catalog formula to restrict planning
-  to implementations of its declared contract. A trailing gate in an input
-  profile declares the checks required before the first transform that
+  identities and remediation. Select a catalog formula to plan under its
+  ports, profile, bindings, resources, guarantees, and requirements; the
+  planner then runs the same bounded graph search as ordinary discovery and
+  returns every direct and indirect candidate, each with discovered transform
+  IDs and per-step transports, and ranking never removes one. No format is a
+  privileged hub and no implementation selector exists. A trailing gate in an
+  input profile declares the checks required before the first transform that
   consumes the profile's document. The CLI accepts explicit
   `--max-source-bytes` and `--max-member-bytes` overrides
   for verified resource budgets, plus explicit `--max-response-bytes`
@@ -62,18 +66,57 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   results and provenance diagnostics without replacing either document or
   adding sinks, downloads, or automatic installs.
 - [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
-  declare schemas, formats, and profiles in TOML. Formulas specify typed
-  conversions and guarantees; independent implementations declare their
-  transform chains and setup requirements. Portable locks pin record
+  declare schemas, formats, profiles, atomic transform edges, goal formulas,
+  requirements, and providers in TOML. Transforms own their modes,
+  requirements, named resources, and guarantees; formulas declare route-wide
+  constraints and never author a chain. Portable `lock_version = 1` locks pin
+  the selected formula and its ordered discovered transforms, record
   selections and verified resources, and bundles let you move that content
   offline. `resolve_cache_root` resolves the verified cache location from
   catalog settings and an explicit override with one shared fallback. Complete
   OASIS XML Catalogs 1.1 URI, system, and public resolution supports rewrite,
   suffix, delegate, `prefer`, `xml:base`, groups, and `nextCatalog` entries
   with `ResolutionStep` evidence, canonical cycle diagnostics, and no DTD
-  validation. The separate [official catalog](catalog/README.md) ships
-  manifests and provider adapters, including verified MusicXML, BPMN, CityGML,
+  validation. The separate [pyxsd-catalog](https://github.com/knorby/pyxsd-catalog)
+  distribution ships family-owned manifests, package-embedded assets, and
+  family-local provider adapters, including verified MusicXML, BPMN, CityGML,
   OpenDRIVE, and XRechnung resources consumed by their example families.
+- [Version-1 manifests, recursive package sources, and external modules](https://pyxsd.knorby.com/catalog.html):
+  `catalog_version = 1` with a required clean logical `manifest_id` is the
+  only manifest grammar and `lock_version = 1` the only lock grammar; earlier
+  development grammars, implementation records and selectors, and flat
+  manifest aliases are rejected rather than read. `PackageCatalogSource`
+  gains an explicit `recursive=True` mode that enumerates only
+  `manifests/**/*.toml` in POSIX codepoint order through `Traversable`
+  (including zip importers) with bounded depth and count, and installed
+  provenance records
+  `installed:{distribution}:{entry_point}:{manifest_id}`. A separately
+  distributed catalog module registers in the `pyxsd.catalog` entry-point
+  group and composes with installed records by canonical ID; duplicate IDs
+  fail closed, and an explicit local `FileCatalogSource(overrides=(...))`
+  replacement is confined to one `Catalog`, is rechecked against dependent
+  contracts, and never inherits the replaced record's supplier grant. Explicit
+  local sources and exact-ID overrides are accepted by Python, the `pyxsd
+  catalog`/`pipeline` CLI (`--catalog`, `--catalog-override`), and MCP
+  (`catalog_manifests`, `catalog_overrides`) without persistent preferences,
+  so a private manifest composes with installed records by canonical ID.
+- [Declarative schema sources](https://pyxsd.knorby.com/catalog.html):
+  `[schemas.*]` records declare `closure`, `binding`, `acquisition`,
+  `resolver`, and `extensions` directly. `Catalog.schema_source(...)` returns
+  an immutable `SchemaSource` for inspection without I/O, explicit `fetch()`
+  of the declared closure, and offline `compile()` for XSD, RELAX NG, and
+  compact RELAX NG that is grammar-only by default, opts into the declared
+  selection with `extensions="declared"` under a host grant, and forces
+  grammar-only compilation with `extension_policy="off"`. Compilation never
+  downloads implicitly, and successful compilations are cached per process
+  under an identity that includes the resolver and extension selection. The
+  same source drives the catalog `validate` and `operations` CLI commands and
+  the MCP validation and operation tools.
+- [XML identity helpers](https://pyxsd.knorby.com/api.html):
+  `pyxsd.nodes.expanded_name` returns an element's Clark-notation name across
+  namespaced and legacy binding modes, and `pyxsd.nodes.index_by_id` indexes a
+  subtree by an ID attribute in document order while preserving duplicates.
+  They do not implement XML ID typing, XLink, or XInclude.
 - [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
   installed provider entry points lazily, inspect declared and observed
   capabilities, and read remediation for absent or broken adapters without
@@ -113,42 +156,38 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   `Html5libProvider` (`parse.html5.xdm`, `format/html@1`) for recovered XHTML
   XDM with parser version, encoding, and located issue evidence; missing
   html5lib carries remediation naming the extra. `PandocProvider`,
-  `PandocImportAdapter`, `PandocExportAdapter`, and `PandocLimits` expose
-  `transform.pandoc` over only the explicit `cli` transport, the allowlisted
-  `--sandbox` CLI, strict Pandoc AST JSON (`application/vnd.pandoc.ast+json`,
-  `xdm-map`), and bounded time and byte streams without PDF or `chunkedhtml`
-  output, network, or automatic installation.
+  `PandocImportAdapter`, `PandocExportAdapter`, `PandocJsonToXmlAdapter`,
+  `PandocXmlToJsonAdapter`, and `PandocLimits` expose
+  `transform.pandoc` over only the explicit `cli` transport and the
+  allowlisted `--sandbox` CLI. Atomic reader and writer edges compose around
+  the JSON AST (`application/vnd.pandoc.ast+json`, `xdm-map`) and the
+  schema-validated XML AST (`application/vnd.pandoc.ast+xml`, `xdm-document`)
+  with bounded time and byte streams and without PDF or `chunkedhtml`
+  output, network, or automatic installation; PDF-engine setup is
+  display-only guidance.
 - [General XHTML publication](https://pyxsd.knorby.com/formats.html):
   `pyxsd.formats.xhtml` composes and inspects XHTML resource packages with
   caller-selected member names, logical base URIs, stylesheets, and nested
   assets, while `pyxsd.xslt.serialize_xdm` and `encode_xdm` expose supported
-  arbitrary-XDM serialization. The official catalog adds generalized
-  `xhtml-package@2` composition and rendering records, and its in-process,
-  confined CLI, prepared-runner, and MCP paths consume the same inspected
-  package bytes and resource policy. Legacy `xhtml-package@1` invoice bytes,
-  members, provenance, and locks remain compatible.
-- [Local catalog extensions and schema-backed Pandoc XML](https://pyxsd.knorby.com/catalog.html):
-  explicitly select installed catalogs and override exact versioned IDs in
-  local sources through Python, the `pyxsd pipeline` CLI, and MCP without
-  persistent preferences; compose private formulas with official
-  implementations and review explicit lock changes. The official catalog adds
-  RELAX NG-validated Pandoc XML AST (`format/pandoc-ast@2`) transforms and an
-  XHTML-to-DOCX formula while keeping legacy JSON records. Supported facades
-  cover catalog adapter imports, and real-Pandoc plus isolated candidate-wheel
-  proofs run in CI.
+  arbitrary-XDM serialization. The pyxsd-catalog distribution declares the
+  `format/xhtml-package@1` node with atomic `transform/xhtml-resources@1`
+  composition and `transform/xhtml-pdf@1` rendering edges, and its
+  in-process, confined CLI, prepared-runner, and MCP paths consume the same
+  inspected package bytes and resource policy.
 
 ### Changed
 
 - Refreshed runtime, optional-integration, documentation, and CI tooling
   dependencies to current allowed resolutions, including PyArrow 26, Pydantic
   2.14, MCP 2.3, mypy 2.5.0, Ruff 0.17.7, pytest 9.2.0, and Sphinx 9.x. The
-  catalog's `reportlab` and `xrechnung` extras now require ReportLab 5, and its
-  `weasyprint` and `xrechnung` extras require WeasyPrint 70, closing the
-  reported WeasyPrint advisories. Both `uv.lock` and `catalog/uv.lock` are
+  catalog's `reportlab` extra now requires ReportLab 5 and its `weasyprint`
+  extra requires WeasyPrint 70, closing the reported WeasyPrint advisories;
+  its only other extra is `html5lib`, and format- or vocabulary-named extras
+  are gone. Both `uv.lock` and `catalog/uv.lock` are
   tracked, CI verifies both lockfiles and runs locked installs, and external
   GitHub Actions are pinned to immutable commit SHAs.
 - The MusicXML, BPMN, CityGML, and OpenDRIVE example families now select
-  pinned official catalog resources through `sources.toml` and thin verified
+  pinned `pyxsd-catalog` resources through `sources.toml` and thin verified
   source adapters rather than family-local downloaders or cache layouts.
   `download_sources.py` performs explicit catalog fetch/verification only;
   OASIS mappings and verified archive members preserve compiled schema and
@@ -157,16 +196,17 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 ### Fixed
 
 - Selected formula locks, bundles, preflight, and runtime now share the
-  selected implementation closure, including stylesheet and CSS resources that
-  only transform settings name while excluding resources reached only through
-  alternative implementations. Existing version-2 locks that omit these
-  settings-only resources now fail `/resources` verification and are not
-  rewritten silently; refresh them explicitly with
-  `CatalogLock.update(..., resources=views)`.
-- Executing a selected formula route under an `ON_DEMAND` policy now fetches
-  that selected closure's verified resources once into the store, creating the
-  cache directories first for CLI runs, and reports acquisition failures as
-  route remediation. Route inspection and `OFFLINE` execution never fetch.
+  selected route's resource closure, including stylesheet and CSS resources
+  that only transform settings name while excluding resources reached only
+  through alternative routes or transforms. A lock whose recorded resources
+  or transforms no longer match fails verification closed and is not rewritten
+  silently; refresh it explicitly with `CatalogLock.update(...,
+  resources=views)`.
+- Executing a selected route never fetches a resource, even under an
+  `ON_DEMAND` policy: missing verified bytes block the candidate with the
+  explicit fetch remediation, and a caller provisions the selected closure
+  deliberately with `Catalog.fetch`, `SchemaSource.fetch`, or an offline
+  bundle import before running offline.
 - Offline catalog resource resolution now reads a declared resource after
   resolving a relative reference against a remote base, and reads a location
   resolver candidate that names a catalog resource or declared URL through the

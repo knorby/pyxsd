@@ -21,12 +21,12 @@ wrapper).
 ## Setup
 
 ```sh
-uv run --with ./catalog python examples/citygml/download_sources.py \
+uv run --with pyxsd-catalog python examples/citygml/download_sources.py \
     --only citygml-schema --only citygml-samples
 uv sync --group examples-matplotlib   # only needed for plot_city3d.py
 ```
 
-The catalog manifest (`catalog/src/pyxsd_catalog/manifests/citygml.toml`)
+The catalog manifest (`src/pyxsd_catalog/citygml/manifests/schema.toml` in the `pyxsd-catalog` repository)
 supplies the official archive and closure URLs, revisions, SHA-256 digests,
 licenses, roles, and OASIS URL mappings. [`sources.toml`](sources.toml)
 selects the canonical resource IDs and OGC sample roles; `download_sources.py`
@@ -40,13 +40,13 @@ evidence and attribution.
 
 ```sh
 # default sample, default output under examples/citygml/out/
-uv run --with ./catalog python examples/citygml/plan_svg.py
-uv run --with ./catalog python examples/citygml/plot_city3d.py
+uv run --with pyxsd-catalog python examples/citygml/plan_svg.py
+uv run --with pyxsd-catalog python examples/citygml/plot_city3d.py
 
 # explicit sample and destination
-uv run --with ./catalog python examples/citygml/plan_svg.py <model.gml> \
+uv run --with pyxsd-catalog python examples/citygml/plan_svg.py <model.gml> \
     -o examples/citygml/out/lod1-plan.svg
-uv run --with ./catalog python examples/citygml/plot_city3d.py <model.gml> -o out/city3d.png
+uv run --with pyxsd-catalog python examples/citygml/plot_city3d.py <model.gml> -o out/city3d.png
 ```
 
 With no sample argument, both CLIs materialize the selected OGC LOD2 example
@@ -59,10 +59,10 @@ submitted XML validation. It reuses this family's pinned schema closure,
 OGC samples, plan renderer, and 3D plot:
 
 ```sh
-uv run --with ./catalog python examples/citygml/download_sources.py \
+uv run --with pyxsd-catalog python examples/citygml/download_sources.py \
     --only citygml-schema --only citygml-samples
 uv sync --group examples-fastapi --group examples-matplotlib
-uv run --with ./catalog uvicorn examples.citygml.server:app --port 8000
+uv run --with pyxsd-catalog uvicorn examples.citygml.server:app --port 8000
 ```
 
 Open <http://127.0.0.1:8000/> for the sample browser. `/render/lod1` and

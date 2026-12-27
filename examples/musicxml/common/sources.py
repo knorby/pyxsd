@@ -34,7 +34,7 @@ FAMILY_ROOT = Path(__file__).resolve().parents[1]
 FAMILY = FAMILY_ROOT.name
 SOURCE_IDS = {name: spec["resource"] for name, spec in _SELECTION.items()}
 #: The catalog's OASIS mapping for MusicXML's absolute XML/XLink imports.
-OASIS_CATALOG_ID = "catalog:pyxsd.official/resource/musicxml-oasis-catalog@1"
+OASIS_CATALOG_ID = "catalog:pyxsd-catalog/resource/musicxml-oasis-catalog@1"
 OASIS_CATALOG_URI = "https://www.musicxml.org/xsd/catalog.xml"
 #: Explicit cache-root override for this family; ``None`` follows *SETTINGS*.
 CACHE_ROOT: Path | None = None
@@ -44,7 +44,7 @@ _ARCHIVE_BYTES = 80 * 1024 * 1024
 
 
 def _setup_hint(*names: str, refresh: bool = False) -> str:
-    command = "uv run --with ./catalog python examples/musicxml/download_sources.py"
+    command = "uv run --with pyxsd-catalog python examples/musicxml/download_sources.py"
     if refresh:
         command += " --force"
     options = " ".join(f"--only {name}" for name in names)
@@ -67,15 +67,15 @@ def _store() -> VerifiedResourceStore:
 
 
 def _authorize_pinned_origin(_record: ResourceRecord, _origins: tuple[ResourceOrigin, ...]) -> None:
-    """Accept offline origins already matched by the store to an exact official pin."""
+    """Accept offline origins already matched by the store to an exact catalog pin."""
 
 
-def _official_record(catalog: Catalog, ref: str, name: str) -> ResourceRecord:
+def _catalog_record(catalog: Catalog, ref: str, name: str) -> ResourceRecord:
     try:
         return cast(ResourceRecord, catalog.get(ref))
     except KeyError as exc:
         raise FileNotFoundError(
-            f"Official catalog resource {ref} not installed; {_setup_hint(name)}"
+            f"Catalog resource {ref} not installed; {_setup_hint(name)}"
         ) from exc
 
 
@@ -98,12 +98,12 @@ def resource(name: str) -> ResolvedResource:
     """Return the selected archive member from the verified cache, offline.
 
     :raises KeyError: *name* is not a family source.
-    :raises FileNotFoundError: The official catalog or cached resource is missing.
+    :raises FileNotFoundError: The installed catalog or cached resource is missing.
     :raises ResourceVerificationError: The cached bytes fail verification.
     """
     spec = _SELECTION[name]
     catalog = Catalog.discover()
-    return _view(_official_record(catalog, spec["resource"], name), name)
+    return _view(_catalog_record(catalog, spec["resource"], name), name)
 
 
 def _schema_locations(text: str) -> Iterator[str]:
@@ -134,7 +134,7 @@ def _relative_target(source: Path, root: Path, entry: str) -> str:
 
 def _localize(archive: ResolvedArchive, root: Path) -> None:
     catalog = Catalog.discover()
-    catalog_record = _official_record(catalog, OASIS_CATALOG_ID, "musicxml-schema")
+    catalog_record = _catalog_record(catalog, OASIS_CATALOG_ID, "musicxml-schema")
     catalog_data = _view(catalog_record, "musicxml-schema").read_bytes()
     resolver = XmlCatalogResolver(XmlCatalog.parse(catalog_data, uri=OASIS_CATALOG_URI))
     for path in sorted(root.rglob("*.xsd")):
@@ -161,7 +161,7 @@ def materialize(name: str) -> Iterator[Path]:
     expires when the context exits.
 
     :raises KeyError: *name* is not a family source.
-    :raises FileNotFoundError: The official catalog or cached resource is missing.
+    :raises FileNotFoundError: The installed catalog or cached resource is missing.
     :raises ResourceVerificationError: The cached bytes fail verification.
     """
     selected = resource(name)
@@ -201,17 +201,24 @@ def resolve_sample(name: str, relative: str) -> ResolvedResource:
 def fetch_sources(
     *, only: Iterable[str] | None = None, force: bool = False
 ) -> tuple[ResolvedResource, ...]:
-    """Explicitly fetch and verify the pinned MusicXML schema archive.
+    """Explicitly fetch and verify the pinned MusicXML schema closure.
 
     Cached content is verified and reused unless *force* requests a refresh.
+    The ``musicxml-schema`` selection includes the catalog's OASIS mapping that
+    localizes MusicXML's absolute XML/XLink imports.
     :raises KeyError: A name in *only* is not a family source.
     """
-    refs = tuple(SOURCE_IDS[name] for name in (SOURCE_IDS if only is None else only))
+    selected = tuple(SOURCE_IDS if only is None else only)
+    refs = tuple(SOURCE_IDS[name] for name in selected)
+    if "musicxml-schema" in selected:
+        refs += (OASIS_CATALOG_ID,)
     catalog = Catalog.discover()
     remote = RemoteResourcePolicy(
         allowed_origins=(
             "https://codeload.github.com",
             "https://release-assets.githubusercontent.com",
+            "https://github.com",
+            "https://raw.githubusercontent.com",
         ),
         limits=RemoteLimits(response_bytes=_ARCHIVE_BYTES),
     )

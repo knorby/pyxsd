@@ -4,7 +4,7 @@ The synthetic CityGML subset exercises the renderer's contract without any
 download: ring extraction from ``lod2Solid``/``boundedBy``, ``xlink:href``
 surface members, ``OrientableSurface`` wrappers, ring closure, height
 shading, deterministic SVG bytes, and the PNG plot. The verified-resource
-tests use the official catalog cache and skip until the selected resources
+tests use the installed catalog cache and skip until the selected resources
 are fetched.
 """
 
@@ -468,7 +468,7 @@ def test_cli_explicit_sample_path_renders(monkeypatch, tmp_path, subset_schema, 
 ARCHIVE_SHA = "bc716b2578c16fde3de96587c8b0ff9302bb10ca244b384535a4bec4af587e62"
 ARCHIVE_REVISION = "2012-03-09"
 GML_REVISION = "2026-11-03"
-CITYGML_RESOURCE = "catalog:pyxsd.official/resource/"
+CITYGML_RESOURCE = "catalog:pyxsd-catalog/resource/"
 SCHEMA_ENTRY_REF = f"{CITYGML_RESOURCE}citygml-2.0-building-xsd@{ARCHIVE_REVISION}"
 SCHEMA_ENTRY_SHA = "906c8f7ed29ed6352b8d1372661a80de113794c938c4a0865ef2d7bdb38e7d15"
 SAMPLE_IDS = {
@@ -540,9 +540,9 @@ LOCALIZE_CATALOG = (
     b'<?xml version="1.0" encoding="UTF-8"?>'
     b'<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog" prefer="public">'
     b'<uri name="http://schemas.opengis.net/gml/3.1.1/base/gml.xsd"'
-    b' uri="catalog:pyxsd.official/resource/citygml-gml-gml-xsd@2026-11-03"/>'
+    b' uri="catalog:pyxsd-catalog/resource/citygml-gml-gml-xsd@2026-11-03"/>'
     b'<uri name="http://example.invalid/unselected.xsd"'
-    b' uri="catalog:pyxsd.official/resource/missing@1"/>'
+    b' uri="catalog:pyxsd-catalog/resource/missing@1"/>'
     b"</catalog>"
 )
 

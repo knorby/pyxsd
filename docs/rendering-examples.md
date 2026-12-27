@@ -36,7 +36,7 @@ same one described in {doc}`data-workflows`, and the transform API is in
 {doc}`transforms/writing`.
 
 BPMN, CityGML, OpenDRIVE, XRechnung, and MusicXML select pinned resources
-from the {doc}`official catalog <catalog>` and use its verified cache. Their
+from the installed `pyxsd-catalog` distribution ({doc}`catalog`) and use its verified cache. Their
 `sources.toml` records select canonical resource IDs, and the catalog
 manifests record origin URLs, revisions, licenses, and SHA-256 digests.
 Rendered artifacts go under the family's gitignored `out/`. Output is
@@ -103,7 +103,7 @@ caveats.
 
 BPMN, CityGML, OpenDRIVE, XRechnung, and MusicXML resolve their pinned
 resources through verified catalog resources; see their `SOURCES.md` and the
-official catalog manifests for provenance, attribution, and license evidence.
+`pyxsd-catalog` family manifests for provenance, attribution, and license evidence.
 Default artifacts go in `out/`. DOCX documents its separate fetcher and paths
 in its README. Keep downloaded schemas, sample corpora, and generated
 artifacts out of version control.

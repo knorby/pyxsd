@@ -16,7 +16,7 @@ kept; the plan view drops the third ordinate.
 
 Run it directly::
 
-    uv run --with ./catalog python examples/citygml/plan_svg.py [sample.gml] [-o out.svg]
+    uv run --with pyxsd-catalog python examples/citygml/plan_svg.py [sample.gml] [-o out.svg]
 """
 
 from __future__ import annotations
