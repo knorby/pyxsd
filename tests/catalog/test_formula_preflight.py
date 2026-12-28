@@ -773,6 +773,139 @@ def test_nested_bundle_member_failures_block_check_chain_planner_and_lock(
     ]
 
 
+PROFILE_TRANSFORM_BUNDLE = """
+[formulas.with-profile-transform]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile-transform@1"
+
+[profiles.bar-profile-transform]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [
+  { id = "run", kind = "transform", transform = "transform/b-bar-to-foo@1" },
+]
+
+[formulas.profile-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+requirements = ["requirement/profile-bundle@1"]
+
+[requirements.profile-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = { formula = "formula/with-profile-transform@1" }
+setup = { summary = "Prepare the profile bundle." }
+"""
+
+
+def test_profile_transform_closure_uses_declared_default_mode(tmp_path, store, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from tests.catalog.test_formula_records import fixture_catalog
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    catalog = fixture_catalog(extra=(("profile-transform-bundle.toml", PROFILE_TRANSFORM_BUNDLE),))
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    for formula_name in ("with-profile-transform", "profile-bundle"):
+        formula_id = ref("formula", formula_name)
+        described = preflight.describe(formula_id)
+        assert any(B_CONFIG in route.resource_ids for route in described.routes)
+        checked = preflight.check(formula_id)
+        assert any(B_CONFIG in route.resource_ids for route in checked.routes)
+        source = PipelineFormatRef("application/xml", catalog_id=BAR, representation="xdm-document")
+        target = PipelineFormatRef(
+            "application/vnd.demo.foo+xml", catalog_id=FOO, representation="xdm-document"
+        )
+        document = PipelineDocument(
+            (),
+            source,
+            provenance=DocumentProvenance(SourceRef("formula-input")),
+        )
+        policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store)
+        result = RoutePlanner(
+            catalog, providers=_providers(catalog, _available), resource_policy=policy
+        ).routes(document, target, source=source, formula=formula_id)
+        assert result.available or result.blocked
+    chain = preflight.check_chain((ref("transform", "b-bar-to-foo"),))
+    assert chain.routes[0].resource_ids == (B_CONFIG,)
+
+
+FALLBACK_XSL = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"/>\n'
+FALLBACK_RESOURCE = ref("resource", "fallback-resource")
+FALLBACK_MODE_MANIFEST = (
+    MODE_BUNDLE_MANIFEST.replace(
+        """modes = [
+  { transport = "in-process", requirements = ["requirement/outer-bundle@1"] },
+]""",
+        """modes = [
+  { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
+  { transport = "in-process", requirements = ["requirement/fallback-bundle@1"] },
+]""",
+    )
+    + f"""
+[resources.fallback-resource]
+revision = "1"
+path = "fallback.xsl"
+sha256 = "{sha256(FALLBACK_XSL).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[formulas.fallback-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ fallback = "resource/fallback-resource@1" }}
+
+[requirements.fallback-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/fallback-bundle@1" }}
+setup = {{ summary = "Prepare the fallback bundle." }}
+"""
+)
+
+
+def test_fallback_mode_lock_records_effective_mode_and_unique_resources(
+    tmp_path, store, monkeypatch
+):
+    from json import loads
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    catalog = _resource_catalog(
+        tmp_path,
+        FALLBACK_MODE_MANIFEST,
+        files=(("outer.xsl", OUTER_XSL), ("fallback.xsl", FALLBACK_XSL)),
+    )
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    (tmp_path / "member.xsl").unlink()
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    checked = preflight.check(FORMULA)
+    assert _candidate(checked, "outer-bundle").state == "missing"
+    assert _candidate(checked, "fallback-bundle").state == "available"
+    (route,) = checked.routes
+    assert route.state == "available"
+    assert route.steps[0].transport == "in-process"
+    expected_ids = tuple(sorted([FALLBACK_RESOURCE, SCHEMA], key=str))
+    assert route.resource_ids == expected_ids
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(ref("transform", "direct"),))
+    document = loads(lock.to_json())
+    assert sorted(document["resources"]) == [str(identity) for identity in expected_ids]
+    assert document["records"]["transports"] == {str(ref("transform", "direct")): "in-process"}
+    assert CatalogLock.from_json(lock.to_json()).verify(catalog) == ()
+
+
 MIXED_MODE_MODES = """modes = [
   { transport = "in-process" },
   { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
@@ -844,7 +977,7 @@ def test_mixed_mode_route_uses_only_the_selected_transport_closure(
     from json import loads
 
     lock = CatalogLock.create(catalog, FORMULA, transforms=(ref("transform", "direct"),))
-    assert tuple(loads(lock.to_json())["resources"]) == described_route.resource_ids
+    assert tuple(loads(lock.to_json())["resources"]) == route.resource_ids
 
 
 RA_TXT = b"route a resource\n"

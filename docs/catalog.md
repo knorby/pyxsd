@@ -389,12 +389,14 @@ the bundle's own digest checks.
 earlier development grammar is read. A lock for a formula selection records
 the formula, the ordered discovered `transforms` of the selected route (the
 exact sequence is re-resolved on verification, and a missing or changed edge
-fails closed rather than selecting another route), the resolved closure's
-records, its `resource_refs` (each formula resource binding and the resource
-record it resolves to), and the selected resource closure, together with the
-manifest, alias, and resource identities below. That resource closure is
-every content resource the selection reaches, including each declared closure
-member of the validating schemas; the same closure fills a bundle. A lock for
+fails closed rather than selecting another route), the selected `transports`
+for each route transform (the closure follows those modes only, while
+profile-action transforms use their declared default mode), the resolved
+closure's records, its `resource_refs` (each formula resource binding and the
+resource record it resolves to), and the selected resource closure, together
+with the manifest, alias, and resource identities below. That resource closure
+is every content resource the selection reaches, including each declared
+closure member of the validating schemas; the same closure fills a bundle. A lock for
 a profile selection
 records the profile and overlay instead. There is no implementation field and
 no provider release anywhere in a lock. For each contributing manifest, the

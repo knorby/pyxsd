@@ -207,6 +207,7 @@ def test_fixture_holds_only_lock_fields():
         "dependencies",
         "formula",
         "resource_refs",
+        "transports",
         "transforms",
         "resources",
         ALIAS,
@@ -1537,6 +1538,103 @@ def test_v1_lock_pins_manifest_id_and_discovered_transforms(tmp_path):
     )
 
 
+def test_route_lock_records_selected_transports_and_validates_changes():
+    outside = ManifestOffer(
+        HEADER
+        + b"""
+[transforms.outside]
+revision = "1"
+input = "format/route-in@1"
+output = "format/route-out@1"
+provider = "provider/route@1"
+capability = "convert"
+""",
+        "outside.toml",
+    )
+    catalog = _catalog(ROUTE_MANIFEST, extra=(outside,))
+    selected = (ROUTE_EDGE_ONE, ROUTE_EDGE_TWO)
+    lock = CatalogLock.create(
+        catalog,
+        ROUTE_FORMULA,
+        transforms=selected,
+        transports={ROUTE_EDGE_ONE: "in-process", ROUTE_EDGE_TWO: "in-process"},
+    )
+    document = json.loads(lock.to_json())
+    assert document["records"]["transports"] == {
+        ROUTE_EDGE_ONE: "in-process",
+        ROUTE_EDGE_TWO: "in-process",
+    }
+    # Explicit transport selections validate their shape and route membership.
+    with pytest.raises(TypeError, match="transports must be a mapping"):
+        CatalogLock.create(catalog, ROUTE_FORMULA, transforms=selected, transports=[])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="outside the selected route"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            transports={
+                ROUTE_EDGE_ONE: "in-process",
+                ROUTE_EDGE_TWO: "in-process",
+                "catalog:demo/transform/outside@1": "in-process",
+            },
+        )
+    with pytest.raises(TypeError, match="transport values must be strings"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            transports={ROUTE_EDGE_ONE: "in-process", ROUTE_EDGE_TWO: 1},  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError, match="missing"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            transports={ROUTE_EDGE_ONE: "in-process"},
+        )
+    with pytest.raises(CatalogDefinitionError, match="profile lock records no route transports"):
+        CatalogLock.create(_catalog(), PROFILE, transports={ROUTE_EDGE_ONE: "in-process"})
+    # A removed declared mode fails verification at its transport pointer.
+    removed_mode = _catalog(
+        ROUTE_MANIFEST.replace(
+            b'capability = "convert"\n\n[transforms.two]',
+            b'capability = "convert"\nmodes = [{ transport = "cli" }]\n\n[transforms.two]',
+        )
+    )
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(removed_mode)
+    assert caught.value.pointer == _escaped("records", "transports", ROUTE_EDGE_ONE)
+
+
+def test_lock_transport_field_validation():
+    lock = CatalogLock.create(
+        _catalog(ROUTE_MANIFEST), ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO)
+    )
+    document = lock.to_json()
+    invalid = _modified(document, ("records", "transports", ROUTE_EDGE_ONE), "smtp")
+    with pytest.raises(CatalogLockError, match="transport must be one of") as caught:
+        CatalogLock.from_json(invalid)
+    assert caught.value.pointer == _escaped("records", "transports", ROUTE_EDGE_ONE)
+    missing = _modified(document, ("records", "transports", ROUTE_EDGE_ONE), _DELETE)
+    with pytest.raises(CatalogLockError, match="does not record a transport") as caught:
+        CatalogLock.from_json(missing)
+    assert caught.value.pointer == "/records/transports"
+    outside = "catalog:demo/transform/outside@1"
+    extra = _modified(
+        document,
+        ("records", "transports", outside),
+        "in-process",
+    )
+    with pytest.raises(CatalogLockError, match="not a selected transform") as caught:
+        CatalogLock.from_json(extra)
+    assert caught.value.pointer == _escaped("records", "transports", outside)
+    profile = json.loads(_fixture_text())
+    profile["records"]["transports"] = {ROUTE_EDGE_ONE: "in-process"}
+    with pytest.raises(CatalogLockError, match="profile lock records no formula") as caught:
+        CatalogLock.from_json(json.dumps(profile))
+    assert caught.value.pointer == "/records"
+
+
 def test_old_lock_versions_and_old_dev_shapes_are_rejected():
     for version in (0, 2, 3, 4):
         document = _fixture_text().replace('"lock_version": 1', f'"lock_version": {version}')
@@ -2028,12 +2126,14 @@ def test_route_validation_rejects_duplicate_and_cyclic_transforms():
     assert CatalogLock.from_json(valid.to_json()).verify(catalog) == ()
     cyclic_document = json.loads(valid.to_json())
     cyclic_document["records"]["transforms"] = list(cyclic)
+    cyclic_document["records"]["transports"] = {str(identity): "in-process" for identity in cyclic}
     cyclic_lock = CatalogLock.from_json(json.dumps(cyclic_document))
     with pytest.raises(CatalogDefinitionError, match="revisits format"):
         cyclic_lock.update(catalog)
     loop_document = json.loads(valid.to_json())
     loop_document["records"]["formula"] = LOOP_FORMULA
     loop_document["records"]["transforms"] = [LOOP_TRANSFORM]
+    loop_document["records"]["transports"] = {str(LOOP_TRANSFORM): "in-process"}
     loop_lock = CatalogLock.from_json(json.dumps(loop_document))
     with pytest.raises(CatalogDefinitionError, match="revisits format"):
         loop_lock.update(catalog)

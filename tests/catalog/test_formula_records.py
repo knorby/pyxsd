@@ -1252,13 +1252,15 @@ actions = [
     assert public.resources == closure.resources
 
 
-def test_closure_rejects_a_missing_or_undeclared_selected_transport():
+def test_closure_defaults_unmapped_transforms_and_rejects_unknown_selected_transport():
     catalog = fixture_catalog()
     resolved = resolve_formula(catalog, FORMULA)
     record = catalog.get(DIRECT)
     assert isinstance(record, TransformRecord)
-    with pytest.raises(CatalogDefinitionError, match="no selected transport for transform"):
-        _closure(catalog, resolved, transforms=(record,), transports={})
+    default = _closure(catalog, resolved, transforms=(record,))
+    unmapped = _closure(catalog, resolved, transforms=(record,), transports={})
+    assert unmapped.records == default.records
+    assert unmapped.resources == default.resources
     with pytest.raises(CatalogDefinitionError, match="has no 'http' transport mode"):
         _closure(catalog, resolved, transforms=(record,), transports={record.id: "http"})
 

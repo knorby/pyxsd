@@ -29,7 +29,8 @@
     "dependencies": [],
     "formula": null,
     "resource_refs": {},
-    "transforms": []
+    "transforms": [],
+    "transports": {}
   },
   "resources": {
     "catalog:demo/resource/archive@1": {

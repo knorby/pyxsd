@@ -17,6 +17,7 @@ from pyxsd.catalog.formulas import (
     _closure,
     _extension_requirements,
     _requirement,
+    _select_mode,
     _target,
     _transform_closure,
 )
@@ -264,14 +265,17 @@ def _select_transport(
     """
     failures: list[Remediation] = []
     needs_trusted = False
-    for mode in record.modes:
+    chosen: set[str] = set()
+
+    def available(mode) -> bool:
+        nonlocal needs_trusted
         requirements = tuple(
             _requirement(inspection.policy.catalog, ref) for ref in mode.requirements
         )
         blocked, req_trusted = inspection.requirements(requirements, owner, trusted=trusted)
         failures.extend(blocked)
         if blocked and not req_trusted:
-            continue
+            return False
         unsupported: list[str] = []
         check_errors: list[tuple[str, str]] = []
         for probe, context, adapter in snapshots:
@@ -294,18 +298,22 @@ def _select_transport(
                     "Configure a provider that supports this transport under the current policy."
                 )
             )
-            continue
+            return False
         if not trusted and mode.transport != "in-process":
             failures.append(Remediation(f"{mode.transport} requires trusted-local execution."))
             needs_trusted = True
-            continue
+            return False
         if req_trusted:
             needs_trusted = True
-            continue
-        return mode.transport, (), False
-    fallback = record.modes[0].transport if record.modes else "in-process"
+            return False
+        chosen.add(mode.transport)
+        return True
+
+    selected = _select_mode(record, available)
+    if selected.transport in chosen:
+        return selected.transport, (), False
     unique = tuple(dict.fromkeys(failures))
-    return fallback, unique, bool(unique) and needs_trusted
+    return selected.transport, unique, bool(unique) and needs_trusted
 
 
 def _prepare_route(

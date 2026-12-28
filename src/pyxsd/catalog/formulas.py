@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
@@ -352,6 +352,26 @@ def _selected_mode(record: TransformRecord, transport: str) -> TransformMode:
     raise CatalogDefinitionError(f"transform {record.id} has no {transport!r} transport mode")
 
 
+def _select_mode(
+    record: TransformRecord,
+    available: Callable[[TransformMode], bool],
+    *,
+    transport: str | None = None,
+) -> TransformMode:
+    """Select one declared mode in declaration order.
+
+    A requested ``transport`` selects that exact declared mode. Otherwise the
+    first available declared mode is selected, falling back to the first
+    declared mode when none is available.
+    """
+    if transport is not None:
+        return _selected_mode(record, transport)
+    for mode in record.modes:
+        if available(mode):
+            return mode
+    return record.modes[0]
+
+
 def _dependencies(
     catalog: Catalog, record: CatalogRecord, *, transport: str | None = None
 ) -> Iterator[CatalogRecord]:
@@ -564,10 +584,6 @@ def _collect_closure(
         transport = None
         if isinstance(record, TransformRecord) and transports is not None:
             transport = transports.get(record.id)
-            if transport is None:
-                raise CatalogDefinitionError(
-                    f"the closure has no selected transport for transform {record.id}"
-                )
         pending.extend(_dependencies(catalog, record, transport=transport))
         if isinstance(record, ResourceRecord):
             resources.append(record)
@@ -596,10 +612,10 @@ def _closure(
     are the content those records name: formula resources, the resources of
     bundled formulas, every declared closure member of the profile schemas,
     extension dependencies, and the resources a selected transform declares or
-    its settings pins. ``transports`` selects one transport mode per transform
-    in ``transforms``; an unselected mode's requirements are never reached.
-    When no transport map is supplied, each transform's first declared mode is
-    the selected declaration-order mode. Unselected transforms are never
+    its settings pins. ``transports`` selects one transport mode for each
+    named route-step transform; any other reached transform, such as a
+    profile-action transform, uses its first declared mode. An unselected
+    mode's requirements are never reached. Unselected transforms are never
     reached. Nothing is read or probed or routed.
     """
     selections: tuple[CatalogRecord, ...] = (resolved.formula,)

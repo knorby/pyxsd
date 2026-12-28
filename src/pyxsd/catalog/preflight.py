@@ -32,6 +32,7 @@ from pyxsd.catalog.formulas import (
     _formula_extensions,
     _formula_resources,
     _requirement,
+    _select_mode,
     _target,
     _target_record,
     _transform_closure,
@@ -46,6 +47,7 @@ from pyxsd.catalog.records import (
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
+    TransformMode,
     TransformRecord,
 )
 from pyxsd.catalog.settings import FetchMode
@@ -1399,28 +1401,14 @@ class FormulaPreflight:
     ) -> tuple[tuple[TransformRecord, str, tuple[str, ...]], ...]:
         """Return each route step's transform and selected transport mode."""
         selected: list[tuple[TransformRecord, str, tuple[str, ...]]] = []
-        for index, step in enumerate(route.steps):
+        for step in route.steps:
             transform = transforms[str(step.transform_id)]
-            selected_transport = route.step_transports[index]
-            mode = next(
-                (item for item in transform.modes if item.transport == selected_transport),
-                transform.modes[0],
-            )
-            if transport is not None:
-                mode = next(
-                    (item for item in transform.modes if item.transport == transport),
-                    transform.modes[0],
-                )
-            elif (
-                not describe and mode_states.get((str(transform.id), mode.transport)) != "available"
-            ):
-                for candidate_mode in transform.modes:
-                    if (
-                        mode_states.get((str(transform.id), candidate_mode.transport))
-                        == "available"
-                    ):
-                        mode = candidate_mode
-                        break
+            identity = str(transform.id)
+
+            def available(item: TransformMode, key: str = identity) -> bool:
+                return describe or mode_states.get((key, item.transport)) == "available"
+
+            mode = _select_mode(transform, available, transport=transport)
             selected.append(
                 (
                     transform,

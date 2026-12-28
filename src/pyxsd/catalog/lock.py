@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple, TypeVar, cast
+from typing import Any, NamedTuple, TypeVar, cast
 
 from pyxsd.catalog.errors import (
     CatalogConflict,
@@ -26,13 +26,16 @@ from pyxsd.catalog.formulas import (
     _dependencies,
     _extension_dependencies,
     _profile_extensions,
+    _route_transform,
     _route_transforms,
+    _selected_mode,
     resolve_formula,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
 from pyxsd.catalog.overlays import ProfileOverlay, ResolvedProfile
 from pyxsd.catalog.policy import CatalogResourcePolicy
 from pyxsd.catalog.records import (
+    _TRANSPORTS,
     CatalogRecord,
     FormulaRecord,
     ManifestProvenance,
@@ -65,7 +68,7 @@ _TOP_KEYS = (
     "records",
     "resources",
 )
-_RECORD_KEYS = ("dependencies", "formula", "resource_refs", "transforms")
+_RECORD_KEYS = ("dependencies", "formula", "resource_refs", "transports", "transforms")
 _EXTENSION_KEYS = (
     "target",
     "binding",
@@ -160,9 +163,10 @@ class LockedResolution:
 
     A profile selection sets ``profile`` and ``overlay``. A formula selection
     sets ``formula``, the resolved :class:`~pyxsd.catalog.ResolvedFormula`,
-    and ``transforms``, the pinned ordered transform records. Aliases are
-    read-only and resources are in canonical ID order. Obtain this value
-    through :meth:`CatalogLock.resolve`; direct construction raises
+    ``transforms``, the pinned ordered transform records, and ``transports``,
+    the selected transport per route transform. Aliases are read-only and
+    resources are in canonical ID order. Obtain this value through
+    :meth:`CatalogLock.resolve`; direct construction raises
     :exc:`TypeError`.
     """
 
@@ -172,6 +176,7 @@ class LockedResolution:
     resources: tuple[ResolvedResource, ...]
     formula: ResolvedFormula | None
     transforms: tuple[TransformRecord, ...]
+    transports: Mapping[str, str]
 
     def __init__(self) -> None:
         raise TypeError("obtain a LockedResolution through CatalogLock.resolve()")
@@ -214,6 +219,7 @@ class CatalogLock:
     _resources: Mapping[str, _Resource] = field(compare=False)
     _formula: CatalogId | None = field(compare=False)
     _transforms: tuple[str, ...] = field(compare=False)
+    _transports: Mapping[str, str] = field(compare=False)
     _records: tuple[str, ...] = field(compare=False)
     _resource_refs: Mapping[str, str] = field(compare=False)
     _extensions: str = field(compare=False, repr=False)
@@ -237,6 +243,7 @@ class CatalogLock:
         records: Iterable[str] = (),
         resource_refs: Mapping[str, str] | None = None,
         extensions: str = "",
+        transports: Mapping[str, str] | None = None,
     ) -> CatalogLock:
         lock = object.__new__(cls)
         object.__setattr__(lock, "_profile", profile)
@@ -246,6 +253,11 @@ class CatalogLock:
         object.__setattr__(lock, "_resources", MappingProxyType(dict(sorted(resources.items()))))
         object.__setattr__(lock, "_formula", formula)
         object.__setattr__(lock, "_transforms", tuple(transforms))
+        object.__setattr__(
+            lock,
+            "_transports",
+            MappingProxyType(dict(sorted((transports or {}).items()))),
+        )
         object.__setattr__(lock, "_records", tuple(records))
         object.__setattr__(
             lock,
@@ -271,6 +283,7 @@ class CatalogLock:
             "records": {
                 "formula": None if self._formula is None else str(self._formula),
                 "transforms": list(self._transforms),
+                "transports": dict(self._transports),
                 "dependencies": list(self._records),
                 "resource_refs": dict(self._resource_refs),
             },
@@ -323,7 +336,9 @@ class CatalogLock:
         resources = _read_resources(data["resources"])
         extensions = _read_extensions(data["extensions"]) if "extensions" in data else ""
         profile = None if data["profile"] is None else _read_profile(data["profile"])
-        formula, transforms, dependencies, resource_refs = _read_records(data["records"])
+        formula, transforms, dependencies, resource_refs, transports = _read_records(
+            data["records"]
+        )
         if profile is None:
             if data["overlay"] is not None:
                 raise CatalogLockError(
@@ -338,6 +353,7 @@ class CatalogLock:
                     "a formula lock must record its selected transforms",
                     pointer="/records/transforms",
                 )
+            _check_transport_keys(transforms, transports)
             overlay = None
         else:
             if formula is not None:
@@ -345,7 +361,7 @@ class CatalogLock:
                     "a profile lock records no formula; records.formula must be null",
                     pointer="/records/formula",
                 )
-            if transforms or dependencies or resource_refs:
+            if transforms or transports or dependencies or resource_refs:
                 raise CatalogLockError(
                     "a profile lock records no formula transforms or resources",
                     pointer="/records",
@@ -373,6 +389,7 @@ class CatalogLock:
             dependencies,
             resource_refs,
             extensions,
+            transports,
         )
 
     @classmethod
@@ -384,21 +401,27 @@ class CatalogLock:
         aliases: Iterable[str] = (),
         overlay: ProfileOverlay | None = None,
         transforms: Iterable[object] = (),
+        transports: Mapping[Any, str] | None = None,
         resources: Iterable[ResolvedResource] = (),
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
-        """Record one resolved selection without reading resources or writing files.
+        """Record one resolved selection without probing providers or fetching.
 
         ``profile`` names a profile or a formula by full catalog ID or as the
         catalog's own record. A profile locks its declared closure. A formula
         locks the exact ordered route named by ``transforms``: the selected
-        transform edges, the records they and the formula depend on, and all
-        declared content. Alias keys must already resolve in the catalog.
-        Resource views must already have been verified against catalog source
-        pins, belong to the locked content, and may be omitted; a locked
-        resource without a view is recorded from its catalog pins.
-        ``extension_policy`` selects behavior within the catalog's workflow
-        and host constraints.
+        transform edges, their selected transport modes, the records they and
+        the formula depend on, and all declared content. ``transports`` may
+        select a transport for each route transform; when omitted, each route
+        transform's first locally available declared mode is selected from the
+        catalog's requirements using an offline store, falling back to its
+        first declared mode when none is available. Profile-action and other
+        non-step transforms use their declared default mode. Alias keys must
+        already resolve in the catalog. Resource views must already have been
+        verified against catalog source pins, belong to the locked content, and
+        may be omitted; a locked resource without a view is recorded from its
+        catalog pins. ``extension_policy`` selects behavior within the
+        catalog's workflow and host constraints.
 
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
@@ -423,6 +446,7 @@ class CatalogLock:
             views,
             extension_policy,
             transforms=route,
+            transports=transports,
         )
 
     @classmethod
@@ -436,6 +460,7 @@ class CatalogLock:
         extension_policy: _PolicyInput = None,
         previous: CatalogLock | None = None,
         transforms: tuple[object, ...] = (),
+        transports: Mapping[Any, str] | None = None,
     ) -> CatalogLock:
         profile = target.profile
         if profile is None:
@@ -452,10 +477,13 @@ class CatalogLock:
                 aliases,
                 views,
                 transforms=transforms,
+                transports=transports,
                 extension_policy=extension_policy,
             )
         if transforms:
             raise CatalogDefinitionError("a profile lock records no route transforms")
+        if transports:
+            raise CatalogDefinitionError("a profile lock records no route transports")
         locked_overlay = None
         scoped: ProfileRecord | ResolvedProfile = profile
         if overlay is not None:
@@ -514,6 +542,7 @@ class CatalogLock:
         views: tuple[ResolvedResource, ...],
         *,
         transforms: Iterable[object] = (),
+        transports: Mapping[Any, str] | None = None,
         previous: CatalogLock | None = None,
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
@@ -522,8 +551,13 @@ class CatalogLock:
         selected = _route_transforms(catalog, resolved.formula, transforms)
         if not selected:
             raise CatalogDefinitionError("a formula lock requires the selected route transforms")
+        selected_transports = _selected_transports(catalog, resolved, selected, transports)
         closure = _closure(
-            catalog, resolved, extension_policy=extension_policy, transforms=selected
+            catalog,
+            resolved,
+            extension_policy=extension_policy,
+            transforms=selected,
+            transports=selected_transports,
         )
         extensions = _extension_text(catalog, closure.extensions)
         indexed = _index_views(views)
@@ -557,6 +591,7 @@ class CatalogLock:
             tuple(str(record.id) for record in closure.records),
             {name: str(record.id) for name, record in resolved.resources.items()},
             extensions,
+            {str(identity): transport for identity, transport in selected_transports.items()},
         )
 
     def verify(
@@ -684,7 +719,24 @@ class CatalogLock:
             if not self._extensions:
                 raise
             raise CatalogLockError(str(exc), pointer="/extensions") from exc
-        closure = _closure(catalog, resolved, extensions=rows, transforms=transforms)
+        selected_transports: dict[CatalogId, str] = {}
+        for transform in transforms:
+            identity = str(transform.id)
+            transport = self._transports[identity]
+            try:
+                _selected_mode(transform, transport)
+            except CatalogDefinitionError as exc:
+                raise CatalogLockError(
+                    exc.message, pointer=_pointer("/records/transports", identity)
+                ) from exc
+            selected_transports[transform.id] = transport
+        closure = _closure(
+            catalog,
+            resolved,
+            extensions=rows,
+            transforms=transforms,
+            transports=selected_transports,
+        )
         self._check_extensions(catalog, rows)
         for index, identity in enumerate(self._records):
             if catalog.records.get(CatalogId.parse(identity)) is None:
@@ -969,6 +1021,7 @@ class CatalogLock:
         object.__setattr__(result, "resources", resources)
         object.__setattr__(result, "formula", target.formula)
         object.__setattr__(result, "transforms", target.transforms)
+        object.__setattr__(result, "transports", self._transports)
         return result
 
     def _read_resources(self, policy: CatalogResourcePolicy) -> tuple[ResolvedResource, ...]:
@@ -1048,6 +1101,7 @@ class CatalogLock:
                 self._aliases,
                 views,
                 transforms=self._transforms,
+                transports=dict(self._transports),
                 previous=self,
                 extension_policy=extension_policy,
             )
@@ -1335,7 +1389,7 @@ def _read_origins(value: object, pointer: str) -> _Origins:
 
 def _read_records(
     value: object,
-) -> tuple[CatalogId | None, tuple[str, ...], tuple[str, ...], dict[str, str]]:
+) -> tuple[CatalogId | None, tuple[str, ...], tuple[str, ...], dict[str, str], dict[str, str]]:
     """Read the records section of a version-1 lock."""
     data = _object(value, "/records", _RECORD_KEYS)
     raw_formula = data["formula"]
@@ -1345,7 +1399,39 @@ def _read_records(
     transforms = _read_transforms(data["transforms"], formula)
     dependencies = _read_dependencies(data["dependencies"], formula)
     refs = _read_resource_refs(data["resource_refs"])
-    return formula, transforms, dependencies, refs
+    transports = _read_transports(data["transports"])
+    return formula, transforms, dependencies, refs, transports
+
+
+def _read_transports(value: object) -> dict[str, str]:
+    data = _object(value, "/records/transports")
+    transports: dict[str, str] = {}
+    for identity in sorted(data):
+        pointer = _pointer("/records/transports", identity)
+        transform = _catalog_id(identity, pointer, CatalogKind.TRANSFORM)
+        transport = _string(data[identity], pointer, "transport")
+        if transport not in _TRANSPORTS:
+            raise CatalogLockError(
+                f"transport must be one of {', '.join(_TRANSPORTS)}", pointer=pointer
+            )
+        transports[str(transform)] = transport
+    return transports
+
+
+def _check_transport_keys(transforms: tuple[str, ...], transports: Mapping[str, str]) -> None:
+    locked = set(transforms)
+    for identity in transforms:
+        if identity not in transports:
+            raise CatalogLockError(
+                f"the lock does not record a transport for transform {identity}",
+                pointer="/records/transports",
+            )
+    extra = sorted(set(transports) - locked)
+    if extra:
+        raise CatalogLockError(
+            f"the locked transport names transform {extra[0]}, which is not a selected transform",
+            pointer=_pointer("/records/transports", extra[0]),
+        )
 
 
 def _read_transforms(value: object, formula: CatalogId | None) -> tuple[str, ...]:
@@ -1527,6 +1613,63 @@ def _alias_keys(values: Iterable[str]) -> tuple[str, ...]:
         if not isinstance(key, str):
             raise TypeError(f"aliases[{index}] must be a str")
     return keys
+
+
+def _selected_transports(
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    selected: tuple[TransformRecord, ...],
+    transports: Mapping[Any, str] | None,
+) -> dict[CatalogId, str]:
+    if transports is not None:
+        if not isinstance(transports, Mapping):
+            raise TypeError("transports must be a mapping or None")
+        selected_by_id = {record.id: record for record in selected}
+        chosen: dict[CatalogId, str] = {}
+        for key, value in transports.items():
+            record = _route_transform(catalog, key)
+            if record.id not in selected_by_id:
+                raise ValueError(
+                    f"transport selection names transform {record.id} outside the selected route"
+                )
+            if not isinstance(value, str):
+                raise TypeError("transport values must be strings")
+            _selected_mode(record, value)
+            chosen[record.id] = value
+        missing = sorted(str(identity) for identity in selected_by_id if identity not in chosen)
+        if missing:
+            raise ValueError(
+                f"transports must select a mode for every route transform; missing {missing[0]}"
+            )
+        return chosen
+    if all(len(record.modes) == 1 for record in selected):
+        return {record.id: record.modes[0].transport for record in selected}
+    from tempfile import TemporaryDirectory
+
+    from pyxsd.catalog.cache import ResourceCache
+    from pyxsd.catalog.resources import VerifiedResourceStore
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.pipeline._formula_setup import _RouteInspection, _select_transport
+
+    with TemporaryDirectory(prefix="pyxsd-lock-") as root:
+        store = VerifiedResourceStore(ResourceCache(root))
+        policy = CatalogResourcePolicy(
+            catalog,
+            RemoteResourcePolicy(),
+            store=store,
+            fetch_mode=FetchMode.OFFLINE,
+        )
+        inspection = _RouteInspection(policy)
+        return {
+            record.id: _select_transport(
+                record,
+                (),
+                inspection,
+                owner=resolved.formula.id,
+                trusted=True,
+            )[0]
+            for record in selected
+        }
 
 
 def _transform_argument(values: Iterable[object]) -> tuple[object, ...]:

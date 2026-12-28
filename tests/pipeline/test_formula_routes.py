@@ -1403,6 +1403,230 @@ setup = {{ summary = "Prepare the outer bundle." }}
     assert not scene.calls
 
 
+def test_profile_action_transform_runs_with_declared_mode_closure(tmp_path, monkeypatch):
+    from json import loads
+
+    from pyxsd.pipeline.actions import ActionAdapterRegistry
+    from pyxsd.pipeline.adapters import CallableTransform
+
+    profile_asset = b"profile transform asset\n"
+    profile_resource = ref("resource", "profile-transform-asset")
+    manifest = (
+        CATALOG
+        + f"""
+[resources.profile-transform-asset]
+revision = "1"
+path = "profile-transform.txt"
+sha256 = "{sha256(profile_asset).hexdigest()}"
+media_type = "text/plain"
+
+[transforms.profile-step]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = {{ data = "resource/profile-transform-asset@1" }}
+
+[transforms.profile-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[profiles.profile-with-action]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [
+  {{ id = "run-profile-step", kind = "transform", transform = "transform/profile-step@1" }},
+]
+
+[formulas.profile-formula]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/profile-with-action@1"
+"""
+    )
+
+    def action_factory(*, action, **kwargs):
+        return CallableTransform(
+            lambda value: value.document.replace_xdm(value.document.xdm, action_id=action.id)
+        )
+
+    actions = ActionAdapterRegistry(transforms={str(ref("provider", "demo")): action_factory})
+    scene = build_scene(
+        tmp_path,
+        monkeypatch,
+        manifest=manifest,
+        files={"profile-transform.txt": profile_asset},
+        options={"actions": actions},
+    )
+    profile_formula = ref("formula", "profile-formula")
+    listed = routes(scene, formula=profile_formula)
+    selected = next(
+        route
+        for route in (*listed.available, *listed.blocked)
+        if tuple(step.transform_id.name for step in route.steps) == ("profile-route",)
+    )
+    assert selected.status == "available"
+    lock = CatalogLock.create(
+        scene.catalog,
+        profile_formula,
+        transforms=(ref("transform", "profile-route"),),
+    )
+    document = loads(lock.to_json())
+    assert str(profile_resource) in document["resources"]
+    assert document["records"]["transports"] == {
+        str(ref("transform", "profile-route")): "in-process"
+    }
+    execution = scene.pipeline.run_route(selected, scene.document)
+    assert execution.final_document is not None
+    assert execution.provenance.formula_id == profile_formula
+    assert [call[0] for call in scene.calls] == [ref("transform", "profile-route")]
+    (tmp_path / "profile-transform.txt").unlink()
+    calls = list(scene.calls)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(selected, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert profile_resource in caught.value.remediation.summary
+    assert scene.calls == calls
+
+
+def test_fallback_mode_lock_runtime_and_verification_agree(tmp_path, monkeypatch):
+    from json import loads
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+    from pyxsd.catalog.errors import CatalogLockError
+
+    outer = b"outer bundle resource\n"
+    member = b"inner bundle member\n"
+    fallback = b"fallback unique resource\n"
+    fallback_id = ref("resource", "fallback-unique")
+    manifest = (
+        CATALOG.replace(
+            """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+            """modes = [
+  { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
+  { transport = "in-process", requirements = ["requirement/fallback-bundle@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        )
+        + f"""
+[resources.outer-bundle-asset]
+revision = "1"
+path = "outer-bundle.txt"
+sha256 = "{sha256(outer).hexdigest()}"
+media_type = "text/plain"
+
+[resources.inner-bundle-member]
+revision = "1"
+path = "inner-bundle.txt"
+sha256 = "{sha256(member).hexdigest()}"
+media_type = "text/plain"
+
+[resources.fallback-unique]
+revision = "1"
+path = "fallback-unique.txt"
+sha256 = "{sha256(fallback).hexdigest()}"
+media_type = "text/plain"
+
+[formulas.outer-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ outer = "resource/outer-bundle-asset@1" }}
+requirements = ["requirement/inner-bundle@1"]
+
+[formulas.inner-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ member = "resource/inner-bundle-member@1" }}
+
+[formulas.fallback-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ fallback = "resource/fallback-unique@1" }}
+
+[requirements.inner-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/inner-bundle@1" }}
+setup = {{ summary = "Prepare the inner bundle." }}
+
+[requirements.outer-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/outer-bundle@1" }}
+setup = {{ summary = "Prepare the outer bundle." }}
+
+[requirements.fallback-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/fallback-bundle@1" }}
+setup = {{ summary = "Prepare the fallback bundle." }}
+"""
+    )
+    files = {
+        "outer-bundle.txt": outer,
+        "inner-bundle.txt": member,
+        "fallback-unique.txt": fallback,
+    }
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest, files=files)
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    (tmp_path / "inner-bundle.txt").unlink()
+    direct = route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct")
+    assert direct.status == "available"
+    assert direct.step_transports == ("in-process",)
+    expected_ids = sorted([ref("resource", "bar-xsd"), STYLE, fallback_id], key=str)
+    lock = CatalogLock.create(scene.catalog, FORMULA, transforms=(DIRECT,))
+    document = loads(lock.to_json())
+    assert sorted(document["resources"]) == expected_ids
+    assert document["records"]["transports"] == {str(DIRECT): "in-process"}
+    assert lock.verify(scene.catalog) == ()
+    execution = scene.pipeline.run_route(direct, scene.document)
+    assert execution.final_document is not None
+    assert [call[0] for call in scene.calls] == [DIRECT]
+
+    # The fallback resource's content change fails both lock resolution and runtime.
+    from pyxsd.catalog import ResourceVerificationError
+
+    (tmp_path / "fallback-unique.txt").write_bytes(b"changed")
+    policy = scene.pipeline._catalog_policy()
+    resolved = lock.resolve(scene.catalog, policy=policy)
+    fallback_view = next(view for view in resolved.resources if str(view.record_id) == fallback_id)
+    with pytest.raises(ResourceVerificationError, match="SHA-256"):
+        fallback_view.read_bytes()
+    calls = list(scene.calls)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(direct, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert fallback_id in caught.value.remediation.summary
+    assert scene.calls == calls
+
+    # A changed catalog pin for the fallback resource fails lock verification.
+    changed_manifest = manifest.replace(sha256(fallback).hexdigest(), "f" * 64)
+    changed_root = tmp_path / "changed"
+    changed_root.mkdir()
+    changed = build_scene(changed_root, monkeypatch, manifest=changed_manifest, files=files)
+    with pytest.raises(CatalogLockError) as stale:
+        lock.verify(changed.catalog)
+    assert fallback_id in stale.value.message
+
+
 def test_mixed_mode_runtime_uses_in_process_without_cli_bundle_member(tmp_path, monkeypatch):
     from json import loads
     from types import SimpleNamespace as NS
