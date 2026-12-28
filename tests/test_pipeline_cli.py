@@ -2179,17 +2179,21 @@ def test_catalog_info_declares_setup_without_probing(cli, tmp_path, capsys, monk
     assert cli([*argv, "--json"]) == 0
     report = read_stdout_json(capsys)
     assert (report["formula"], report["profile"]) == (FORMULA_ID, LOCK_BAR_PROFILE_ID)
-    for field in ("candidates", "providers", "modes", "routes"):
+    for field in ("candidates", "providers", "modes", "resources", "routes"):
         assert {item["state"] for item in report[field]} == {"declared"}
+    assert [item["resource_id"] for item in report["resources"]] == [
+        "catalog:demo/resource/a-template@1",
+        "catalog:demo/resource/b-config@1",
+        "catalog:demo/resource/bar-xsd@1",
+        "catalog:demo/resource/stylesheet@1",
+    ]
+    assert report["routes"][0]["resource_ids"]
     assert cli(argv) == 0
     output = capsys.readouterr().out
     assert f"formula: {FORMULA_ID}" in output
-    assert (
-        "platform:" in output
-        and "data/resource catalog:demo/requirement/bar-data@1 declared" in output
-    )
-    assert "providers:" in output and "modes:" in output and "routes:" in output
-    assert "formats:" in output and "requirements:" in output
+    assert "platform:" in output and "catalog:demo/resource/bar-xsd@1 declared" in output
+    assert "providers:" in output and "modes:" in output and "resources:" in output
+    assert "routes:" in output and "formats:" in output and "requirements:" in output
     assert not workspace.cache.exists()
 
 
@@ -2228,8 +2232,14 @@ def test_catalog_check_reports_missing_and_outdated_setup(cli, tmp_path, capsys,
     assert cli(argv) == 1
     report = read_stdout_json(capsys)
     candidates = {item["requirement_id"]: item for item in report["candidates"]}
-    assert candidate_state(candidates, "bar-data") == ("resource", "missing")
+    resources = {item["resource_id"]: item for item in report["resources"]}
+    assert resources["catalog:demo/resource/bar-xsd@1"]["state"] == "missing"
+    assert any(
+        "pyxsd catalog fetch catalog:demo/resource/bar-xsd@1" in item["command"]
+        for item in resources["catalog:demo/resource/bar-xsd@1"]["instructions"]
+    )
     assert candidate_state(candidates, "direct-cli") == ("executable", "incompatible")
+    assert not any(item["kind"] == "resource" for item in report["candidates"])
     assert any(item["state"] == "blocked" for item in report["modes"])
     assert all(route["state"] == "blocked" for route in report["routes"])
     assert any(

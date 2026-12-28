@@ -161,9 +161,20 @@ def load_from(monkeypatch, raw, record=None):
 
 
 def bundle_manifest_text():
-    text = manifest_text().replace(
-        'kind = "resource"\nrequires = { resource = "resource/profile-xsd@1" }',
-        'kind = "bundle"\nrequires = { formula = "formula/bundle-formula@1" }',
+    text = (
+        manifest_text()
+        .replace(
+            'guarantees = ["keeps-values"]\n\n[formulas.bundle-formula.resources]',
+            'guarantees = ["keeps-values"]\nrequirements = ["requirement/bundle-data@1"]\n\n'
+            "[formulas.bundle-formula.resources]",
+        )
+        .replace(
+            "[formulas.bundle-formula.resources]",
+            '[requirements.bundle-data]\nrevision = "1"\nlayer = "data"\nkind = "bundle"\n'
+            'requires = { formula = "formula/bundle-formula@1" }\n'
+            'setup = { summary = "Import the bundle." }\n\n'
+            "[formulas.bundle-formula.resources]",
+        )
     )
     assert text != manifest_text()
     return text

@@ -68,13 +68,6 @@ modes = [
   { transport = "cli", requirements = ["requirement/direct-cli@1"] },
 ]
 
-[requirements.bar-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = { resource = "resource/bar-xsd@1" }
-setup = { summary = "Import the release bundle or fetch the pinned bar schema." }
-
 [requirements.direct-python]
 revision = "1"
 layer = "python"
@@ -97,7 +90,7 @@ output = "format/foo@1"
 profile = "profile/bar-profile@1"
 required_bindings = ["bar"]
 guarantees = ["keeps-bar-ids", "keeps-values"]
-requirements = ["requirement/bar-data@1"]
+requirements = []
 
 [formulas.bar-to-foo.resources]
 stylesheet = "resource/stylesheet@1"

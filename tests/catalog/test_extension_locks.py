@@ -240,7 +240,8 @@ def make_catalog(
     text = text.replace(
         "[formulas.f]\n",
         '[formats.nested-in]\nrevision = "1"\nrepresentation = "xdm-document"\n\n'
-        '[formulas.nested]\nrevision = "1"\ninput = "format/data@1"\noutput = "format/data@1"\n\n'
+        '[formulas.nested]\nrevision = "1"\ninput = "format/data@1"\n'
+        'output = "format/data@1"\nresources = { data = "resource/extension-data@1" }\n\n'
         "[formulas.f]\n",
     )
     text += f"""
@@ -253,8 +254,8 @@ media_type = "text/plain"
 [requirements.extension-data]
 revision = "1"
 layer = "data"
-kind = "resource"
-requires = {{ resource = "{DATA}" }}
+kind = "bundle"
+requires = {{ formula = "formula/nested@1" }}
 setup = {{ summary = "Fetch the extension reference data." }}
 
 [formats.converted]

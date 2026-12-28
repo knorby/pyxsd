@@ -1305,13 +1305,6 @@ distribution = "demo-tools"
 entry_point = "demo:provider"
 capabilities = ["convert"]
 
-[requirements.pack-archive]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = {{ resource = "resource/pack-archive@1" }}
-setup = {{ summary = "Fetch the pinned archive." }}
-
 [transforms.pack-step]
 revision = "1"
 input = "format/pack-in@1"
@@ -1323,7 +1316,7 @@ capability = "convert"
 revision = "1"
 input = "format/pack-in@1"
 output = "format/pack-out@1"
-requirements = ["requirement/pack-archive@1"]
+resources = {{ archive = "resource/pack-archive@1" }}
 """
     ).encode()
 

@@ -123,6 +123,7 @@ __all__ = [
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "SetupResource",
     "SetupRoute",
     "SetupRouteStep",
     "TransformMode",
@@ -209,6 +210,7 @@ if TYPE_CHECKING:
         SetupMode,
         SetupProvider,
         SetupReport,
+        SetupResource,
         SetupRoute,
         SetupRouteStep,
     )
@@ -313,6 +315,7 @@ def __getattr__(name: str) -> Any:
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupResource",
         "SetupRoute",
         "SetupRouteStep",
     ):

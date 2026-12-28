@@ -219,6 +219,7 @@ media_type = "text/html"
 revision = "1"
 language = "xsd"
 resource = "resource/zip-schema@1"
+closure = ["resource/zip-schema@1", "resource/profile-xsd@1"]
 
 [profiles.bundle-profile]
 revision = "1"
@@ -263,13 +264,6 @@ provider = "provider/demo@1"
 capability = "render"
 guarantees = ["keeps-layout"]
 
-[requirements.bundle-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = {{ resource = "resource/profile-xsd@1" }}
-setup = {{ summary = "Import the bundle or fetch the profile schema." }}
-
 [requirements.direct-python]
 revision = "1"
 layer = "python"
@@ -284,7 +278,6 @@ output = "format/foo@1"
 profile = "profile/bundle-profile@1"
 required_bindings = ["bar"]
 guarantees = ["keeps-values"]
-requirements = ["requirement/bundle-data@1"]
 
 [formulas.bundle-formula.resources]
 stylesheet = "resource/shared-a@1"

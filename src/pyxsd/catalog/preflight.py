@@ -27,9 +27,9 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.catalog.formulas import (
-    _extension_dependencies,
     _extension_requirements,
     _formula_extensions,
+    _formula_resources,
     _named_resources,
     _profile,
     _profile_resources,
@@ -74,6 +74,7 @@ __all__ = [
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "SetupResource",
     "SetupRoute",
     "SetupRouteStep",
     "SetupState",
@@ -227,6 +228,34 @@ class SetupProvider:
 
 
 @dataclass(frozen=True, slots=True)
+class SetupResource:
+    """One content resource of the selection's closure and its setup state.
+
+    ``resource_id`` is the canonical resource ID. ``state`` is ``declared``
+    by :meth:`FormulaPreflight.describe`; a check reports the outcome of the
+    offline verified store: ``available``, ``missing``, ``incompatible``, or
+    ``unverified``. ``evidence`` is empty or the verification detail, such as
+    the verified source or the failure. ``instructions`` are display-only
+    fetch or authorization guidance for a resource that is not available;
+    they are copied into a tuple and never evaluated.
+
+    :raises TypeError: A field has an invalid type or value.
+    """
+
+    resource_id: str
+    state: SetupState
+    evidence: str = ""
+    instructions: tuple[SetupInstruction, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_text(resource_id=self.resource_id, evidence=self.evidence)
+        _validate_choice("state", self.state, _SETUP_STATES)
+        object.__setattr__(
+            self, "instructions", _items(self.instructions, SetupInstruction, "instructions")
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SetupMode:
     """One declared transform mode and the requirement IDs it depends on.
 
@@ -276,9 +305,11 @@ class SetupRoute:
     output format. ``state`` is ``ineligible`` when the route's declared
     structure cannot satisfy the formula whatever the local setup; that
     verdict takes precedence over ``available`` and ``blocked`` and is
-    reported by :meth:`FormulaPreflight.describe` as well. Instructions are
-    display-only: structural remediation for an ineligible route, and setup
-    remediation for a blocked one.
+    reported by :meth:`FormulaPreflight.describe` as well. ``resource_ids``
+    is the exact content closure of the route: the formula's resources and
+    those of its steps, each canonical ID once in sorted order. Instructions
+    are display-only: structural remediation for an ineligible route, and
+    setup remediation for a blocked one.
 
     :raises TypeError: A field has an invalid type or value.
     """
@@ -288,6 +319,7 @@ class SetupRoute:
     steps: tuple[SetupRouteStep, ...]
     intermediate_formats: tuple[str, ...] = ()
     instructions: tuple[SetupInstruction, ...] = ()
+    resource_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_text(id=self.id)
@@ -300,6 +332,10 @@ class SetupRoute:
         object.__setattr__(
             self, "instructions", _items(self.instructions, SetupInstruction, "instructions")
         )
+        ids = _items(self.resource_ids, str, "resource_ids")
+        for identity in ids:
+            _validate_text(resource_id=identity)
+        object.__setattr__(self, "resource_ids", ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,8 +344,13 @@ class SetupReport:
 
     Candidates sort by transform ID, transport, and requirement ID.
     Modes sort by transform ID and transport. Routes sort by route ID.
+    Resources sort by resource ID and list each one once; every route's
+    ``resource_ids`` names reported resources, so a resource shared by
+    several routes still appears once with one state.
 
     :raises TypeError: A field has an invalid type or value.
+    :raises ValueError: A resource ID repeats or a route names a resource the
+        report does not list.
     """
 
     formula: str
@@ -319,6 +360,7 @@ class SetupReport:
     providers: tuple[SetupProvider, ...]
     modes: tuple[SetupMode, ...]
     routes: tuple[SetupRoute, ...] = ()
+    resources: tuple[SetupResource, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_text(formula=self.formula, platform=self.platform)
@@ -327,6 +369,7 @@ class SetupReport:
         providers = _items(self.providers, SetupProvider, "providers")
         modes = _items(self.modes, SetupMode, "modes")
         routes = _items(self.routes, SetupRoute, "routes")
+        resources = _items(self.resources, SetupResource, "resources")
         object.__setattr__(self, "candidates", tuple(sorted(candidates, key=_candidate_sort_key)))
         object.__setattr__(
             self, "providers", tuple(sorted(providers, key=lambda item: item.provider_id))
@@ -337,6 +380,17 @@ class SetupReport:
             tuple(sorted(modes, key=lambda item: (item.transform_id, item.transport))),
         )
         object.__setattr__(self, "routes", tuple(sorted(routes, key=lambda item: item.id)))
+        object.__setattr__(
+            self, "resources", tuple(sorted(resources, key=lambda item: item.resource_id))
+        )
+        known = {item.resource_id for item in resources}
+        if len(known) != len(resources):
+            raise ValueError("resources must not repeat a resource_id")
+        unreported = sorted(
+            {identity for route in routes for identity in route.resource_ids} - known
+        )
+        if unreported:
+            raise ValueError(f"route resource_ids must name reported resources: {unreported[0]}")
 
 
 def _candidate_sort_key(item: SetupCandidate) -> tuple[str, str, str]:
@@ -437,6 +491,14 @@ def _remediation_instructions(remediation: Remediation | None) -> tuple[SetupIns
     )
 
 
+def _resource_remediation(record: ResourceRecord, detail: str) -> str:
+    """Return the display-only guidance for a resource that is not available."""
+    return (
+        f"resource {record.id}: {detail}. Authorize the pinned resource under this "
+        f"policy or fetch it explicitly with 'pyxsd catalog fetch {record.id}'."
+    )
+
+
 _TransportRuntime = tuple["ProviderProbe", "ProviderContext", "ExecutableProviderAdapter | None"]
 
 
@@ -528,12 +590,12 @@ class FormulaPreflight:
         """Return formula and discovered-route setup as declared.
 
         This reads no resource, resolves no executable, and runs no probe.
-        Discovered routes, transforms, modes, and providers are reported in
-        their ``declared`` state. A route whose declared structure cannot
-        satisfy the formula is already ``ineligible`` with its structural
-        remediation, because that verdict needs no local check. Formula
-        reference and definition errors propagate from
-        :func:`~pyxsd.catalog.resolve_formula`.
+        Discovered routes, transforms, modes, providers, and the resources of
+        the closure are reported in their ``declared`` state. A route whose
+        declared structure cannot satisfy the formula is already
+        ``ineligible`` with its structural remediation, because that verdict
+        needs no local check. Formula reference and definition errors
+        propagate from :func:`~pyxsd.catalog.resolve_formula`.
 
         :raises TypeError: ``transport`` is not a string or ``trusted`` is not a bool.
         :raises ValueError: ``transport`` is not a declared transport.
@@ -559,8 +621,10 @@ class FormulaPreflight:
         ``extension_policy`` selects the extension requirements to assess
         along with the formula requirements. Every discovered route and every
         declared transform mode reports availability with display-only setup
-        guidance. A structurally ineligible route reports ``ineligible`` with
-        its structural remediation instead of setup guidance. No fetch,
+        guidance, and every content resource of the closure is verified once
+        through the offline store and reported with fetch guidance when it is
+        not available. A structurally ineligible route reports ``ineligible``
+        with its structural remediation instead of setup guidance. No fetch,
         installation, supplier, or provider transform runs; only the declared
         bounded provider probe and executable version probe may run.
 
@@ -589,12 +653,13 @@ class FormulaPreflight:
         transport selection, requirement checks, resource checks, provider
         probes, and trusted-local restrictions used by route planning. The
         returned :class:`SetupReport` is validated and carries all mode
-        requirement candidates, all modes, provider setup evidence, and one
-        route whose steps name the selected transport per transform. A
-        nonempty ``remediation`` or any blocking check marks the route
-        ``blocked`` and preserves the display-only guidance. The report's
-        ``formula`` field carries ``route_id`` when supplied, or a synthetic
-        transform-chain identity otherwise.
+        requirement candidates, all modes, provider setup evidence, the
+        resources the chain's transforms declare, and one route whose steps
+        name the selected transport per transform and whose ``resource_ids``
+        name that resource closure. A nonempty ``remediation`` or any blocking
+        check marks the route ``blocked`` and preserves the display-only
+        guidance. The report's ``formula`` field carries ``route_id`` when
+        supplied, or a synthetic transform-chain identity otherwise.
 
         :raises TypeError: An argument has an unsupported type.
         :raises ValueError: The transform chain is empty.
@@ -687,15 +752,18 @@ class FormulaPreflight:
             )
             candidates.append(candidate)
             candidate_by_key[key] = candidate
-        transform_resource_issues: dict[str, tuple[SetupInstruction, ...]] = {}
+        # The chain's resource closure is verified once through the same
+        # authorized offline inspection that route planning uses.
+        chain_resources: dict[CatalogId, ResourceRecord] = {}
         for record in records:
-            transform_id = str(record.id)
-            resources = tuple(_transform_resources(self._catalog, record, {}).values())
-            failures = inspection.resources(resources)
-            if failures:
-                transform_resource_issues[transform_id] = tuple(
-                    SetupInstruction(None, failure.summary) for failure in failures
-                )
+            for resource in _transform_resources(self._catalog, record, {}).values():
+                chain_resources.setdefault(resource.id, resource)
+        resource_entries = {
+            str(identity): self._setup_resource(resource, inspection.preflight._resource(resource))
+            for identity, resource in sorted(chain_resources.items(), key=lambda item: str(item[0]))
+        }
+        resources = tuple(resource_entries.values())
+        resource_ids = tuple(resource_entries)
         modes: list[SetupMode] = []
         mode_states: dict[tuple[str, str], Literal["available", "blocked"]] = {}
         mode_instructions: dict[tuple[str, str], tuple[SetupInstruction, ...]] = {}
@@ -755,7 +823,9 @@ class FormulaPreflight:
         steps: list[SetupRouteStep] = []
         formats: list[str] = []
         route_issues: list[SetupInstruction] = []
-        route_blocked = bool(remediation_items)
+        route_blocked = bool(remediation_items) or any(
+            entry.state != "available" for entry in resources
+        )
         for index, record in enumerate(records):
             transform_id = str(record.id)
             selected = selected_transports[transform_id]
@@ -769,10 +839,6 @@ class FormulaPreflight:
                 route_blocked = True
             if transport_failures[transform_id]:
                 route_blocked = True
-            resource_issues = transform_resource_issues.get(transform_id)
-            if resource_issues:
-                route_blocked = True
-                route_issues.extend(resource_issues)
             if index == 0:
                 input_record = cast(FormatRecord, _target(self._catalog, record.input))
                 formats.append(str(input_record.id))
@@ -783,7 +849,8 @@ class FormulaPreflight:
                 transform_id = str(record.id)
                 for mode in record.modes:
                     route_issues.extend(mode_instructions[(transform_id, mode.transport)])
-                route_issues.extend(transform_resource_issues.get(transform_id, ()))
+            for entry in resources:
+                route_issues.extend(entry.instructions)
             for evidence in ordered_probes:
                 route_issues.extend(evidence.report.instructions)
             route_issues.extend(SetupInstruction(None, item.summary) for item in remediation_items)
@@ -803,6 +870,7 @@ class FormulaPreflight:
             tuple(steps),
             tuple(formats),
             tuple(dict.fromkeys(route_issues)),
+            resource_ids,
         )
         return SetupReport(
             identity,
@@ -812,6 +880,7 @@ class FormulaPreflight:
             tuple(evidence.report for evidence in ordered_probes),
             tuple(modes),
             (route,),
+            resources,
         )
 
     def check_route_steps(
@@ -927,12 +996,39 @@ class FormulaPreflight:
         else:
             transforms = all_transforms
             scoped_modes = {key: transform.modes for key, transform in transforms.items()}
+        # One resource closure feeds the report and every route: what the
+        # formula needs whatever the route, plus what each step's transform
+        # declares. Nothing is read here; a check verifies each resource once.
+        extensions = _formula_extensions(catalog, resolved, extension_policy)
+        shared = _formula_resources(catalog, resolved, extensions)
+        step_resources = {
+            str(transform.id): _transform_resources(catalog, transform, {})
+            for transform in transforms.values()
+        }
+        closures = {
+            route.id: tuple(
+                sorted(
+                    {
+                        *shared,
+                        *(
+                            resource.id
+                            for step in route.steps
+                            for resource in step_resources[str(step.transform_id)].values()
+                        ),
+                    },
+                    key=str,
+                )
+            )
+            for route in discovered
+        }
+        closure_resources = dict(shared)
+        for declared in step_resources.values():
+            closure_resources.update((record.id, record) for record in declared.values())
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         for ref in formula.requirements:
             record = _requirement(catalog, ref)
             key = _CandidateKey(None, None, str(record.id), formula.id)
             declarations[key] = resolved.requirements[key.requirement]
-        extensions = _formula_extensions(catalog, resolved, extension_policy)
         for record in _extension_requirements(catalog, extensions):
             key = _CandidateKey(None, None, str(record.id), formula.id)
             declarations[key] = record
@@ -964,8 +1060,7 @@ class FormulaPreflight:
         ordered_keys = sorted(declarations, key=_CandidateKey.sort_key)
         outcomes: dict[_CandidateKey, _Outcome] = {}
         extra_instructions: dict[_CandidateKey, tuple[SetupInstruction, ...]] = {}
-        shared_resource_issues: tuple[SetupInstruction, ...] = ()
-        transform_resource_issues: dict[str, tuple[SetupInstruction, ...]] = {}
+        resource_outcomes: dict[CatalogId, _Outcome] = {}
         if not describe:
             from pyxsd.pipeline._formula_setup import _EXECUTABLE_NAME, _TRUSTED_REQUIREMENTS
 
@@ -987,35 +1082,24 @@ class FormulaPreflight:
                     elif not trusted and record.kind in _TRUSTED_REQUIREMENTS:
                         resolved_outcome = ("unverified", "requires trusted-local execution")
                     else:
-                        resolved_outcome = self._check_local(record, formula.id)
+                        # A bundle requirement verifies its members through the
+                        # same outcomes the resource closure reports.
+                        resolved_outcome = self._check_local(record, formula.id, resource_outcomes)
                     local[record_identity] = resolved_outcome
                     outcome = resolved_outcome
                 merged, instructions = self._merge_provider(record, outcome, ordered_probes)
                 outcomes[key] = merged
                 extra_instructions[key] = instructions
-            resource_outcomes: dict[CatalogId, _Outcome] = {}
-            shared_resources: dict[CatalogId, ResourceRecord] = {
-                record.id: record for record in resolved.resources.values()
-            }
-            if resolved.profile is not None:
-                for resource in _profile_resources(catalog, resolved.profile):
-                    shared_resources[resource.id] = resource
-            for dependency in _extension_dependencies(catalog, extensions):
-                if isinstance(dependency, ResourceRecord):
-                    shared_resources[dependency.id] = dependency
-            shared_resource_issues = self._resource_issues(
-                shared_resources.values(), resource_outcomes
+            for identity in sorted(closure_resources, key=str):
+                if identity not in resource_outcomes:
+                    resource_outcomes[identity] = self._resource(closure_resources[identity])
+        resource_entries = {
+            str(identity): self._setup_resource(
+                record, None if describe else resource_outcomes[identity]
             )
-            for transform in transforms.values():
-                transform_id = str(transform.id)
-                own_resources = (
-                    record
-                    for record in _transform_resources(catalog, transform, {}).values()
-                    if record.id not in shared_resources
-                )
-                resource_issues = self._resource_issues(own_resources, resource_outcomes)
-                if resource_issues:
-                    transform_resource_issues[transform_id] = resource_issues
+            for identity, record in closure_resources.items()
+        }
+        resources = tuple(resource_entries[identity] for identity in sorted(resource_entries))
         candidates = tuple(
             self._candidate(
                 key,
@@ -1080,8 +1164,8 @@ class FormulaPreflight:
             mode_instructions=mode_instructions,
             provider_evidence=provider_evidence,
             transforms=transforms,
-            shared_resource_issues=shared_resource_issues,
-            transform_resource_issues=transform_resource_issues,
+            resource_entries=resource_entries,
+            closures=closures,
         )
         profile = resolved.profile
         return SetupReport(
@@ -1092,30 +1176,20 @@ class FormulaPreflight:
             tuple(providers),
             tuple(modes),
             routes,
+            resources,
         )
 
-    def _resource_issues(
-        self,
-        records: Iterable[ResourceRecord],
-        outcomes: dict[CatalogId, _Outcome],
-    ) -> tuple[SetupInstruction, ...]:
-        issues: list[SetupInstruction] = []
-        for record in sorted(records, key=lambda item: str(item.id)):
-            outcome = outcomes.get(record.id)
-            if outcome is None:
-                outcome = self._resource(record)
-                outcomes[record.id] = outcome
-            state, detail = outcome
-            if state != "available":
-                issues.append(
-                    SetupInstruction(
-                        None,
-                        f"resource {record.id}: {detail}. Authorize the pinned "
-                        "resource under this policy or fetch it explicitly with "
-                        f"'pyxsd catalog fetch {record.id}'.",
-                    )
-                )
-        return tuple(issues)
+    def _setup_resource(self, record: ResourceRecord, outcome: _Outcome | None) -> SetupResource:
+        """Project one verified resource outcome, or its declared state."""
+        if outcome is None:
+            return SetupResource(str(record.id), "declared")
+        state, detail = outcome
+        instructions = (
+            ()
+            if state == "available"
+            else (SetupInstruction(None, _resource_remediation(record, detail)),)
+        )
+        return SetupResource(str(record.id), state, detail, instructions)
 
     def _discover(
         self, resolved: ResolvedFormula, *, extension_policy: _PolicyInput
@@ -1322,8 +1396,8 @@ class FormulaPreflight:
         mode_instructions: Mapping[tuple[str, str], tuple[SetupInstruction, ...]],
         provider_evidence: Mapping[CatalogId, _ProviderEvidence],
         transforms: Mapping[str, TransformRecord],
-        shared_resource_issues: tuple[SetupInstruction, ...],
-        transform_resource_issues: Mapping[str, tuple[SetupInstruction, ...]],
+        resource_entries: Mapping[str, SetupResource],
+        closures: Mapping[str, tuple[CatalogId, ...]],
     ) -> tuple[SetupRoute, ...]:
         shared_available = all(
             candidate.state in ("available", "declared")
@@ -1334,6 +1408,16 @@ class FormulaPreflight:
         for route in discovered:
             steps: list[SetupRouteStep] = []
             issues: list[SetupInstruction] = []
+            resource_ids = tuple(str(identity) for identity in closures[route.id])
+            resource_available = True
+            if not describe:
+                # A resource the formula or any step of this route reaches
+                # names itself once, with the same evidence the report lists.
+                for identity in resource_ids:
+                    entry = resource_entries[identity]
+                    if entry.state != "available":
+                        resource_available = False
+                        issues.extend(entry.instructions)
             step_available = True
             selected_transports: list[tuple[TransformRecord, str, tuple[str, ...]]] = []
             for index, step in enumerate(route.steps):
@@ -1363,10 +1447,6 @@ class FormulaPreflight:
                 requirement_ids = _requirement_ids(self._catalog, mode.requirements)
                 selected_transports.append((transform, selected_transport, requirement_ids))
             for transform, step_transport, requirement_ids in selected_transports:
-                step_resource_issues = transform_resource_issues.get(str(transform.id), ())
-                if step_resource_issues:
-                    step_available = False
-                    issues.extend(step_resource_issues)
                 mode_state = mode_states.get((str(transform.id), step_transport), "declared")
                 if not describe and mode_state != "available":
                     step_available = False
@@ -1393,21 +1473,23 @@ class FormulaPreflight:
                 # is offered for it.
                 routes.append(
                     SetupRoute(
-                        route.id, "ineligible", tuple(steps), _route_formats(route), structural
+                        route.id,
+                        "ineligible",
+                        tuple(steps),
+                        _route_formats(route),
+                        structural,
+                        resource_ids,
                     )
                 )
                 continue
             # Discovery plans in declared-only mode, so an eligible route's
             # own remediation is empty here; its local verdict comes from the
-            # mode, requirement, and resource checks below.
+            # resource, mode, requirement, and provider checks above.
             if not describe:
-                issues.extend(shared_resource_issues)
                 for candidate in candidates:
                     if candidate.transform_id is None and candidate.state != "available":
                         issues.extend(candidate.instructions)
-            available = describe or (
-                shared_available and step_available and not shared_resource_issues
-            )
+            available = shared_available and step_available and resource_available
             routes.append(
                 SetupRoute(
                     route.id,
@@ -1415,6 +1497,7 @@ class FormulaPreflight:
                     tuple(steps),
                     _route_formats(route),
                     () if describe else tuple(dict.fromkeys(issues)),
+                    resource_ids,
                 )
             )
         return tuple(routes)
@@ -1451,9 +1534,6 @@ class FormulaPreflight:
                     SetupInstruction(None, "pyxsd catalog import <bundle.tar.zst>"),
                 )
             )
-        elif record.kind == "resource":
-            target = _target_record(self._catalog, record)
-            instructions.append(SetupInstruction(None, f"pyxsd catalog fetch {target.id}"))
         elif record.kind == "service":
             instructions.append(
                 SetupInstruction(
@@ -1530,11 +1610,16 @@ class FormulaPreflight:
             snapshots,
         )
 
-    def _check_local(self, record: RequirementRecord, formula: CatalogId) -> _Outcome:
+    def _check_local(
+        self,
+        record: RequirementRecord,
+        formula: CatalogId,
+        outcomes: dict[CatalogId, _Outcome] | None = None,
+    ) -> _Outcome:
         if record.layer == "python":
             return _python_metadata(record)
         if record.layer == "data":
-            return self._data(record, formula)
+            return self._data(record, formula, outcomes)
         requires = cast(Mapping[str, str], record.requires)
         if record.kind == "executable":
             return self._executable(requires["executable"], requires.get("version"))
@@ -1587,26 +1672,38 @@ class FormulaPreflight:
         observed = match[0]
         return _version_status(observed, required, f"{path} ({observed})")
 
-    def _data(self, requirement: RequirementRecord, owner: CatalogId) -> _Outcome:
-        catalog = self._catalog
-        target = _target_record(catalog, requirement)
-        if isinstance(target, ResourceRecord):
-            return self._resource(target)
-        formula = cast(FormulaRecord, target)
+    def _data(
+        self,
+        requirement: RequirementRecord,
+        owner: CatalogId,
+        outcomes: dict[CatalogId, _Outcome] | None = None,
+    ) -> _Outcome:
+        """Check a bundle requirement's codec and member resources.
+
+        ``outcomes`` caches member verification so a report verifies each
+        member once and the bundle candidate and the resource entry agree.
+        """
+        formula = cast(FormulaRecord, _target_record(self._catalog, requirement))
         if formula.id == owner:
             return "unverified", f"bundle cycle: {formula.id} -> {formula.id}"
         codec_available, codec_evidence = _bundle_codec_status()
         if not codec_available:
             return "missing", codec_evidence
-        resources = {record.id: record for record in _named_resources(catalog, formula).values()}
-        profile = _profile(catalog, formula)
+        resources = {
+            record.id: record for record in _named_resources(self._catalog, formula).values()
+        }
+        profile = _profile(self._catalog, formula)
         if profile is not None:
-            for resource in _profile_resources(catalog, profile):
+            for resource in _profile_resources(self._catalog, profile):
                 resources[resource.id] = resource
+        verified = {} if outcomes is None else outcomes
         state: SetupState = "available"
         evidence = [f"bundle codec {codec_evidence}"]
         for identity in sorted(resources, key=str):
-            item_state, detail = self._resource(resources[identity])
+            outcome = verified.get(identity)
+            if outcome is None:
+                outcome = verified[identity] = self._resource(resources[identity])
+            item_state, detail = outcome
             state = max(state, item_state, key=_SEVERITY.__getitem__)
             evidence.append(f"{identity}: {item_state} ({detail})")
         return state, "; ".join(evidence)

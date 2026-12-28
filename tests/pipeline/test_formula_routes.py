@@ -57,7 +57,6 @@ VIA_BAR_HTML = ref("transform", "bar-to-html")
 VIA_HTML_FOO = ref("transform", "html-to-foo")
 DIRECT_CLI = ref("requirement", "cli-enabled")
 ALTERNATE_ON = ref("requirement", "alternate-enabled")
-BAR_DATA = ref("requirement", "bar-data")
 ENABLE_CLI = "PYXSD_TEST_FORMULA_CLI"
 ENABLE_ALT = "PYXSD_TEST_FORMULA_ALT"
 XML = '<bar xmlns="urn:demo:bar"><id>one</id><value>2</value></bar>'
@@ -200,17 +199,9 @@ output = "format/foo@1"
 profile = "profile/bar-profile@1"
 required_bindings = ["bar"]
 guarantees = ["keeps-bar-ids", "keeps-values"]
-requirements = ["requirement/bar-data@1"]
 
 [formulas.bar-to-foo.resources]
 stylesheet = "resource/stylesheet@1"
-
-[requirements.bar-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = {{ resource = "resource/bar-xsd@1" }}
-setup = {{ summary = "Fetch the pinned bar schema." }}
 
 [requirements.cli-enabled]
 revision = "1"
@@ -488,8 +479,10 @@ def test_ineligible_routes_skip_local_readiness_without_hiding_invalid_records(
     tmp_path, monkeypatch
 ):
     missing_binding = preservation_manifest(normalizing="bar-to-foo-direct").replace(
-        'required_bindings = ["bar"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements',
-        'required_bindings = ["bar", "invoice"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements',
+        'required_bindings = ["bar"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\n'
+        "\n[formulas.bar-to-foo.resources]",
+        'required_bindings = ["bar", "invoice"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\n'
+        "\n[formulas.bar-to-foo.resources]",
     )
     scene = build_scene(tmp_path, monkeypatch, manifest=missing_binding)
     scene.converter.available = False
@@ -808,8 +801,9 @@ def test_formula_constraints_require_profile_bindings_and_guarantees(scene, tmp_
     assert result.available == ()
     assert any("invoice" in item.summary for route in result.blocked for item in route.remediation)
     missing_guarantee = CATALOG.replace(
-        'guarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements = ["requirement/bar-data@1"]',
-        'guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]\nrequirements = ["requirement/bar-data@1"]',
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\n\n[formulas.bar-to-foo.resources]',
+        'guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]\n\n'
+        "[formulas.bar-to-foo.resources]",
     )
     scene = build_scene(tmp_path, monkeypatch, manifest=missing_guarantee)
     result = routes(scene, formula=FORMULA)
@@ -1026,8 +1020,10 @@ def test_formula_shared_requirement_and_resource_failures_block_visibility(
     scene, tmp_path, monkeypatch
 ):
     manifest = CATALOG.replace(
-        'requirements = ["requirement/bar-data@1"]',
-        'requirements = ["requirement/bar-data@1", "requirement/alternate-enabled@1"]',
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\n\n[formulas.bar-to-foo.resources]',
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\n'
+        'requirements = ["requirement/alternate-enabled@1"]\n\n'
+        "[formulas.bar-to-foo.resources]",
     )
     scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
     result = routes(scene, formula=FORMULA)
@@ -1222,7 +1218,7 @@ def test_runtime_resource_recheck_blocks_before_conversion(scene, tmp_path):
 
 
 def test_profile_schema_resource_is_checked_for_formula_routes(tmp_path, monkeypatch):
-    manifest = CATALOG.replace('requirements = ["requirement/bar-data@1"]', "")
+    manifest = CATALOG
     scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
     result = routes(scene, formula=FORMULA)
     assert ("bar-to-foo-direct",) in chains(result)
@@ -1970,8 +1966,10 @@ def test_ordinary_resource_availability_is_checked_without_reading(scene, tmp_pa
 
 def test_formula_planning_checks_runtime_shared_requirements_and_metadata(tmp_path, monkeypatch):
     manifest = CATALOG.replace(
-        'requirements = ["requirement/bar-data@1"]',
-        'requirements = ["requirement/bar-data@1", "requirement/alternate-enabled@1"]',
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\n\n[formulas.bar-to-foo.resources]',
+        'guarantees = ["keeps-bar-ids", "keeps-values"]\n'
+        'requirements = ["requirement/alternate-enabled@1"]\n\n'
+        "[formulas.bar-to-foo.resources]",
     )
     scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
     result = routes(scene, formula=FORMULA)

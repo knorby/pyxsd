@@ -612,7 +612,7 @@ def test_mcp_replay_rejects_changed_package_asset(tmp_path, monkeypatch):
     anyio.run(scenario)
 
 
-def test_known_mode_resource_block_prevents_trusted_handoff(tmp_path):
+def test_known_transform_resource_block_prevents_trusted_handoff(tmp_path):
     files = formula_files()
     files["catalog.toml"] = (
         files["catalog.toml"]
@@ -626,9 +626,7 @@ def test_known_mode_resource_block_prevents_trusted_handoff(tmp_path):
             """modes = [
   { transport = "in-process", requirements = ["requirement/alternate-enabled@1"] },
 ]""",
-            """modes = [
-  { transport = "in-process", requirements = ["requirement/missing-file@1"] },
-]""",
+            'resources = { missing = "resource/missing@1" }',
         )
         + """
 [providers.builtin]
@@ -643,13 +641,6 @@ revision = "1"
 path = "missing.txt"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 media_type = "text/plain"
-
-[requirements.missing-file]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = { resource = "resource/missing@1" }
-setup = { summary = "Supply the missing mode input." }
 """
     )
     profile = "catalog:demo/profile/bar-profile@1"
@@ -684,8 +675,19 @@ setup = { summary = "Supply the missing mode input." }
             assert not trusted.calls
             fault = payload["data"]["fault"]
             assert fault["code"] == "route-blocked"
-            assert "Supply the missing mode input." in fault["message"]
-            assert fault["details"]["setup"]["formula"] == FORMULA
+            assert "resource/missing@1" in fault["message"]
+            setup = fault["details"]["setup"]
+            assert setup["formula"] == FORMULA
+            resource = next(
+                item
+                for item in setup["resources"]
+                if item["resource_id"] == "catalog:demo/resource/missing@1"
+            )
+            assert resource["state"] == "missing"
+            assert any(
+                item["command"].endswith("pyxsd catalog fetch catalog:demo/resource/missing@1'.")
+                for item in resource["instructions"]
+            )
 
     anyio.run(scenario)
 

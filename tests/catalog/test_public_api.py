@@ -138,6 +138,7 @@ PUBLIC_EXPORTS = frozenset(
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupResource",
         "SetupRoute",
         "SetupRouteStep",
         "TransformMode",

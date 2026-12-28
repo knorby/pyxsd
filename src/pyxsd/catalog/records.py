@@ -182,11 +182,10 @@ _REFERENCE_FIELDS: Mapping[CatalogKind, tuple[_ReferenceField, ...]] = {
         _ReferenceField("resources", CatalogKind.RESOURCE, mapping=True),
         _ReferenceField("requirements", CatalogKind.REQUIREMENT, array=True),
     ),
-    # The two keys a requirement may reference agree with _REQUIRES below.
-    CatalogKind.REQUIREMENT: (
-        _ReferenceField("requires", CatalogKind.FORMULA, member="formula"),
-        _ReferenceField("requires", CatalogKind.RESOURCE, member="resource"),
-    ),
+    # The one key a requirement may reference agrees with _REQUIRES below.
+    # Content resources are named by formula, transform, and schema records,
+    # never wrapped in a requirement.
+    CatalogKind.REQUIREMENT: (_ReferenceField("requires", CatalogKind.FORMULA, member="formula"),),
 }
 
 
@@ -1767,17 +1766,17 @@ class FormulaRecord(_Record):
         object.__setattr__(self, "preserves", _text_array(self.preserves, "preserves"))
 
 
-# Requirement layer -> the kinds it admits.
+# Requirement layer -> the kinds it admits. Content resources are declared by
+# formula, transform, and schema records; the data layer only composes formulas.
 _LAYERS: Mapping[str, tuple[str, ...]] = {
-    "data": ("bundle", "resource"),
+    "data": ("bundle",),
     "python": ("extra", "distribution", "runner"),
     "non-python": ("executable", "native-library", "service"),
 }
-# Requirement kind -> its required and optional ``requires`` keys. The two
-# reference keys agree with the requirement entries in _REFERENCE_FIELDS.
+# Requirement kind -> its required and optional ``requires`` keys. The one
+# reference key agrees with the requirement entry in _REFERENCE_FIELDS.
 _REQUIRES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "bundle": (("formula",), ()),
-    "resource": (("resource",), ()),
     "extra": (("distribution", "extra"), ()),
     "distribution": (("distribution",), ("version",)),
     "runner": (("distribution", "extra", "module", "protocol"), ()),
@@ -1786,6 +1785,11 @@ _REQUIRES: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "service": (("configuration_key",), ("scheme",)),
 }
 _REQUIRES_DEFAULTS: Mapping[str, Mapping[str, str]] = {"service": {"scheme": "http"}}
+# Guidance appended to the definition error for a requirement kind that the
+# version-1 grammar no longer admits.
+_REMOVED_KINDS: Mapping[str, str] = {
+    "resource": "; name content resources in a formula's or transform's resources",
+}
 _SETUP_TEXT = ("summary", "extra", "package", "project", "uvx")
 
 
@@ -1848,12 +1852,14 @@ class RequirementRecord(_Record):
 
     ``layer`` is ``data``, ``python``, or ``non-python``, and ``kind`` is one
     of the kinds that layer admits. ``requires`` holds exactly the keys of that
-    kind, each a nonblank string: a ``bundle`` names a formula, a ``resource``
-    names a resource, an ``extra`` a distribution and extra, a ``runner`` a
-    distribution, extra, module, and protocol, an ``executable`` an executable
-    and optional version, a ``native-library`` a library, and a ``service`` a
-    configuration key with the scheme ``http`` unless given. Reference strings
-    are checked relative to this namespace and kept as written. ``setup``
+    kind, each a nonblank string: a ``bundle`` names a formula whose content
+    composes the selection, an ``extra`` a distribution and extra, a
+    ``runner`` a distribution, extra, module, and protocol, an ``executable``
+    an executable and optional version, a ``native-library`` a library, and a
+    ``service`` a configuration key with the scheme ``http`` unless given.
+    Content resources are never requirements: a formula, transform, or schema
+    names them in its own ``resources`` or closure. Reference strings are
+    checked relative to this namespace and kept as written. ``setup``
     requires ``summary`` and accepts ``extra``, ``package``, ``project``,
     ``uvx``, and ``channels``; it is display data that nothing evaluates. No
     other key is accepted, so no requirement can carry a command or an
@@ -1898,7 +1904,8 @@ class RequirementRecord(_Record):
         kind = str.__str__(self.kind)
         if kind not in _LAYERS[layer]:
             raise CatalogDefinitionError(
-                f"kind must be one of {', '.join(_LAYERS[layer])} for the {layer} layer",
+                f"kind must be one of {', '.join(_LAYERS[layer])} for the {layer} layer"
+                + _REMOVED_KINDS.get(kind, ""),
                 path=("kind",),
             )
         object.__setattr__(self, "layer", layer)

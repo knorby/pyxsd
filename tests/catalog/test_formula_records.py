@@ -105,10 +105,7 @@ BAR_XSD = ref("resource", "bar-xsd")
 STYLESHEET = ref("resource", "stylesheet")
 A_TEMPLATE = ref("resource", "a-template")
 B_CONFIG = ref("resource", "b-config")
-BAR_DATA = ref("requirement", "bar-data")
-A_DATA = ref("requirement", "a-data")
 A_RUNNER = ref("requirement", "a-runner")
-B_DATA = ref("requirement", "b-data")
 B_ENGINE = ref("requirement", "b-engine")
 T_A2 = ref("transform", "a-html-to-foo")
 T_B = ref("transform", "b-bar-to-foo")
@@ -187,7 +184,7 @@ def changed(text, old, new):
 
 def with_transform(table):
     start = BASE.index("[transforms.bar-to-foo-direct]")
-    end = BASE.index("[requirements.bar-data]")
+    end = BASE.index("[requirements.direct-python]")
     return BASE[:start] + table + "\n" + BASE[end:]
 
 
@@ -196,9 +193,8 @@ def with_formula(table):
 
 
 def with_requirement(table):
-    start = BASE.index("[requirements.bar-data]")
-    end = BASE.index("[requirements.direct-python]")
-    return BASE[:start] + table + BASE[end:]
+    start = BASE.index("[requirements.direct-python]")
+    return BASE[:start] + table + "\n" + BASE[start:]
 
 
 def requirement(layer, kind, requires, setup='setup = { summary = "s" }'):
@@ -234,7 +230,6 @@ def test_v1_manifest_reads_every_record_table_with_shared_evidence():
         PROFILE,
         PROVIDER,
         DIRECT,
-        BAR_DATA,
         DIRECT_PYTHON,
         DIRECT_CLI,
         FORMULA,
@@ -663,9 +658,7 @@ FORMULA_ERRORS = [
         "required_bindings must be string",
     ),
     (
-        FORMULA_TABLE.replace(
-            'requirements = ["requirement/bar-data@1"]', 'requirements = ["format/foo@1"]'
-        ),
+        FORMULA_TABLE.replace("requirements = []", 'requirements = ["format/foo@1"]'),
         "/requirements/0",
         ("requirements", 0),
         "requirements must refer to a requirement record",
@@ -704,7 +697,7 @@ def test_formula_is_goals_and_constraints_only():
         resources={"stylesheet": "resource/stylesheet@1"},
         required_bindings=["bar"],
         guarantees=["keeps-bar-ids", "keeps-values"],
-        requirements=["requirement/bar-data@1"],
+        requirements=["requirement/direct-python@1"],
     )
     assert formula.input.kind is CatalogKind.FORMAT
     assert formula.output.kind is CatalogKind.FORMAT
@@ -768,7 +761,7 @@ REQUIREMENT_ERRORS = [
     (
         requirement("data", "executable", 'executable = "x"'),
         ("kind",),
-        "kind must be one of bundle, resource for the data layer",
+        "kind must be one of bundle for the data layer",
     ),
     (
         requirement("python", "bundle", 'formula = "formula/bar-to-foo@1"'),
@@ -791,16 +784,6 @@ REQUIREMENT_ERRORS = [
         "unknown requires field 'distribution' for kind bundle; expected keys: formula",
     ),
     (
-        requirement("data", "resource", 'formula = "formula/bar-to-foo@1"'),
-        ("requires", "formula"),
-        "unknown requires field 'formula' for kind resource; expected keys: resource",
-    ),
-    (
-        requirement("data", "resource", ""),
-        ("requires", "resource"),
-        "resource requirements must specify 'resource'",
-    ),
-    (
         requirement("python", "distribution", 'distribution = "demo-tools", name = "demo"'),
         ("requires", "name"),
         "unknown requires field 'name' for kind distribution; expected keys: distribution, version",
@@ -814,11 +797,6 @@ REQUIREMENT_ERRORS = [
         requirement("data", "bundle", 'formula = "resource/bar-xsd@1"'),
         ("requires", "formula"),
         "requires must refer to a formula record",
-    ),
-    (
-        requirement("data", "resource", 'resource = "format/foo@1"'),
-        ("requires", "resource"),
-        "requires must refer to a resource record",
     ),
     (
         requirement("python", "extra", 'distribution = "demo-tools", extra = " "'),
@@ -850,13 +828,13 @@ REQUIREMENT_ERRORS = [
         "channels",
     ),
     (
-        requirement("data", "resource", 'resource = "resource/bar-xsd@1"', setup="setup = {}"),
+        requirement("data", "bundle", 'formula = "formula/bar-to-foo@1"', setup="setup = {}"),
         ("setup", "summary"),
         "setup must specify 'summary'",
     ),
     (
         requirement(
-            "data", "resource", 'resource = "resource/bar-xsd@1"', setup='setup = { summary = " " }'
+            "data", "bundle", 'formula = "formula/bar-to-foo@1"', setup='setup = { summary = " " }'
         ),
         ("setup", "summary"),
         "setup.summary must be a nonblank string",
@@ -902,14 +880,14 @@ REQUIREMENT_ERRORS = [
         "channels name must be a nonblank string",
     ),
     (
-        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "resource"\n'
+        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "bundle"\n'
         'setup = { summary = "s" }\n',
         ("requires",),
         "'requires' is required",
     ),
     (
-        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "resource"\n'
-        'requires = { resource = "resource/bar-xsd@1" }\n',
+        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "bundle"\n'
+        'requires = { formula = "formula/bar-to-foo@1" }\n',
         ("setup",),
         "'setup' is required",
     ),
@@ -928,7 +906,6 @@ def test_requirement_record_errors_point_to_the_field(table, path, message):
 
 REQUIREMENT_KINDS = [
     ("bundle", "data", 'formula = "formula/bar-to-foo@1"', {"formula": "formula/bar-to-foo@1"}),
-    ("resource", "data", 'resource = "resource/bar-xsd@1"', {"resource": "resource/bar-xsd@1"}),
     (
         "extra",
         "python",
@@ -985,9 +962,13 @@ def test_every_requirement_kind_accepts_exactly_its_keys():
         assert record.setup == {"summary": "s"}
     schemes = [
         manifest.records[CatalogId.parse(ref("requirement", f"kind-{index}"))].requires["scheme"]
-        for index in (7, 8)
+        for index in (6, 7)
     ]
     assert schemes == ["http", "https"]
+    assert not any(
+        isinstance(record, RequirementRecord) and record.layer == "data" and record.kind != "bundle"
+        for record in manifest.records.values()
+    )
 
 
 @pytest.mark.parametrize(
@@ -1010,6 +991,31 @@ def test_requirement_rejects_runnable_and_endpoint_fields(requires):
     assert "expected keys: executable, version" in str(caught.value)
 
 
+def test_resource_requirements_leave_the_version_1_grammar():
+    obsolete = with_requirement(
+        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "resource"\n'
+        'requires = { resource = "resource/bar-xsd@1" }\nsetup = { summary = "Fetch it." }\n'
+    )
+    with pytest.raises(CatalogDefinitionError) as caught:
+        read(obsolete)
+    error = caught.value
+    assert error.pointer == "/requirements/bar-data/kind"
+    assert error.path == ("kind",)
+    assert "kind must be one of bundle for the data layer" in str(error)
+    assert "formula's or transform's resources" in str(error)
+    with pytest.raises(CatalogDefinitionError, match="kind must be one of bundle") as built:
+        RequirementRecord(
+            "demo",
+            "obsolete",
+            "1",
+            layer="data",
+            kind="resource",
+            requires={"resource": "resource/bar-xsd@1"},
+            setup={"summary": "Fetch it."},
+        )
+    assert built.value.path == ("kind",) and built.value.pointer is None
+
+
 @pytest.mark.parametrize(
     "make",
     [
@@ -1026,8 +1032,8 @@ def test_requirement_rejects_runnable_and_endpoint_fields(requires):
             "dup",
             "1",
             layer="data",
-            kind="resource",
-            requires=Repeated("resource", "resource/a@1", "resource/b@1"),
+            kind="bundle",
+            requires=Repeated("formula", "formula/a@1", "formula/b@1"),
             setup={"summary": "s"},
         ),
         lambda: RequirementRecord(
@@ -1035,8 +1041,8 @@ def test_requirement_rejects_runnable_and_endpoint_fields(requires):
             "dup",
             "1",
             layer="data",
-            kind="resource",
-            requires={"resource": "resource/a@1"},
+            kind="bundle",
+            requires={"formula": "formula/a@1"},
             setup=Repeated("summary", "s", "t"),
         ),
         lambda: RequirementRecord(
@@ -1044,8 +1050,8 @@ def test_requirement_rejects_runnable_and_endpoint_fields(requires):
             "dup",
             "1",
             layer="data",
-            kind="resource",
-            requires={"resource": "resource/a@1"},
+            kind="bundle",
+            requires={"formula": "formula/a@1"},
             setup={"summary": "s", "channels": Repeated("apt", "a", "b")},
         ),
         lambda: TransformRecord(
@@ -1082,8 +1088,8 @@ def test_named_mappings_reject_a_repeated_name(make):
             "x",
             "1",
             layer="data",
-            kind="resource",
-            requires={"resource": "resource/a@1"},
+            kind="bundle",
+            requires={"formula": "formula/a@1"},
             setup={"summary": ["x", object()]},
         ),
     ],
@@ -1105,8 +1111,7 @@ def test_formula_resolves_goal_profile_resources_and_requirements():
     assert resolved.profile is catalog.get(PROFILE)
     assert list(resolved.resources) == ["stylesheet"]
     assert resolved.resources["stylesheet"] is catalog.get(STYLESHEET)
-    assert list(resolved.requirements) == [BAR_DATA]
-    assert resolved.requirements[BAR_DATA] is catalog.get(BAR_DATA)
+    assert resolved.requirements == {}
     formula = resolved.formula
     assert (formula.input, formula.output, formula.profile) == (
         relative("format/bar-xml@1"),
@@ -1114,7 +1119,7 @@ def test_formula_resolves_goal_profile_resources_and_requirements():
         relative("profile/bar-profile@1"),
     )
     assert dict(formula.resources) == {"stylesheet": relative("resource/stylesheet@1")}
-    assert formula.requirements == (relative("requirement/bar-data@1"),)
+    assert formula.requirements == ()
     assert formula.required_bindings == ("bar",)
     assert formula.guarantees == ("keeps-bar-ids", "keeps-values")
     assert formula.input.kind is formula.output.kind is CatalogKind.FORMAT
@@ -1199,7 +1204,7 @@ def test_resolve_formula_does_not_probe_or_import_installed_providers(monkeypatc
     monkeypatch.setattr(builtins, "__import__", guarded_import)
     before = frozenset(name for name in sys.modules if name.startswith("pyxsd.providers"))
     resolved = resolve_formula(catalog, FORMULA)
-    assert list(resolved.requirements) == [BAR_DATA]
+    assert resolved.requirements == {}
     assert fired == []
     assert frozenset(name for name in sys.modules if name.startswith("pyxsd.providers")) == before
     assert PROVIDER not in {str(record.id) for record in resolved.requirements.values()}
@@ -1241,7 +1246,6 @@ actions = [
     assert B_CONFIG in {str(record.id) for record in closure.resources}
     assert T_B in record_ids
     assert str(catalog.get(B_ENGINE).id) in record_ids
-    assert str(catalog.get(B_DATA).id) in record_ids
     assert not hasattr(closure, "steps")
     public = formula_closure(resolved, catalog=catalog)
     assert public.records == closure.records
@@ -1265,40 +1269,56 @@ def test_formula_closure_catalog_argument_validation():
         formula_closure(resolved, catalog=object())
 
 
-def test_formula_and_requirement_manifest_records_cover_bundle_targets():
-    bundled = changed(
-        BASE,
-        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "resource"\n'
-        'requires = { resource = "resource/bar-xsd@1" }',
-        '[requirements.bar-data]\nrevision = "1"\nlayer = "data"\nkind = "bundle"\n'
-        'requires = { formula = "formula/bar-to-foo@1" }',
+def test_bundle_requirement_targets_resolve_and_join_the_closure():
+    bundled = (
+        BASE.replace("requirements = []", 'requirements = ["requirement/bundle@1"]')
+        + """
+[formulas.composed]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = { template = "resource/stylesheet@1" }
+
+[requirements.bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = { formula = "formula/composed@1" }
+setup = { summary = "Compose the foo data." }
+"""
     )
     catalog = build((source("base.toml"), bundled))
     resolved = resolve_formula(catalog, FORMULA)
-    assert list(resolved.requirements) == [BAR_DATA]
+    assert list(resolved.requirements) == [ref("requirement", "bundle")]
+    assert [str(record.id) for record in formula_closure(resolved).resources] == sorted(
+        [BAR_XSD, STYLESHEET]
+    )
     with pytest.raises(CatalogDefinitionError, match="is not defined"):
         build(
             (
                 source("base.toml"),
-                changed(
-                    bundled,
-                    'formula = "formula/bar-to-foo@1"',
-                    'formula = "formula/missing@1"',
-                ),
+                bundled.replace('formula = "formula/composed@1"', 'formula = "formula/missing@1"'),
             )
         )
 
 
-def test_formula_preflight_reports_formula_shared_requirements(tmp_path):
+def test_formula_preflight_reports_setup_and_the_resource_closure(tmp_path):
     catalog = fixture_catalog()
     store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
     preflight = FormulaPreflight(catalog, store, platform="linux", environment={}, search_paths=())
     described = preflight.describe(FORMULA)
     assert described.formula == FORMULA
     assert described.profile == PROFILE
-    assert described.candidates[0].requirement_id == BAR_DATA
-    assert described.candidates[0].transform_id is None
+    assert described.candidates[0].requirement_id == A_RUNNER
+    assert described.candidates[0].transform_id is not None
     assert all(candidate.state == "declared" for candidate in described.candidates)
+    assert [item.resource_id for item in described.resources] == [
+        A_TEMPLATE,
+        B_CONFIG,
+        BAR_XSD,
+        STYLESHEET,
+    ]
+    assert all(item.state == "declared" for item in described.resources)
     assert [(mode.transform_id, mode.transport) for mode in described.modes] == [
         (ref("transform", "a-bar-to-html"), "in-process"),
         (ref("transform", "a-html-to-foo"), "runner"),
@@ -1309,10 +1329,13 @@ def test_formula_preflight_reports_formula_shared_requirements(tmp_path):
     assert [provider.state for provider in described.providers] == ["declared"]
     assert len(described.routes) == 3
     checked = preflight.check(FORMULA)
-    assert checked.candidates[0].requirement_id == BAR_DATA
+    assert checked.candidates[0].requirement_id == A_RUNNER
     assert checked.candidates[0].state in {"available", "missing", "incompatible", "unverified"}
     assert [provider.provider_id for provider in checked.providers] == [PROVIDER]
     assert len(checked.routes) == 3
+    assert [item.resource_id for item in checked.resources] == [
+        item.resource_id for item in described.resources
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1471,7 +1494,6 @@ def test_a_package_source_may_supply_a_formula_and_transform(tmp_path, monkeypat
         T_B,
         FORMULA,
         PROFILE,
-        BAR_DATA,
     }
 
 

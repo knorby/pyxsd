@@ -10,12 +10,15 @@ import shutil
 import subprocess
 from dataclasses import FrozenInstanceError
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tests.catalog.test_formula_records import (
+    A_TEMPLATE,
+    B_CONFIG,
     BAR,
-    BAR_DATA,
+    BAR_XSD,
     BASE,
     DIRECT,
     DIRECT_PYTHON,
@@ -25,6 +28,7 @@ from tests.catalog.test_formula_records import (
     FORMULA,
     PROFILE,
     PROVIDER,
+    STYLESHEET,
     ref,
 )
 from tests.test_remote_policy import _no_real_network as _no_real_network
@@ -57,9 +61,7 @@ T_A_BAR_HTML = ref("transform", "a-bar-to-html")
 T_A_HTML_FOO = ref("transform", "a-html-to-foo")
 T_B = ref("transform", "b-bar-to-foo")
 A_RUNNER = ref("requirement", "a-runner")
-A_DATA = ref("requirement", "a-data")
 B_ENGINE = ref("requirement", "b-engine")
-B_DATA = ref("requirement", "b-data")
 
 BASE_MODES = """modes = [
   { transport = "in-process", requirements = ["requirement/direct-python@1"] },
@@ -221,11 +223,20 @@ def test_describe_is_declaration_only(store, monkeypatch):
             platform="darwin",
         ).describe(FORMULA)
     assert (report.formula, report.profile, report.platform) == (FORMULA, PROFILE, "darwin")
-    assert len(report.candidates) == 7
+    assert len(report.candidates) == 4
     assert all(item.state == "declared" and item.evidence is None for item in report.candidates)
-    assert report.candidates[0].requirement_id == BAR_DATA
-    assert (report.candidates[0].transform_id, report.candidates[0].transport) == (None, None)
+    assert report.candidates[0].requirement_id == A_RUNNER
+    assert (report.candidates[0].transform_id, report.candidates[0].transport) == (
+        T_A_HTML_FOO,
+        "runner",
+    )
     assert report.providers == (api.SetupProvider(PROVIDER, "declared", None, ()),)
+    assert report.resources == (
+        api.SetupResource(A_TEMPLATE, "declared"),
+        api.SetupResource(B_CONFIG, "declared"),
+        api.SetupResource(BAR_XSD, "declared"),
+        api.SetupResource(STYLESHEET, "declared"),
+    )
     assert list(_modes(report)) == [
         (T_A_BAR_HTML, "in-process"),
         (T_A_HTML_FOO, "runner"),
@@ -243,9 +254,328 @@ def test_describe_is_declaration_only(store, monkeypatch):
     )
     indirect = routes[(T_A_BAR_HTML, T_A_HTML_FOO)]
     assert indirect.intermediate_formats == (BAR, FOO_HTML, FOO)
-    assert indirect.steps[1].requirement_ids == (A_RUNNER, A_DATA)
+    assert indirect.steps[1].requirement_ids == (A_RUNNER,)
     assert _candidate(report, "direct-python").instructions[-1] == api.SetupInstruction(
         "pip", 'pip install "demo-tools[direct]"'
+    )
+
+
+# -- resource closure -----------------------------------------------------------------
+
+
+MEMBER_XSL = b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0"/>\n'
+SCHEMA_XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>\n'
+PRESENT_TXT = b"chain resource\n"
+MEMBER = ref("resource", "member")
+SCHEMA = ref("resource", "schema")
+RESOURCE_MANIFEST = f"""catalog_version = 1
+manifest_id = "preflight/resources"
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.member]
+revision = "1"
+path = "member.xsl"
+sha256 = "{sha256(MEMBER_XSL).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.schema]
+revision = "1"
+path = "schema.xsd"
+sha256 = "{sha256(SCHEMA_XSD).hexdigest()}"
+media_type = "application/xml"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[schemas.bar-schema]
+revision = "1"
+language = "xsd"
+resource = "resource/schema@1"
+
+[profiles.bar-profile]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [{{ id = "check", kind = "validate", schema = "schema/bar-schema@1" }}]
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = {{ stylesheet = "resource/member@1" }}
+
+[transforms.sharing]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+settings = {{ stylesheet = "resource/member@1" }}
+modes = [{{ transport = "cli" }}]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile@1"
+resources = {{ stylesheet = "resource/member@1" }}
+"""
+
+
+def _resource_catalog(tmp_path, text=RESOURCE_MANIFEST, files=()):
+    for name, content in (("member.xsl", MEMBER_XSL), ("schema.xsd", SCHEMA_XSD), *files):
+        (tmp_path / name).write_bytes(content)
+    return _write_catalog(tmp_path, text)
+
+
+def _resource(report, identity):
+    return next(item for item in report.resources if item.resource_id == identity)
+
+
+def test_describe_reports_the_declared_resource_closure_without_reads(
+    tmp_path, store, monkeypatch, _no_real_network
+):
+    catalog = _resource_catalog(tmp_path)
+    with monkeypatch.context() as patch:
+        for module, name in (
+            (VerifiedResourceStore, "read_local"),
+            (VerifiedResourceStore, "cached"),
+            (CatalogResourcePolicy, "read"),
+            (RemoteResourcePolicy, "read"),
+            (preflight_module.FormulaPreflight, "_resource"),
+        ):
+            patch.setattr(module, name, _forbidden)
+        described = api.FormulaPreflight(
+            catalog, store, providers=_providers(catalog, _available)
+        ).describe(FORMULA)
+    assert described.resources == (
+        api.SetupResource(MEMBER, "declared"),
+        api.SetupResource(SCHEMA, "declared"),
+    )
+    assert all(item.evidence == "" and item.instructions == () for item in described.resources)
+    assert described.candidates == ()
+    assert len(described.routes) == 2
+    for route in described.routes:
+        assert route.state == "declared"
+        # The same member pinned by the formula and by each transform, and the
+        # profile schema's closure member, appear once per route closure.
+        assert route.resource_ids == tuple(item.resource_id for item in described.resources)
+    assert not any(
+        isinstance(record, api.RequirementRecord) and record.kind == "resource"
+        for record in catalog.records.values()
+    )
+
+
+def test_check_verifies_each_closure_resource_once_through_the_offline_store(
+    tmp_path, store, monkeypatch
+):
+    catalog = _resource_catalog(tmp_path)
+    schema_path = tmp_path / "schema.xsd"
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    available = preflight.check(FORMULA)
+    assert [(item.resource_id, item.state) for item in available.resources] == [
+        (MEMBER, "available"),
+        (SCHEMA, "available"),
+    ]
+    assert Path(available.resources[0].evidence).resolve() == (tmp_path / "member.xsl").resolve()
+    assert all(item.instructions == () for item in available.resources)
+    assert all(route.state == "available" for route in available.routes)
+    reads = []
+    original = preflight_module.FormulaPreflight._resource
+
+    def track(self, record):
+        reads.append(str(record.id))
+        return original(self, record)
+
+    monkeypatch.setattr(preflight_module.FormulaPreflight, "_resource", track)
+    schema_path.unlink()
+    missing = preflight.check(FORMULA)
+    assert reads == [MEMBER, SCHEMA]
+    entry = _resource(missing, SCHEMA)
+    assert entry.state == "missing"
+    assert "No such file" in entry.evidence
+    assert len(entry.instructions) == 1
+    command = entry.instructions[0].command
+    assert command.startswith(f"resource {SCHEMA}: ")
+    assert command.endswith(f"'pyxsd catalog fetch {SCHEMA}'.")
+    assert _resource(missing, MEMBER).state == "available"
+    assert all(route.state == "blocked" for route in missing.routes)
+    assert all(route.resource_ids == (MEMBER, SCHEMA) for route in missing.routes)
+    for route in missing.routes:
+        assert [item.command for item in route.instructions if "resource " in item.command] == [
+            command
+        ]
+    schema_path.write_bytes(b"corrupt")
+    changed = preflight.check(FORMULA)
+    assert _resource(changed, SCHEMA).state == "incompatible"
+    assert "SHA-256" in _resource(changed, SCHEMA).evidence
+    assert all(route.state == "blocked" for route in changed.routes)
+
+
+def test_report_resources_are_the_union_of_every_route_closure(store):
+    catalog = api.Catalog.load([FileCatalogSource(FIXTURES)])
+    described = api.FormulaPreflight(catalog, store).describe(FORMULA)
+    assert [item.resource_id for item in described.resources] == [
+        A_TEMPLATE,
+        B_CONFIG,
+        BAR_XSD,
+        STYLESHEET,
+    ]
+    assert all(item.state == "declared" for item in described.resources)
+    routes = _routes(described)
+    assert routes[(DIRECT,)].resource_ids == (BAR_XSD, STYLESHEET)
+    assert routes[(T_A_BAR_HTML, T_A_HTML_FOO)].resource_ids == (A_TEMPLATE, BAR_XSD, STYLESHEET)
+    assert routes[(T_B,)].resource_ids == (B_CONFIG, BAR_XSD, STYLESHEET)
+    assert not any(candidate.kind == "resource" for candidate in described.candidates)
+    checked = api.FormulaPreflight(catalog, store).check(FORMULA)
+    assert [item.resource_id for item in checked.resources] == [
+        item.resource_id for item in described.resources
+    ]
+    assert [_resource(checked, identity).state for identity in (A_TEMPLATE, B_CONFIG)] == [
+        "available",
+        "available",
+    ]
+
+
+def test_formula_resources_are_reported_without_discovered_routes(tmp_path, store):
+    data = b"formula input data\n"
+    manifest = f"""catalog_version = 1
+manifest_id = "preflight/direct-resource"
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.data]
+revision = "1"
+path = "data.txt"
+sha256 = "{sha256(data).hexdigest()}"
+media_type = "text/plain"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ data = "resource/data@1" }}
+"""
+    catalog = _write_catalog(tmp_path, manifest)
+    preflight = api.FormulaPreflight(catalog, store)
+    described = preflight.describe(FORMULA)
+    assert described.resources == (api.SetupResource(ref("resource", "data"), "declared"),)
+    assert described.routes == () and described.candidates == ()
+    missing = preflight.check(FORMULA)
+    assert _resource(missing, ref("resource", "data")).state == "missing"
+    assert missing.routes == ()
+    (tmp_path / "data.txt").write_bytes(data)
+    available = preflight.check(FORMULA)
+    assert _resource(available, ref("resource", "data")).state == "available"
+
+
+def test_bundle_members_join_the_reported_resource_closure(tmp_path, store, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    template = (FIXTURES / "a-template.xsl").read_bytes()
+    bundle = f"""
+[resources.bundle-member]
+revision = "1"
+path = "bundle-member.xsl"
+sha256 = "{sha256(template).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[formulas.bundle-input]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ template = "resource/bundle-member@1" }}
+
+[formulas.bundle-input-two]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ template = "resource/bundle-member@1" }}
+
+[requirements.bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/bundle-input@1" }}
+setup = {{ summary = "Prepare the formula data." }}
+
+[requirements.bundle-two]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/bundle-input-two@1" }}
+setup = {{ summary = "Prepare the second formula data." }}
+"""
+    catalog = _resource_catalog(
+        tmp_path,
+        RESOURCE_MANIFEST.replace(
+            'profile = "profile/bar-profile@1"\nresources = { stylesheet = "resource/member@1" }',
+            'profile = "profile/bar-profile@1"\n'
+            'resources = { stylesheet = "resource/member@1" }\n'
+            'requirements = ["requirement/bundle@1", "requirement/bundle-two@1"]',
+        )
+        + bundle,
+        files=(("bundle-member.xsl", template),),
+    )
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    preflight = api.FormulaPreflight(catalog, store, platform="linux")
+    member = ref("resource", "bundle-member")
+    described = preflight.describe(FORMULA)
+    assert [item.resource_id for item in described.resources] == [member, MEMBER, SCHEMA]
+    assert all(member in route.resource_ids for route in described.routes)
+    reads = []
+    original = preflight_module.FormulaPreflight._resource
+
+    def track(self, record):
+        reads.append(str(record.id))
+        return original(self, record)
+
+    monkeypatch.setattr(preflight_module.FormulaPreflight, "_resource", track)
+    checked = preflight.check(FORMULA)
+    # Both bundles share one member; it is verified once and reported once.
+    assert reads.count(member) == 1
+    assert _resource(checked, member).state == "available"
+    assert _candidate(checked, "bundle").state == "available"
+    assert _candidate(checked, "bundle-two").state == "available"
+    (tmp_path / "bundle-member.xsl").write_bytes(b"corrupt")
+    corrupt = preflight.check(FORMULA)
+    assert _resource(corrupt, member).state == "incompatible"
+    assert _candidate(corrupt, "bundle").state == "incompatible"
+    assert _candidate(corrupt, "bundle-two").state == "incompatible"
+    assert all(route.state == "blocked" for route in corrupt.routes)
+    assert all(
+        any(f"resource {member}:" in item.command for item in route.instructions)
+        for route in corrupt.routes
     )
 
 
@@ -643,7 +973,6 @@ setup = {{ summary = "Install Pandoc.", channels = {{ brew = "touch {marker} && 
                 BASE_MODES,
                 'modes = [{ transport = "cli", requirements = ["requirement/pandoc@1"] }]',
             ),
-            ('requirements = ["requirement/bar-data@1"]', "requirements = []"),
         ),
     )
     monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
@@ -1294,22 +1623,24 @@ def test_executable_with_no_version_is_not_run(tmp_path, store, monkeypatch):
     assert (result.state, result.evidence) == ("available", str(program))
 
 
-def test_data_resource_and_bundle_checks(tmp_path, store, monkeypatch):
+def test_resource_checks_report_missing_and_changed_bytes(tmp_path, store, monkeypatch):
     catalog = _catalog(tmp_path)
     lock = CatalogLock.create(catalog, FORMULA, transforms=(DIRECT,))
     (tmp_path / "formula.lock.json").write_text(lock.to_json(), encoding="utf-8")
     path = tmp_path / "bar.xsd"
     path.unlink()
     preflight = api.FormulaPreflight(catalog, store, platform="linux")
-    candidate = _candidate(preflight.check(FORMULA), "bar-data")
-    assert (candidate.state, candidate.instructions[-1].command) == (
-        "missing",
-        f"pyxsd catalog fetch {ref('resource', 'bar-xsd')}",
-    )
+    report = preflight.check(FORMULA)
+    entry = _resource(report, BAR_XSD)
+    assert entry.state == "missing"
+    assert entry.instructions[-1].command.endswith(f"'pyxsd catalog fetch {BAR_XSD}'.")
+    # The schema member is reported as itself; no data requirement wraps it.
+    assert not any(candidate.layer == "data" for candidate in report.candidates)
+    assert all(route.state == "blocked" for route in report.routes)
     path.write_bytes(b"corrupt")
-    candidate = _candidate(preflight.check(FORMULA), "bar-data")
-    assert candidate.state == "incompatible"
-    assert "SHA-256" in candidate.evidence
+    entry = _resource(preflight.check(FORMULA), BAR_XSD)
+    assert entry.state == "incompatible"
+    assert "SHA-256" in entry.evidence
 
 
 @pytest.mark.parametrize(
@@ -1331,9 +1662,11 @@ def test_remote_resource_requires_authorized_offline_cache(
     if mode is not FetchMode.OFFLINE:
         monkeypatch.setattr(CatalogResourcePolicy, "read", _forbidden)
     report = api.FormulaPreflight(catalog, store, policy=policy, platform="linux").check(FORMULA)
-    assert _candidate(report, "bar-data").state == expected
+    entry = _resource(report, BAR_XSD)
+    assert entry.state == expected
     if expected == "unverified":
-        assert "never fetches" in _candidate(report, "bar-data").evidence
+        assert "never fetches" in entry.evidence
+        assert entry.instructions
 
 
 @pytest.mark.parametrize("evidence", ["valid", "corrupt", "denied", "no-authorization"])
@@ -1358,9 +1691,9 @@ def test_offline_cache_evidence_is_verified_and_authorized(tmp_path, store, monk
     if evidence == "no-authorization":
         underlying = SimpleNamespace(read=_forbidden, parse=_forbidden)
     policy = CatalogResourcePolicy(catalog, underlying, store=store)
-    result = _candidate(
+    result = _resource(
         api.FormulaPreflight(catalog, store, policy=policy, platform="linux").check(FORMULA),
-        "bar-data",
+        BAR_XSD,
     )
     assert (
         result.state
@@ -1415,7 +1748,7 @@ setup = { summary = "Self-bundle." }
         extra=bundle,
         replace_base=(
             (
-                'requirements = ["requirement/bar-data@1"]',
+                "requirements = []",
                 'requirements = ["requirement/bundle@1", "requirement/cycle@1"]',
             ),
         ),
@@ -1456,30 +1789,44 @@ def test_invalid_probe_timeout_and_report_validation(tmp_path, store):
 def test_report_copies_sorts_and_validates():
     instructions = [api.SetupInstruction(None, "Install")]
     candidate = api.SetupCandidate(
-        "a", "data", "resource", "available", None, instructions, "t", "cli"
+        "a", "data", "bundle", "available", None, instructions, "t", "cli"
     )
-    shared = api.SetupCandidate("b", "data", "resource", "available", None, ())
-    other = api.SetupCandidate("c", "data", "resource", "available", None, (), "t", "in-process")
+    shared = api.SetupCandidate("b", "data", "bundle", "available", None, ())
+    other = api.SetupCandidate("c", "data", "bundle", "available", None, (), "t", "in-process")
     modes = [api.SetupMode("t", "cli", "blocked", ["b", "a"])]
     providers = [
         api.SetupProvider("z", "missing", None, ()),
         api.SetupProvider("a", "available", None, ()),
     ]
+    resources = [
+        api.SetupResource("r2", "missing", "gone", [api.SetupInstruction(None, "Fetch r2")]),
+        api.SetupResource("r1", "declared"),
+    ]
     step = preflight_module.SetupRouteStep("t", "cli", ["req"])
-    route = preflight_module.SetupRoute("r1", "blocked", [step], ["format"], instructions)
+    route = preflight_module.SetupRoute(
+        "r1", "blocked", [step], ["format"], instructions, ["r2", "r1"]
+    )
     report = api.SetupReport(
-        "f", None, "linux", [other, shared, candidate], providers, modes, [route]
+        "f", None, "linux", [other, shared, candidate], providers, modes, [route], resources
     )
     instructions.clear()
     providers.clear()
     modes.clear()
+    resources.clear()
     assert report.candidates == (shared, candidate, other)
     assert candidate.instructions == (api.SetupInstruction(None, "Install"),)
     assert tuple(item.provider_id for item in report.providers) == ("a", "z")
     assert report.modes[0].requirement_ids == ("b", "a")
     assert report.routes == (route,)
+    assert report.resources == (
+        api.SetupResource("r1", "declared"),
+        api.SetupResource("r2", "missing", "gone", (api.SetupInstruction(None, "Fetch r2"),)),
+    )
+    assert report.routes[0].resource_ids == ("r2", "r1")
     with pytest.raises(FrozenInstanceError):
         candidate.state = "missing"
+    with pytest.raises(FrozenInstanceError):
+        report.resources[0].state = "available"
     with pytest.raises(TypeError):
         api.SetupReport(1, None, "linux", (), (), ())
     with pytest.raises(TypeError):
@@ -1488,10 +1835,30 @@ def test_report_copies_sorts_and_validates():
         api.SetupMode("i", "cli", "available", "a")
     with pytest.raises(TypeError, match="only SetupProvider"):
         api.SetupReport("f", None, "linux", (), (candidate,), ())
+    with pytest.raises(TypeError, match="only SetupResource"):
+        api.SetupReport("f", None, "linux", (), (), (), (), (candidate,))
+    with pytest.raises(TypeError, match="collection of SetupResource"):
+        api.SetupReport("f", None, "linux", (), (), (), (), "r1")
+    with pytest.raises(ValueError, match="must not repeat a resource_id"):
+        api.SetupReport(
+            "f", None, "linux", (), (), (), (), (report.resources[0], report.resources[0])
+        )
+    with pytest.raises(ValueError, match="must name reported resources: r2"):
+        api.SetupReport("f", None, "linux", (), (), (), (route,), (report.resources[0],))
     with pytest.raises(TypeError):
         api.SetupInstruction(None, "")
     with pytest.raises(TypeError):
-        api.SetupCandidate("a", "data", "resource", "available", None, (), None, "cli")
+        api.SetupCandidate("a", "data", "bundle", "available", None, (), None, "cli")
+    with pytest.raises(TypeError):
+        api.SetupResource(1, "available")
+    with pytest.raises(TypeError):
+        api.SetupResource("r", "unknown")
+    with pytest.raises(TypeError):
+        api.SetupResource("r", "available", None)
+    with pytest.raises(TypeError, match="only SetupInstruction"):
+        api.SetupResource("r", "available", "", (object(),))
+    with pytest.raises(TypeError):
+        api.SetupResource(" ", "available")
     with pytest.raises(TypeError):
         preflight_module.SetupRouteStep("", "cli", ())
     with pytest.raises(TypeError):
@@ -1501,9 +1868,13 @@ def test_report_copies_sorts_and_validates():
     with pytest.raises(TypeError):
         preflight_module.SetupRoute("r", "blocked", (), (), (object(),))
     with pytest.raises(TypeError):
-        api.SetupCandidate("a", "data", "resource", "available", None, (), transform_id=1)
+        preflight_module.SetupRoute("r", "blocked", (), (), (), (1,))
+    with pytest.raises(TypeError, match="collection of str"):
+        preflight_module.SetupRoute("r", "blocked", (), (), (), "r1")
+    with pytest.raises(TypeError):
+        api.SetupCandidate("a", "data", "bundle", "available", None, (), transform_id=1)
     with pytest.raises(TypeError, match="only SetupInstruction"):
-        api.SetupCandidate("a", "data", "resource", "available", None, (object(),))
+        api.SetupCandidate("a", "data", "bundle", "available", None, (object(),))
     with pytest.raises(TypeError, match="only SetupRouteStep"):
         preflight_module.SetupRoute("r", "blocked", (object(),))
 
@@ -1525,7 +1896,7 @@ setup = { summary = "Configure shared." }
                 'modes = [{ transport = "cli", requirements = ["requirement/shared@1"] }]',
             ),
             (
-                'requirements = ["requirement/bar-data@1"]',
+                "requirements = []",
                 'requirements = ["requirement/shared@1"]',
             ),
         ),
@@ -1533,9 +1904,9 @@ setup = { summary = "Configure shared." }
     calls = []
     original = preflight_module.FormulaPreflight._check_local
 
-    def track(self, record, formula):
+    def track(self, record, formula, outcomes=None):
         calls.append(str(record.id))
-        return original(self, record, formula)
+        return original(self, record, formula, outcomes)
 
     monkeypatch.setattr(preflight_module.FormulaPreflight, "_check_local", track)
     report = api.FormulaPreflight(
@@ -1791,7 +2162,7 @@ setup = { summary = "Prepare plain data." }
 """,
         replace_base=(
             (
-                'requirements = ["requirement/bar-data@1"]',
+                "requirements = []",
                 'requirements = ["requirement/bundle-plain@1"]',
             ),
         ),
@@ -2194,6 +2565,12 @@ path = "missing-chain-resource.txt"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 media_type = "text/plain"
 
+[resources.present-file]
+revision = "1"
+path = "present-chain-resource.txt"
+sha256 = "CHAIN_PRESENT_SHA"
+media_type = "text/plain"
+
 [transforms.multi-blocked]
 revision = "1"
 input = "format/a@1"
@@ -2248,6 +2625,14 @@ provider = "provider/provider-demo@1"
 capability = "convert"
 settings = { stylesheet = "resource/missing-file@1" }
 
+[transforms.resource-ready]
+revision = "1"
+input = "format/a@1"
+output = "format/b@1"
+provider = "provider/provider-demo@1"
+capability = "convert"
+resources = { data = "resource/present-file@1" }
+
 [formulas.chain-formula]
 revision = "1"
 input = "format/a@1"
@@ -2258,7 +2643,7 @@ revision = "1"
 input = "format/a@1"
 output = "format/b@1"
 requirements = ["requirement/bad-tool@1"]
-"""
+""".replace("CHAIN_PRESENT_SHA", sha256(PRESENT_TXT).hexdigest())
 
 
 def test_check_chain_evaluates_all_modes_requirements_and_resources(tmp_path, store):
@@ -2393,9 +2778,24 @@ def test_check_chain_provider_absence_validation_and_trusted_formula_state(tmp_p
     )
     assert deferred_chain.state == "unverified"
     assert deferred_chain.evidence == "requires trusted-local execution"
+    (tmp_path / "present-chain-resource.txt").write_bytes(PRESENT_TXT)
     resource_route = preflight.check_chain((ref("transform", "resource-route"),))
     assert resource_route.routes[0].state == "blocked"
     assert any("missing-file" in item.command for item in resource_route.routes[0].instructions)
+    (missing_resource,) = resource_route.resources
+    missing_id = ref("resource", "missing-file")
+    assert (missing_resource.resource_id, missing_resource.state) == (missing_id, "unverified")
+    assert missing_resource.instructions[0].command.startswith(f"resource {missing_id}: ")
+    assert resource_route.routes[0].resource_ids == (missing_id,)
+    ready = preflight.check_chain((ref("transform", "resource-ready"),))
+    assert ready.routes[0].state == "available"
+    assert ready.routes[0].resource_ids == (ref("resource", "present-file"),)
+    (present_resource,) = ready.resources
+    assert (present_resource.resource_id, present_resource.state) == (
+        ref("resource", "present-file"),
+        "available",
+    )
+    assert present_resource.instructions == ()
     bad = preflight.check(ref("formula", "bad-formula"))
     bad_candidate = next(
         item for item in bad.candidates if item.requirement_id == ref("requirement", "bad-tool")

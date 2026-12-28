@@ -37,8 +37,9 @@ from pyxsd.extension_policy import _OFF, _PolicyInput
 __all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
 
 _FormulaSelection = str | CatalogRef | CatalogId | FormulaRecord
-# The one ``requires`` key that names a record, by requirement kind.
-_TARGET_KEYS: Mapping[str, str] = {"bundle": "formula", "resource": "resource"}
+# The one ``requires`` key that names a record: a bundle composes a formula.
+# Content resources are never reached through a requirement.
+_TARGET_KEYS: Mapping[str, str] = {"bundle": "formula"}
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -81,10 +82,10 @@ def _requirement(catalog: Catalog, ref: CatalogRef) -> RequirementRecord:
 
 
 def _target_record(catalog: Catalog, requirement: RequirementRecord) -> CatalogRecord:
-    """Return the formula or resource a data requirement names."""
-    key = _TARGET_KEYS[requirement.kind]
+    """Return the formula a bundle requirement names."""
     ref = CatalogRef.parse(
-        cast(str, requirement.requires[key]), default_namespace=requirement.namespace
+        cast(str, requirement.requires[_TARGET_KEYS[requirement.kind]]),
+        default_namespace=requirement.namespace,
     )
     return _target(catalog, ref)
 
@@ -128,7 +129,7 @@ def resolve_formula(catalog: Catalog, formula: _FormulaSelection) -> ResolvedFor
     :class:`CatalogId`, or the catalog's own :class:`FormulaRecord`. The
     result names records only: it reads no resource, imports no provider, and
     probes no installed tool. References follow a manifest or configured
-    alias once. Data requirement targets must resolve. Nothing is expanded
+    alias once. Bundle requirement targets must resolve. Nothing is expanded
     into a route or processing plan.
 
     :raises TypeError: ``catalog`` is not a :class:`Catalog` or ``formula``
@@ -137,7 +138,7 @@ def resolve_formula(catalog: Catalog, formula: _FormulaSelection) -> ResolvedFor
     :raises KeyError: ``formula`` names no catalog record, or is a copy of
         one.
     :raises CatalogDefinitionError: The selection is not a formula, or a
-        port, resource, or requirement reference of the formula is invalid.
+        port, resource, or bundle reference of the formula is invalid.
     """
     if not isinstance(catalog, Catalog):
         raise TypeError("catalog must be a Catalog")
@@ -547,10 +548,11 @@ def _closure(
     Records are the formula's ports and profile, its named resources, its
     declared requirements, and the selected route transforms. Follow profile
     actions and bundle requirements to their declared dependencies. Resources
-    are the content those records name: formula resources, data requirements,
-    every declared closure member of the profile schemas, and the resources a
-    selected transform declares or its settings pin. Unselected transforms are
-    never reached. Nothing is read or probed or routed.
+    are the content those records name: formula resources, the resources of
+    bundled formulas, every declared closure member of the profile schemas,
+    extension dependencies, and the resources a selected transform declares or
+    its settings pins. Unselected transforms are never reached. Nothing is
+    read or probed or routed.
     """
     selections: tuple[CatalogRecord, ...] = (resolved.formula,)
     if extensions is None:
@@ -580,6 +582,24 @@ def _closure(
         selections,
         extensions,
     )
+
+
+def _formula_resources(
+    catalog: Catalog,
+    resolved: ResolvedFormula,
+    extensions: tuple[ResolvedExtensions, ...] = (),
+) -> dict[CatalogId, ResourceRecord]:
+    """Return the content resources a formula selection needs on every route.
+
+    The closure is the formula's named resources, every declared closure
+    member of its profile's schemas, the resources reached through the
+    formulas its bundle requirements name, the dependencies of ``extensions``,
+    and the resources a profile transform declares. Unselected route
+    transforms are not included. Nothing is read; the same records join a
+    lock of the selection.
+    """
+    closure = _closure(catalog, resolved, extensions=extensions)
+    return {record.id: record for record in closure.resources}
 
 
 @dataclass(frozen=True, slots=True)

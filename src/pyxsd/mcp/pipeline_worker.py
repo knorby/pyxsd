@@ -1059,7 +1059,16 @@ def _align_setup_routes(report: Any, routes: Any) -> Any:
                 instructions = tuple(dict.fromkeys((*base_instructions, *candidate_instructions)))
             else:
                 instructions = ()
-        aligned.append(SetupRoute(candidate.id, state, steps, formats, instructions))
+        aligned.append(
+            SetupRoute(
+                candidate.id,
+                state,
+                steps,
+                formats,
+                instructions,
+                base.resource_ids if base is not None else (),
+            )
+        )
     return replace(report, routes=tuple(aligned))
 
 

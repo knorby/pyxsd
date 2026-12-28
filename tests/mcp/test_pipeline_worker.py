@@ -2087,6 +2087,34 @@ def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains()
         "Normalizes values."
     ]
 
+    from pyxsd.catalog.preflight import SetupResource, SetupRoute, SetupRouteStep
+
+    base_step = SetupRouteStep(TO_XHTML_ID, "in-process", ())
+    matched = SetupReport(
+        "catalog:demo/formula/test@1",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (
+            SetupRoute(
+                "route-available",
+                "available",
+                (base_step,),
+                (),
+                (),
+                ("catalog:demo/resource/view@1",),
+            ),
+        ),
+        (SetupResource("catalog:demo/resource/view@1", "available"),),
+    )
+    aligned_matched = _align_setup_routes(
+        matched, RouteSet((candidate("route-available", "available"),), (), 0, 0)
+    )
+    (matched_route,) = aligned_matched.routes
+    assert matched_route.resource_ids == ("catalog:demo/resource/view@1",)
+
 
 def test_candidate_extension_gate_checks_formula_extensions(monkeypatch):
     from types import SimpleNamespace

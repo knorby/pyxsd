@@ -11,13 +11,6 @@ path = "b-config.json"
 sha256 = "b5252943d6bd1b1edc847c3b699d3153cc7961279b0766c1f4d7ef60ae77ae83"
 media_type = "application/json"
 
-[requirements.b-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = { resource = "resource/b-config@1" }
-setup = { summary = "Fetch the external engine configuration." }
-
 [requirements.b-engine]
 revision = "1"
 layer = "non-python"
@@ -36,5 +29,5 @@ settings = { configuration = "resource/b-config@1" }
 resources = { configuration = "resource/b-config@1" }
 guarantees = ["keeps-bar-ids", "keeps-values", "external-engine"]
 modes = [
-  { transport = "cli", requirements = ["requirement/b-engine@1", "requirement/b-data@1"] },
+  { transport = "cli", requirements = ["requirement/b-engine@1"] },
 ]

@@ -676,7 +676,7 @@ def _setup_blocked(report: SetupReport) -> bool:
     return (
         any(
             item.state not in ("available", "declared")
-            for group in (report.candidates, report.providers)
+            for group in (report.candidates, report.providers, report.resources)
             for item in group
         )
         or any(item.state == "blocked" for item in report.modes)
@@ -714,12 +714,22 @@ def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None
     print("modes:")
     for mode in report.modes:
         print(f"  {mode.transform_id} ({mode.transport}) {mode.state}")
+    if report.resources:
+        print("resources:")
+        for resource in report.resources:
+            print(f"  {resource.resource_id} {resource.state}")
+            if resource.evidence:
+                print(f"    {resource.evidence}")
+            for item in resource.instructions:
+                channel = "" if item.channel is None else f"{item.channel}: "
+                print(f"    {channel}{item.command}")
     if report.routes:
         print("routes:")
         for route in report.routes:
             chain = " -> ".join(step.transform_id for step in route.steps)
             print(f"  {route.id} {route.state} {chain}")
             print(f"    formats: {' -> '.join(route.intermediate_formats)}")
+            print(f"    resources: {', '.join(route.resource_ids) or 'none'}")
             for step in route.steps:
                 requirements = ", ".join(step.requirement_ids) or "none"
                 print(

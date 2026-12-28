@@ -16,13 +16,6 @@ path = "a-template.xsl"
 sha256 = "6295d99118fb818ca14245c4f22c8004d26f1b915e6110d3e01b43323b4e2c0b"
 media_type = "application/xslt+xml"
 
-[requirements.a-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = { resource = "resource/a-template@1" }
-setup = { summary = "Fetch the contributor template." }
-
 [requirements.a-runner]
 revision = "1"
 layer = "python"
@@ -47,5 +40,5 @@ provider = "provider/demo@1"
 capability = "convert"
 guarantees = ["keeps-bar-ids", "keeps-values", "keeps-layout"]
 modes = [
-  { transport = "runner", requirements = ["requirement/a-runner@1", "requirement/a-data@1"] },
+  { transport = "runner", requirements = ["requirement/a-runner@1"] },
 ]

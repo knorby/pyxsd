@@ -16,7 +16,7 @@ from pyxsd.catalog import (
     FormulaPreflight, FormulaRecord, NativeScalar, NativeValue, ProfileRecord,
     ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
     ResourceRecord, SchemaRecord, SetupCandidate,
-    SetupInstruction, SetupMode, SetupProvider, SetupReport, SetupRoute,
+    SetupInstruction, SetupMode, SetupProvider, SetupReport, SetupResource, SetupRoute,
     SetupRouteStep, TransformMode, TransformRecord,
     VerifiedResourceStore, install_bundle, load_release_index, release_url,
 )
@@ -92,6 +92,12 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     assert_type(report.candidates, tuple[SetupCandidate, ...])
     assert_type(report.providers, tuple[SetupProvider, ...])
     assert_type(report.modes, tuple[SetupMode, ...])
+    assert_type(report.resources, tuple[SetupResource, ...])
+    assert_type(report.resources[0].resource_id, str)
+    assert_type(report.resources[0].state,
+                Literal["declared", "available", "missing", "incompatible", "unverified"])
+    assert_type(report.resources[0].evidence, str)
+    assert_type(report.resources[0].instructions, tuple[SetupInstruction, ...])
     assert_type(report.candidates[0].instructions, tuple[SetupInstruction, ...])
     assert_type(report.providers[0].state,
                 Literal["declared", "available", "missing", "incompatible", "unverified"])
@@ -103,6 +109,7 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     assert_type(route.steps, tuple[SetupRouteStep, ...])
     assert_type(route.intermediate_formats, tuple[str, ...])
     assert_type(route.instructions, tuple[SetupInstruction, ...])
+    assert_type(route.resource_ids, tuple[str, ...])
     assert_type(preflight.check(formula), SetupReport)
     assert_type(report.routes, tuple[SetupRoute, ...])
 

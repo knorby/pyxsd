@@ -53,6 +53,7 @@ EXPORTS = {
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupResource",
         "SetupRoute",
         "SetupRouteStep",
     ),
