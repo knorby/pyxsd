@@ -1556,7 +1556,7 @@ setup = { summary = "Install other tools." }
     assert f"{PROVIDER}: " not in (other.evidence or "")
 
 
-def test_structural_route_remediation_is_reported(tmp_path, store, monkeypatch):
+def test_structural_ineligibility_is_reported_without_local_setup(tmp_path, store, monkeypatch):
     catalog = _catalog(
         tmp_path,
         replace_base=(
@@ -1567,15 +1567,88 @@ def test_structural_route_remediation_is_reported(tmp_path, store, monkeypatch):
         ),
     )
     _patch_python(monkeypatch)
-    report = api.FormulaPreflight(
+    reason = "route does not provide required formula guarantees: keeps-bar-ids, keeps-values"
+    # describe() reaches the structural verdict without any provider probe.
+    described = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _forbidden), platform="linux"
+    ).describe(FORMULA)
+    route = _routes(described)[(DIRECT,)]
+    assert route.state == "ineligible"
+    assert [item.command for item in route.instructions] == [reason]
+    assert described.routes[0].steps[0].transport == "in-process"
+    checked = api.FormulaPreflight(
         catalog, store, providers=_providers(catalog, _available), platform="linux"
     ).check(FORMULA)
-    route = _routes(report)[(DIRECT,)]
-    assert route.state == "blocked"
-    assert any(
-        "route does not provide required formula guarantees" in item.command
-        for item in route.instructions
+    route = _routes(checked)[(DIRECT,)]
+    assert route.state == "ineligible"
+    assert [item.command for item in route.instructions] == [reason]
+    assert _modes(checked)[(DIRECT, "in-process")] == "available"
+
+
+def test_check_separates_ineligible_routes_from_local_readiness(tmp_path, store, monkeypatch):
+    catalog = _catalog(
+        tmp_path,
+        extra="""
+[requirements.missing-pandoc]
+revision = "1"
+layer = "non-python"
+kind = "executable"
+requires = { executable = "pandoc" }
+setup = { summary = "Install Pandoc.", channels = { brew = "brew install pandoc" } }
+
+[transforms.normalizing-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+
+[transforms.pandoc-route]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [{ transport = "cli", requirements = ["requirement/missing-pandoc@1"] }]
+""",
+        replace_base=((BASE_MODES, "modes = [{ transport = 'in-process' }]"),),
     )
+    monkeypatch.setattr(shutil, "which", lambda name, *, path: None)
+    normalizing = (ref("transform", "normalizing-route"),)
+    pandoc = (ref("transform", "pandoc-route"),)
+    reason = "route does not provide required formula guarantees: keeps-bar-ids, keeps-values"
+    described = _routes(
+        api.FormulaPreflight(
+            catalog, store, providers=_providers(catalog, _forbidden), platform="darwin"
+        ).describe(FORMULA)
+    )
+    assert described[(DIRECT,)].state == "declared"
+    assert described[pandoc].state == "declared"
+    assert described[normalizing].state == "ineligible"
+    assert [item.command for item in described[normalizing].instructions] == [reason]
+    routes = _routes(
+        api.FormulaPreflight(
+            catalog, store, providers=_providers(catalog, _available), platform="darwin"
+        ).check(FORMULA)
+    )
+    assert routes[(DIRECT,)].state == "available"
+    assert routes[pandoc].state == "blocked"
+    assert "Install Pandoc." in [item.command for item in routes[pandoc].instructions]
+    assert routes[normalizing].state == "ineligible"
+    assert [item.command for item in routes[normalizing].instructions] == [reason]
+    assert not any("pandoc" in item.command for item in routes[normalizing].instructions)
+
+
+def test_route_setup_state_accepts_ineligible_and_modes_do_not():
+    step = preflight_module.SetupRouteStep("t", "cli", ())
+    route = preflight_module.SetupRoute("r", "ineligible", (step,), ("format/a@1",))
+    assert route.state == "ineligible"
+    assert route.instructions == ()
+    with pytest.raises(TypeError, match="state must be one of"):
+        preflight_module.SetupRoute("r", "unknown", (step,))
+    with pytest.raises(TypeError, match="state must be one of"):
+        api.SetupMode("t", "cli", "ineligible", ())
 
 
 def test_bundle_with_profileless_target_formula(tmp_path, store, monkeypatch):

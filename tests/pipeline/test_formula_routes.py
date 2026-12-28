@@ -8,12 +8,16 @@ from types import SimpleNamespace
 
 import pytest
 from tests.catalog.test_formula_records import FIXTURES, fixture_catalog, ref
+from tests.catalog.test_lock import _resource_view
 from tests.test_remote_policy import FakeTransport, Resolver, response
 
 from pyxsd import ExtensionPolicy
 from pyxsd.catalog import (
     Catalog,
+    CatalogConflict,
     CatalogDefinitionError,
+    CatalogLock,
+    CatalogLockError,
     CatalogResourcePolicy,
     CatalogSettings,
     FetchMode,
@@ -35,7 +39,7 @@ from pyxsd.pipeline import (
     ValidateNode,
 )
 from pyxsd.pipeline.presentation import present_routes
-from pyxsd.pipeline.routes import RoutePlanningError, RoutePreferences
+from pyxsd.pipeline.routes import RouteCandidate, RoutePlanningError, RoutePreferences
 from pyxsd.providers import ProviderProbe, ProviderRegistry
 from pyxsd.remote import RemoteResourcePolicy
 from pyxsd.resource_policy import ResourcePolicyError
@@ -412,14 +416,14 @@ def test_formula_requires_every_edge_to_preserve_values(
         ("bar-to-html", "html-to-foo"),
     } - {blocked_path}
     if blocked_path is not None:
-        blocked = next(
-            route
-            for route in result.blocked
-            if tuple(step.transform_id.name for step in route.steps) == blocked_path
-        )
-        assert [item.summary for item in blocked.remediation] == [
-            f"transform {ref('transform', normalizing)} does not preserve lexical-values"
-        ]
+        blocked = route_for_chain(result, blocked_path)
+        reason = f"transform {ref('transform', normalizing)} does not preserve lexical-values"
+        assert blocked.eligibility == "ineligible"
+        assert blocked.status == "blocked"
+        assert [item.summary for item in blocked.structural_remediation] == [reason]
+        assert [item.summary for item in blocked.remediation] == [reason]
+    assert all(route.eligibility == "eligible" for route in result.available)
+    assert all(route.structural_remediation == () for route in result.available)
 
 
 def test_route_identity_covers_formula_and_transform_preservation(tmp_path, monkeypatch):
@@ -433,11 +437,180 @@ def test_route_identity_covers_formula_and_transform_preservation(tmp_path, monk
 
 
 def route_for(result, name):
+    return route_for_chain(result, (name,))
+
+
+def route_for_chain(result, chain):
     return next(
         route
         for route in (*result.available, *result.blocked)
-        if tuple(step.transform_id.name for step in route.steps) == (name,)
+        if tuple(step.transform_id.name for step in route.steps) == chain
     )
+
+
+# -- structural eligibility versus local readiness -----------------------------------
+
+
+def test_structural_eligibility_is_separate_from_local_readiness(tmp_path, monkeypatch):
+    scene = build_scene(
+        tmp_path, monkeypatch, manifest=preservation_manifest(normalizing="bar-to-foo-direct")
+    )
+    scene.converter.available = False
+    result = routes(scene, formula=FORMULA)
+    normalizing = route_for(result, "bar-to-foo-direct")
+    missing_provider = route_for_chain(result, ("bar-to-html", "html-to-foo"))
+    reason = f"transform {DIRECT} does not preserve lexical-values"
+    assert normalizing.eligibility == "ineligible"
+    assert normalizing.status == "blocked"
+    assert [item.summary for item in normalizing.structural_remediation] == [reason]
+    assert normalizing.remediation == normalizing.structural_remediation
+    # A structural deficit is established without consulting the provider.
+    assert normalizing.probes == ()
+    assert missing_provider.eligibility == "eligible"
+    assert missing_provider.status == "blocked"
+    assert missing_provider.structural_remediation == ()
+    assert "Restore the fixture provider." in missing_provider.remediation[0].summary
+    assert missing_provider.probes
+    presented = {item.id: item for item in present_routes(result).blocked}
+    assert presented[normalizing.id].eligibility == "ineligible"
+    assert [item.summary for item in presented[normalizing.id].structural_remediation] == [reason]
+    assert presented[missing_provider.id].eligibility == "eligible"
+    assert presented[missing_provider.id].structural_remediation == ()
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(normalizing, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert caught.value._requires_trusted is False
+    assert reason in caught.value.remediation.summary
+    assert not scene.calls
+
+
+def test_ineligible_routes_skip_local_readiness_without_hiding_invalid_records(
+    tmp_path, monkeypatch
+):
+    missing_binding = preservation_manifest(normalizing="bar-to-foo-direct").replace(
+        'required_bindings = ["bar"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements',
+        'required_bindings = ["bar", "invoice"]\nguarantees = ["keeps-bar-ids", "keeps-values"]\nrequirements',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=missing_binding)
+    scene.converter.available = False
+    result = routes(scene, formula=FORMULA)
+    assert result.available == ()
+    assert all(route.eligibility == "ineligible" for route in result.blocked)
+    assert all(route.probes == () for route in result.blocked)
+    assert all(
+        any(
+            "missing required bindings: invoice" in item.summary
+            for item in route.structural_remediation
+        )
+        for route in result.blocked
+    )
+    assert not any(
+        "Restore the fixture provider." in item.summary
+        for route in result.blocked
+        for item in route.remediation
+    )
+    # A reachable malformed record is a planning error, never ineligibility.
+    malformed = preservation_manifest(normalizing="bar-to-foo-direct").replace(
+        "[transforms.bar-to-html]\n",
+        '[transforms.bar-to-html]\nfidelity = "bogus"\n',
+    )
+    assert "fidelity" in malformed
+    scene = build_scene(tmp_path, monkeypatch, manifest=malformed)
+    with pytest.raises(RoutePlanningError) as caught:
+        routes(scene, formula=FORMULA)
+    assert caught.value.code == "route-definition-invalid"
+    assert not scene.calls
+
+
+def test_loss_policy_and_route_constraints_are_structural_eligibility(tmp_path, monkeypatch):
+    manifest = CATALOG.replace(
+        '[transforms.bar-to-html]\nrevision = "1"\n',
+        '[transforms.bar-to-html]\nrevision = "1"\nloss = "style"\n',
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    profile = scene.catalog.get(ref("profile", "bar-profile"))
+
+    def ordinary(**kwargs):
+        return routes(scene, profile=profile, **kwargs)
+
+    indirect = ("bar-to-html", "html-to-foo")
+    lossy = route_for_chain(ordinary(), indirect)
+    assert lossy.eligibility == "ineligible"
+    assert lossy.status == "blocked"
+    assert [item.summary for item in lossy.structural_remediation] == [
+        "route declares unaccepted loss: style"
+    ]
+    assert lossy.probes == ()
+    assert route_for(ordinary(), "bar-to-foo-direct").eligibility == "eligible"
+    accepted = ordinary(preferences=RoutePreferences(accepted_loss=frozenset({"style"})))
+    assert route_for_chain(accepted, indirect).eligibility == "eligible"
+    over_budget = route_for_chain(ordinary(preferences=RoutePreferences(max_steps=1)), indirect)
+    assert over_budget.eligibility == "ineligible"
+    assert [item.summary for item in over_budget.structural_remediation] == [
+        "route declares unaccepted loss: style",
+        "route has 2 steps, exceeding max_steps=1",
+    ]
+    assert over_budget.structural_remediation[-1].configuration_keys == ("max_steps",)
+
+
+def test_route_candidate_eligibility_is_validated(scene):
+    selected = route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct")
+    assert selected.eligibility == "eligible"
+    assert selected.structural_remediation == ()
+    ineligible = replace(
+        selected,
+        status="blocked",
+        eligibility="ineligible",
+        structural_remediation=[Remediation("x")],
+    )
+    assert ineligible.structural_remediation == (Remediation("x"),)
+    with pytest.raises(ValueError, match="eligibility must be"):
+        replace(selected, eligibility="unknown")
+    with pytest.raises(ValueError, match="exactly when"):
+        replace(selected, status="blocked", eligibility="ineligible")
+    with pytest.raises(ValueError, match="exactly when"):
+        replace(selected, structural_remediation=(Remediation("x"),))
+    with pytest.raises(ValueError, match="status 'blocked'"):
+        replace(selected, eligibility="ineligible", structural_remediation=(Remediation("x"),))
+
+
+def test_lock_rejects_ineligible_selection_and_integrity_failures_still_raise(
+    tmp_path, monkeypatch
+):
+    preserving = build_scene(tmp_path, monkeypatch, manifest=preservation_manifest())
+    lock = CatalogLock.create(preserving.catalog, FORMULA, transforms=(DIRECT,))
+    (tmp_path / "normalizing").mkdir()
+    normalizing = build_scene(
+        tmp_path / "normalizing",
+        monkeypatch,
+        manifest=preservation_manifest(normalizing="bar-to-foo-direct"),
+    )
+    reason = f"transform {DIRECT} does not preserve lexical-values"
+    with pytest.raises(CatalogDefinitionError) as caught:
+        CatalogLock.create(normalizing.catalog, FORMULA, transforms=(DIRECT,))
+    assert caught.value.message == reason
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(normalizing.catalog)
+    assert caught.value.pointer == "/records/transforms"
+    conflicting = _conflicting_view(preserving.catalog, STYLE)
+    with pytest.raises(CatalogConflict, match="0" * 64):
+        CatalogLock.create(
+            preserving.catalog, FORMULA, transforms=(DIRECT,), resources=(conflicting,)
+        )
+
+
+def _conflicting_view(catalog, identity):
+    from pyxsd.catalog.resources import ResolvedResource
+
+    view = _resource_view(catalog, identity)
+    conflicting = object.__new__(ResolvedResource)
+    for name in ResolvedResource.__dataclass_fields__:
+        object.__setattr__(
+            conflicting,
+            name,
+            "0" * 64 if name == "source_digest" else getattr(view, name),
+        )
+    return conflicting
 
 
 # -- neutral graph discovery ---------------------------------------------------------
@@ -1064,11 +1237,22 @@ output = "format/foo@1"
     # Planning never fetches the closure member and blocks only the dependent formula.
     listing = routes(scene, formula=FORMULA)
     assert listing.available == ()
-    assert all(
+    eligible = [route for route in listing.blocked if route.eligibility == "eligible"]
+    assert eligible and all(
         any(ref("resource", "bar-include") in item.summary for item in route.remediation)
-        for route in listing.blocked
+        for route in eligible
     )
+    # The guarantee-less edge is structurally ineligible whatever the resource state.
+    plain = route_for(listing, "plain-edge")
+    assert plain.eligibility == "ineligible"
+    assert [item.summary for item in plain.remediation] == [
+        "route does not provide required formula guarantees: keeps-bar-ids, keeps-values"
+    ]
     assert chains(routes(scene, formula=ref("formula", "plain-formula"))) == {("plain-edge",)}
+    assert (
+        route_for(routes(scene, formula=ref("formula", "plain-formula")), "plain-edge").eligibility
+        == "eligible"
+    )
     assert transport.requests == [] and not scene.calls
 
     fetched = scene.catalog.fetch([ref("resource", "bar-include")], store, policy)
@@ -1904,7 +2088,6 @@ def test_wrong_catalog_formula_and_identity_errors(scene, tmp_path):
 
 def test_formula_route_validation_and_generic_extension_errors(scene, tmp_path, monkeypatch):
     from pyxsd import ExtensionPolicy
-    from pyxsd.pipeline.routes import RouteCandidate
 
     result = routes(scene, formula=FORMULA)
     selected = route_for(result, "bar-to-foo-direct")

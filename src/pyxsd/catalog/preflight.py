@@ -88,6 +88,7 @@ _Outcome = tuple[SetupState, str]
 _T = TypeVar("_T")
 
 _MODE_STATES = ("declared", "available", "blocked")
+_ROUTE_STATES = ("declared", "available", "blocked", "ineligible")
 _SETUP_STATES = ("declared", "available", "missing", "incompatible", "unverified")
 _SEVERITY: Mapping[SetupState, int] = {
     "declared": 0,
@@ -272,21 +273,25 @@ class SetupRoute:
     """One discovered formula route and its displayed setup information.
 
     ``intermediate_formats`` lists the source format followed by each step's
-    output format. Instructions are display-only remediation for a blocked
-    route.
+    output format. ``state`` is ``ineligible`` when the route's declared
+    structure cannot satisfy the formula whatever the local setup; that
+    verdict takes precedence over ``available`` and ``blocked`` and is
+    reported by :meth:`FormulaPreflight.describe` as well. Instructions are
+    display-only: structural remediation for an ineligible route, and setup
+    remediation for a blocked one.
 
     :raises TypeError: A field has an invalid type or value.
     """
 
     id: str
-    state: Literal["declared", "available", "blocked"]
+    state: Literal["declared", "available", "blocked", "ineligible"]
     steps: tuple[SetupRouteStep, ...]
     intermediate_formats: tuple[str, ...] = ()
     instructions: tuple[SetupInstruction, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_text(id=self.id)
-        _validate_choice("state", self.state, _MODE_STATES)
+        _validate_choice("state", self.state, _ROUTE_STATES)
         object.__setattr__(self, "steps", _items(self.steps, SetupRouteStep, "steps"))
         formats = _items(self.intermediate_formats, str, "intermediate_formats")
         for name in formats:
@@ -461,6 +466,14 @@ def _format_name(value: FormatRef) -> str:
     return value.catalog_id or value.media_type
 
 
+def _route_formats(route: RouteCandidate) -> tuple[str, ...]:
+    """The source format followed by each step's output format."""
+    return (
+        _format_name(route.steps[0].input_format),
+        *(_format_name(step.output_format) for step in route.steps),
+    )
+
+
 class FormulaPreflight:
     """Inspect setup for the formulas and discovered routes in a catalog.
 
@@ -516,8 +529,11 @@ class FormulaPreflight:
 
         This reads no resource, resolves no executable, and runs no probe.
         Discovered routes, transforms, modes, and providers are reported in
-        their ``declared`` state. Formula reference and definition errors
-        propagate from :func:`~pyxsd.catalog.resolve_formula`.
+        their ``declared`` state. A route whose declared structure cannot
+        satisfy the formula is already ``ineligible`` with its structural
+        remediation, because that verdict needs no local check. Formula
+        reference and definition errors propagate from
+        :func:`~pyxsd.catalog.resolve_formula`.
 
         :raises TypeError: ``transport`` is not a string or ``trusted`` is not a bool.
         :raises ValueError: ``transport`` is not a declared transport.
@@ -543,9 +559,10 @@ class FormulaPreflight:
         ``extension_policy`` selects the extension requirements to assess
         along with the formula requirements. Every discovered route and every
         declared transform mode reports availability with display-only setup
-        guidance. No fetch, installation, supplier, or provider transform runs;
-        only the declared bounded provider probe and executable version probe
-        may run.
+        guidance. A structurally ineligible route reports ``ineligible`` with
+        its structural remediation instead of setup guidance. No fetch,
+        installation, supplier, or provider transform runs; only the declared
+        bounded provider probe and executable version probe may run.
 
         :raises TypeError: ``transport`` is not a string or ``trusted`` is not a bool.
         :raises ValueError: ``transport`` is not a declared transport.
@@ -1364,29 +1381,38 @@ class FormulaPreflight:
                     if provider.report.state != "available":
                         issues.extend(provider.report.instructions)
                 steps.append(SetupRouteStep(str(transform.id), step_transport, requirement_ids))
+            structural = tuple(
+                dict.fromkeys(
+                    SetupInstruction(None, item.summary) for item in route.structural_remediation
+                )
+            )
+            if structural:
+                # Structural ineligibility holds in every environment, so it
+                # takes precedence over the local verdict and no setup guidance
+                # is offered for it.
+                routes.append(
+                    SetupRoute(
+                        route.id, "ineligible", tuple(steps), _route_formats(route), structural
+                    )
+                )
+                continue
+            # Discovery plans in declared-only mode, so an eligible route's
+            # own remediation is empty here; its local verdict comes from the
+            # mode, requirement, and resource checks below.
             if not describe:
                 issues.extend(shared_resource_issues)
-                for blocker in route.remediation:
-                    issues.append(SetupInstruction(None, blocker.summary))
                 for candidate in candidates:
                     if candidate.transform_id is None and candidate.state != "available":
                         issues.extend(candidate.instructions)
             available = describe or (
-                shared_available
-                and step_available
-                and not route.remediation
-                and not shared_resource_issues
-            )
-            formats = (
-                _format_name(route.steps[0].input_format),
-                *(_format_name(step.output_format) for step in route.steps),
+                shared_available and step_available and not shared_resource_issues
             )
             routes.append(
                 SetupRoute(
                     route.id,
                     "declared" if describe else ("available" if available else "blocked"),
                     tuple(steps),
-                    formats,
+                    _route_formats(route),
                     () if describe else tuple(dict.fromkeys(issues)),
                 )
             )

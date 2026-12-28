@@ -1034,7 +1034,6 @@ def _align_setup_routes(report: Any, routes: Any) -> Any:
             SetupRouteStep(str(step.transform_id), transport, step.requirement_ids)
             for step, transport in zip(candidate.steps, candidate.step_transports, strict=True)
         )
-        state: Any = "available" if candidate.status == "available" else "blocked"
         formats = (
             (
                 _format_label(candidate.steps[0].input_format),
@@ -1043,14 +1042,23 @@ def _align_setup_routes(report: Any, routes: Any) -> Any:
             if candidate.steps
             else ()
         )
-        if state == "blocked":
-            base_instructions = base.instructions if base is not None else ()
-            candidate_instructions = tuple(
-                SetupInstruction(None, item.summary) for item in candidate.remediation
+        if candidate.eligibility == "ineligible":
+            # No local setup or trusted rerun can make the route selectable, so
+            # only its structural reasons are reported and no retry is offered.
+            state: Any = "ineligible"
+            instructions = tuple(
+                SetupInstruction(None, item.summary) for item in candidate.structural_remediation
             )
-            instructions = tuple(dict.fromkeys((*base_instructions, *candidate_instructions)))
         else:
-            instructions = ()
+            state = "available" if candidate.status == "available" else "blocked"
+            if state == "blocked":
+                base_instructions = base.instructions if base is not None else ()
+                candidate_instructions = tuple(
+                    SetupInstruction(None, item.summary) for item in candidate.remediation
+                )
+                instructions = tuple(dict.fromkeys((*base_instructions, *candidate_instructions)))
+            else:
+                instructions = ()
         aligned.append(SetupRoute(candidate.id, state, steps, formats, instructions))
     return replace(report, routes=tuple(aligned))
 

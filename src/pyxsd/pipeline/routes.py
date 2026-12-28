@@ -224,6 +224,16 @@ class RouteCandidate:
     A formula candidate records its formula ID. ``step_transports`` has one
     selected-or-fallback transport per step, and ``transport`` is set only when
     a single distinct transport represents the whole chain.
+    ``eligibility`` separates structural fitness from local readiness:
+    ``ineligible`` means the declared graph, formula constraints, loss policy,
+    or route preferences make the route unusable in every environment, and
+    ``structural_remediation`` names those reasons. An ineligible route is
+    always ``blocked`` and no provider probe or resource check runs for it.
+    An ``eligible`` route has empty ``structural_remediation``; its ``status``
+    is the local readiness verdict and ``remediation`` lists every failure.
+
+    :raises ValueError: ``eligibility`` is unknown, disagrees with
+        ``structural_remediation``, or an ineligible route is not blocked.
     """
 
     id: str
@@ -239,6 +249,8 @@ class RouteCandidate:
     formula_id: str | None = None
     transport: str | None = None
     step_transports: tuple[str, ...] = ()
+    eligibility: Literal["eligible", "ineligible"] = "eligible"
+    structural_remediation: tuple[Remediation, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "steps", tuple(self.steps))
@@ -246,6 +258,15 @@ class RouteCandidate:
         object.__setattr__(self, "probes", tuple(self.probes))
         object.__setattr__(self, "remediation", tuple(self.remediation))
         object.__setattr__(self, "loss", tuple(self.loss))
+        object.__setattr__(self, "structural_remediation", tuple(self.structural_remediation))
+        if self.eligibility not in ("eligible", "ineligible"):
+            raise ValueError("eligibility must be 'eligible' or 'ineligible'")
+        if (self.eligibility == "ineligible") != bool(self.structural_remediation):
+            raise ValueError(
+                "eligibility is 'ineligible' exactly when structural_remediation is not empty"
+            )
+        if self.eligibility == "ineligible" and self.status != "blocked":
+            raise ValueError("an ineligible route must have status 'blocked'")
         transports = tuple(self.step_transports)
         if len(transports) != len(self.steps):
             raise ValueError("step_transports must contain one transport for each step")
@@ -256,7 +277,11 @@ class RouteCandidate:
 
 @dataclass(frozen=True, slots=True)
 class RouteSet:
-    """Ranked available routes followed by blocked routes, with omitted counts."""
+    """Ranked available routes followed by blocked routes, with omitted counts.
+
+    Ineligible candidates are blocked; :attr:`RouteCandidate.eligibility`
+    distinguishes them from routes that only lack local setup.
+    """
 
     available: tuple[RouteCandidate, ...] = ()
     blocked: tuple[RouteCandidate, ...] = ()
@@ -501,10 +526,13 @@ class RoutePlanner:
         bindings, guarantees, preservation, resources, and requirements without prescribing
         transform edges. Every simple path within the search budget is
         returned; ranking orders available and blocked candidates without
-        removing direct or indirect alternatives. When ``declared_only`` is
-        true, discovery skips provider probes, local requirement checks, and
-        resource reads: candidates describe the declared graph and each step
-        names its first declared mode transport.
+        removing direct or indirect alternatives. A candidate whose declared
+        structure cannot satisfy the formula or the preferences is
+        ``ineligible`` and reported without any provider probe; an eligible
+        candidate is ``available`` or ``blocked`` by local readiness alone.
+        When ``declared_only`` is true, discovery skips provider probes, local
+        requirement checks, and resource reads: candidates describe the
+        declared graph and each step names its first declared mode transport.
 
         :raises RoutePlanningError: The search budget was exhausted, settings
             require a compiled association program, a formula selection does
@@ -1222,10 +1250,71 @@ class RoutePlanner:
         dynamic_remediations: list[Remediation] = []
         step_transports: list[str] = []
         formula = context.formula
+        loss = tuple(sorted({tag for edge in path for tag in edge.loss}))
+        total_cost = sum(edge.cost for edge in path)
+        # Structural issues are declared facts that no local check can change,
+        # so they are settled before any provider probe or resource read runs.
+        structural_before_ports: list[Remediation] = []
+        for edge in path:
+            if edge.disabled and edge.synthetic is not None:
+                structural_before_ports.append(self._disabled_remediation(edge.synthetic))
+        if target_mismatch:
+            candidate = cast(StylesheetCandidate, path[-1].synthetic)
+            structural_before_ports.append(
+                Remediation(
+                    f"stylesheet candidate {candidate.id} produces generic application/xml, "
+                    f"which does not establish target {_format_key(target)}",
+                    capabilities=(_XSLT_CAPABILITY,),
+                )
+            )
+        if context.base_error is not None:
+            structural_before_ports.append(context.base_error)
+        if context.extension_error is not None:
+            structural_before_ports.append(context.extension_error)
+        structural_after_ports: list[Remediation] = []
+        if formula is not None:
+            if formula.profile is not None and (
+                context.profile is None or context.profile.base_id != formula.profile.id
+            ):
+                structural_after_ports.append(
+                    Remediation(
+                        f"{formula.formula.id} requires profile {formula.profile.id} on its "
+                        "input. Use the formula's profile or run the formula separately with "
+                        "its own profile."
+                    )
+                )
+            structural_after_ports.extend(
+                Remediation(message)
+                for message in _route_guarantee_errors(
+                    formula.formula, tuple(edge.record for edge in path)
+                )
+            )
+        unaccepted = sorted(set(loss) - preferences.accepted_loss)
+        if unaccepted:
+            structural_after_ports.append(
+                Remediation("route declares unaccepted loss: " + ", ".join(unaccepted))
+            )
+        if len(path) > preferences.max_steps:
+            structural_after_ports.append(
+                Remediation(
+                    f"route has {len(path)} steps, exceeding max_steps={preferences.max_steps}",
+                    configuration_keys=("max_steps",),
+                )
+            )
+        if preferences.max_cost is not None and total_cost > preferences.max_cost:
+            structural_after_ports.append(
+                Remediation(
+                    f"route cost exceeds max_cost={preferences.max_cost}",
+                    configuration_keys=("max_cost",),
+                )
+            )
         skip_dynamic = (
             context.declared_only
             or context.extension_error is not None
             or (bool(context.formula_issues) and not context.formula_requires_trusted)
+            or bool(structural_before_ports)
+            or bool(structural_after_ports)
+            or self._ports_missing(context, path)
         )
         source_node = "input"
         current = context.source
@@ -1363,24 +1452,8 @@ class RoutePlanner:
             current = edge.output_format
             source_node = step_id
         plan = ProcessingPlan(_prune(nodes, source_node), source_node)
-        loss = tuple(sorted({tag for step in steps for tag in step.loss}))
         static_remediations: list[Remediation] = []
-        for edge in path:
-            if edge.disabled and edge.synthetic is not None:
-                static_remediations.append(self._disabled_remediation(edge.synthetic))
-        if target_mismatch:
-            candidate = cast(StylesheetCandidate, path[-1].synthetic)
-            static_remediations.append(
-                Remediation(
-                    f"stylesheet candidate {candidate.id} produces generic application/xml, "
-                    f"which does not establish target {_format_key(target)}",
-                    capabilities=(_XSLT_CAPABILITY,),
-                )
-            )
-        if context.base_error is not None:
-            static_remediations.append(context.base_error)
-        if context.extension_error is not None:
-            static_remediations.append(context.extension_error)
+        static_remediations.extend(structural_before_ports)
         if missing_bindings or missing_views:
             parts = []
             if missing_bindings:
@@ -1390,54 +1463,16 @@ class RoutePlanner:
             if missing_views:
                 parts.append("missing required views: " + ", ".join(sorted(set(missing_views))))
             static_remediations.append(Remediation("; ".join(parts)))
-        if formula is not None:
-            if formula.profile is not None and (
-                context.profile is None or context.profile.base_id != formula.profile.id
-            ):
-                static_remediations.append(
-                    Remediation(
-                        f"{formula.formula.id} requires profile {formula.profile.id} on its "
-                        "input. Use the formula's profile or run the formula separately with "
-                        "its own profile."
-                    )
-                )
-            static_remediations.extend(
-                Remediation(message)
-                for message in _route_guarantee_errors(
-                    formula.formula, tuple(edge.record for edge in path)
-                )
-            )
-        unaccepted = sorted(set(loss) - preferences.accepted_loss)
-        if unaccepted:
-            static_remediations.append(
-                Remediation("route declares unaccepted loss: " + ", ".join(unaccepted))
-            )
-        if len(steps) > preferences.max_steps:
-            static_remediations.append(
-                Remediation(
-                    f"route has {len(steps)} steps, exceeding max_steps={preferences.max_steps}",
-                    configuration_keys=("max_steps",),
-                )
-            )
-        if (
-            preferences.max_cost is not None
-            and sum(step.cost for step in steps) > preferences.max_cost
-        ):
-            static_remediations.append(
-                Remediation(
-                    f"route cost exceeds max_cost={preferences.max_cost}",
-                    configuration_keys=("max_cost",),
-                )
-            )
-        remediation = _dedupe(
-            [
-                *static_remediations,
-                *context.formula_issues,
-                *dynamic_remediations,
-            ]
+        static_remediations.extend(structural_after_ports)
+        structural_remediation = _dedupe(static_remediations)
+        # Local readiness is assessed only for a structurally eligible route:
+        # no setup can make an ineligible route selectable.
+        local_remediations = (
+            () if structural_remediation else (*context.formula_issues, *dynamic_remediations)
         )
+        remediation = _dedupe([*static_remediations, *local_remediations])
         candidate_id = self._route_id(context, path, gate_actions, target)
-        self._static_blocked[candidate_id] = bool(static_remediations)
+        self._static_blocked[candidate_id] = bool(structural_remediation)
         transports = tuple(step_transports)
         single_transport = transports[0] if transports and len(set(transports)) == 1 else None
         return RouteCandidate(
@@ -1450,11 +1485,42 @@ class RoutePlanner:
             remediation,
             min(edge.fidelity_rank for edge in path),
             loss,
-            sum(step.cost for step in steps),
+            total_cost,
             formula_id=None if formula is None else str(formula.formula.id),
             transport=single_transport,
             step_transports=transports,
+            eligibility="ineligible" if structural_remediation else "eligible",
+            structural_remediation=structural_remediation,
         )
+
+    @staticmethod
+    def _ports_missing(context: _Context, path: tuple[_Edge, ...]) -> bool:
+        """Whether any edge names a required binding or view the profile lacks.
+
+        Gate nodes added while building a route never share an ID with a
+        binding or view node, so base-plan membership answers this before any
+        step is built.
+        """
+        formula = context.formula
+        for index, edge in enumerate(path):
+            bindings = (
+                (*formula.formula.required_bindings, *edge.required_bindings)
+                if index == 0 and formula is not None
+                else edge.required_bindings
+            )
+            for name in bindings:
+                node_id = context.bindings.get(name)
+                if node_id is None or (
+                    not context.declared_only and node_id not in context.base_nodes
+                ):
+                    return True
+            for name in edge.required_views:
+                node_id = context.views.get(name)
+                if node_id is None or (
+                    not context.declared_only and node_id not in context.base_nodes
+                ):
+                    return True
+        return False
 
     @staticmethod
     def _disabled_remediation(candidate: StylesheetCandidate) -> Remediation:

@@ -43,6 +43,7 @@ from tests.pipeline.test_formula_routes import (
     Calls,
     Converter,
     formula_files,
+    preservation_manifest,
 )
 from tests.providers.provider_fakes import Point, entry_point
 from tests.test_pipeline_cli import install_catalog, simple_catalog
@@ -1045,5 +1046,91 @@ setup = { summary = "Install the deferred tool." }
             )
             assert deferred["state"] == "unverified"
             assert deferred["evidence"] == "requires trusted-local execution"
+
+    anyio.run(scenario)
+
+
+def test_mcp_reports_structural_ineligibility_without_a_retry_offer(tmp_path, monkeypatch):
+    reason = f"transform {DIRECT} does not preserve lexical-values"
+    files = formula_files(preservation_manifest(normalizing="bar-to-foo-direct"))
+    scene = make_scene(tmp_path, files=_scene_files(files))
+    config = make_config(
+        scene,
+        document="input.xml",
+        source_format=BAR,
+        target_format=FOO,
+        formula=FORMULA,
+    )
+    result = direct(make_operation(scene, config, "routes"))
+    normalizing = _by_chain(result["routes"], (DIRECT_STEP,))
+    indirect = _by_chain(result["routes"], (VIA_BAR_HTML, VIA_HTML_FOO))
+    assert normalizing["status"] == "blocked"
+    assert normalizing["eligibility"] == "ineligible"
+    assert [item["summary"] for item in normalizing["structural_remediation"]] == [reason]
+    assert normalizing["remediation"] == normalizing["structural_remediation"]
+    assert indirect["eligibility"] == "eligible"
+    assert indirect["structural_remediation"] == []
+    assert indirect["remediation"] != []
+    worker_setup = result["setup"]
+    worker_route = next(item for item in worker_setup["routes"] if item["id"] == normalizing["id"])
+    assert worker_route["state"] == "ineligible"
+    assert [item["command"] for item in worker_route["instructions"]] == [reason]
+    worker_out = tmp_path / "worker-out"
+    worker_out.mkdir()
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=normalizing["id"],
+                outputs=("foo.xml",),
+                output_directory=str(worker_out),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    assert "requires_trusted" not in fault.details
+    assert [item["state"] for item in fault.details["setup"]["routes"]] == ["ineligible"]
+    assert list(worker_out.iterdir()) == []
+
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            await upload_files(client, workspace, _mcp_files(files))
+            common = {
+                "workspace_id": workspace,
+                "document": {"path": "input.xml"},
+                "catalog_manifests": [{"path": "catalog.toml"}],
+                "source_format": BAR,
+                "target_format": FOO,
+            }
+            result, payload = await call(
+                client, "pyxsd_pipeline_routes", {**common, "formula": FORMULA}
+            )
+            assert not result.is_error, payload
+            listed = _by_chain(payload["data"]["routes"], (DIRECT_STEP,))
+            assert listed["eligibility"] == "ineligible"
+            assert [item["summary"] for item in listed["structural_remediation"]] == [reason]
+            assert (
+                _by_chain(payload["data"]["routes"], (VIA_BAR_HTML, VIA_HTML_FOO))["eligibility"]
+                == "eligible"
+            )
+            setup_route = next(
+                item for item in payload["data"]["setup"]["routes"] if item["id"] == listed["id"]
+            )
+            assert setup_route["state"] == "ineligible"
+            assert [item["command"] for item in setup_route["instructions"]] == [reason]
+            run = await client.call_tool(
+                "pyxsd_pipeline_run", dict(common, route_id=listed["id"], outputs=["foo.xml"])
+            )
+            assert run.is_error
+            fault = structured(run)["data"]["fault"]
+            assert fault["code"] == "route-blocked"
+            assert "requires_trusted" not in fault["details"]
+            assert [item["state"] for item in fault["details"]["setup"]["routes"]] == ["ineligible"]
+            assert [
+                item["command"] for item in fault["details"]["setup"]["routes"][0]["instructions"]
+            ] == [reason]
 
     anyio.run(scenario)

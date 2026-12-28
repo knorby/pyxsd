@@ -680,7 +680,7 @@ def _setup_blocked(report: SetupReport) -> bool:
             for item in group
         )
         or any(item.state == "blocked" for item in report.modes)
-        or any(item.state == "blocked" for item in report.routes)
+        or any(item.state in ("blocked", "ineligible") for item in report.routes)
     )
 
 
@@ -725,9 +725,12 @@ def _print_setup(report: SetupReport, *, json_mode: bool, checked: bool) -> None
                 print(
                     f"    step {step.transform_id} ({step.transport}) requirements: {requirements}"
                 )
+            # Structural ineligibility is not a setup problem, so its guidance
+            # is labeled apart from the remediation of a blocked route.
+            label = "structural" if route.state == "ineligible" else "remediation"
             for item in route.instructions:
                 channel = "" if item.channel is None else f"{item.channel}: "
-                print(f"    remediation: {channel}{item.command}")
+                print(f"    {label}: {channel}{item.command}")
 
 
 def _cmd_catalog_setup(ctx: _Context, args: argparse.Namespace) -> int:
@@ -1277,7 +1280,15 @@ def _cmd_pipeline_inspect(ctx: _Context, args: argparse.Namespace) -> int:
 
 
 def _routes_human(payload: dict[str, Any]) -> None:
-    for label, routes in (("available", payload["available"]), ("blocked", payload["blocked"])):
+    # Structurally ineligible routes are blocked, but their reasons are not
+    # setup blockers, so they get their own section and label.
+    ineligible = [route for route in payload["blocked"] if route["eligibility"] == "ineligible"]
+    blocked = [route for route in payload["blocked"] if route["eligibility"] != "ineligible"]
+    for label, routes, reason in (
+        ("available", payload["available"], "remediation"),
+        ("blocked", blocked, "remediation"),
+        ("ineligible", ineligible, "structural"),
+    ):
         print(f"{label} routes: {len(routes)}")
         for route in routes:
             steps = " -> ".join(step["transform_id"] for step in route["steps"])
@@ -1295,7 +1306,7 @@ def _routes_human(payload: dict[str, Any]) -> None:
                 requirements = ", ".join(step.get("requirement_ids", ())) or "none"
                 print(f"    step {step['transform_id']} ({transport}) requirements: {requirements}")
             for item in route["remediation"]:
-                print(f"    remediation: {item['summary']}")
+                print(f"    {reason}: {item['summary']}")
 
 
 def _extension_policy(args: argparse.Namespace):

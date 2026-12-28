@@ -2041,7 +2041,7 @@ def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains()
     from pyxsd.mcp.pipeline_worker import _align_setup_routes
     from pyxsd.pipeline.routes import RouteSet
 
-    def candidate(route_id, status, remediation=()):
+    def candidate(route_id, status, remediation=(), *, eligibility="eligible", structural=()):
         step = SimpleNamespace(
             transform_id=TO_XHTML_ID,
             requirement_ids=(),
@@ -2054,6 +2054,8 @@ def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains()
             steps=(step,),
             step_transports=("in-process",),
             remediation=remediation,
+            eligibility=eligibility,
+            structural_remediation=structural,
         )
 
     report = SetupReport("catalog:demo/formula/test@1", None, "linux", (), (), (), ())
@@ -2061,7 +2063,16 @@ def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains()
         report,
         RouteSet(
             (candidate("route-available", "available"),),
-            (candidate("route-blocked", "blocked", (SimpleNamespace(summary="Fix it."),)),),
+            (
+                candidate("route-blocked", "blocked", (SimpleNamespace(summary="Fix it."),)),
+                candidate(
+                    "route-ineligible",
+                    "blocked",
+                    (SimpleNamespace(summary="Normalizes values."),),
+                    eligibility="ineligible",
+                    structural=(SimpleNamespace(summary="Normalizes values."),),
+                ),
+            ),
             0,
             0,
         ),
@@ -2071,6 +2082,10 @@ def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains()
     assert by_id["route-available"].instructions == ()
     assert by_id["route-blocked"].state == "blocked"
     assert [item.command for item in by_id["route-blocked"].instructions] == ["Fix it."]
+    assert by_id["route-ineligible"].state == "ineligible"
+    assert [item.command for item in by_id["route-ineligible"].instructions] == [
+        "Normalizes values."
+    ]
 
 
 def test_candidate_extension_gate_checks_formula_extensions(monkeypatch):

@@ -3278,8 +3278,12 @@ def test_routes_human_output(cli, workspace, fake_providers, capsys):
     out = capsys.readouterr().out
     assert "available routes:" in out
     assert DIRECT_ID in out
-    assert "blocked routes:" in out
-    assert "remediation:" in out
+    assert "blocked routes: 0" in out
+    # A route whose required bindings and views no profile supplies is
+    # structurally ineligible, not a setup blocker, and is labeled apart.
+    assert "ineligible routes: 1" in out
+    assert "structural: missing required bindings: invoice" in out
+    assert "remediation:" not in out
 
 
 def test_routes_without_format_selects_unique_candidate(cli, workspace, fake_providers, capsys):

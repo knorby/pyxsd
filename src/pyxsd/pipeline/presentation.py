@@ -820,6 +820,13 @@ class RouteStepDTO:
 class RouteDTO:
     """One route candidate. Its executable plan stays outside the DTO;
     ``plan_identity`` and ``plan_terminal`` address it by identity.
+    ``eligibility`` is ``ineligible`` when the route's declared structure
+    cannot satisfy its formula or preferences; ``structural_remediation``
+    then names those reasons and is empty for an ``eligible`` route.
+
+    :raises TypeError: ``steps``, ``probes``, ``remediation``, or
+        ``structural_remediation`` holds a value of the wrong type.
+    :raises ValueError: ``eligibility`` is not ``eligible`` or ``ineligible``.
     """
 
     id: str
@@ -837,6 +844,8 @@ class RouteDTO:
     transport: str | None = None
     step_transports: tuple[str, ...] = ()
     intermediate_formats: tuple[FormatDTO, ...] = ()
+    eligibility: str = "eligible"
+    structural_remediation: tuple[RemediationDTO, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("id", "status", "plan_identity", "plan_terminal"):
@@ -859,9 +868,18 @@ class RouteDTO:
         object.__setattr__(
             self, "remediation", _nested_tuple(self.remediation, "remediation", RemediationDTO)
         )
+        object.__setattr__(
+            self,
+            "structural_remediation",
+            _nested_tuple(self.structural_remediation, "structural_remediation", RemediationDTO),
+        )
         object.__setattr__(self, "fidelity_rank", _require_int(self.fidelity_rank, "fidelity_rank"))
         object.__setattr__(self, "loss", _str_tuple(self.loss, "loss"))
         object.__setattr__(self, "total_cost", _require_int(self.total_cost, "total_cost"))
+        eligibility = _identity_text(self.eligibility, "eligibility")
+        if eligibility not in ("eligible", "ineligible"):
+            raise ValueError("eligibility must be 'eligible' or 'ineligible'")
+        object.__setattr__(self, "eligibility", eligibility)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2031,6 +2049,10 @@ def _route_dto(route: RouteCandidate) -> RouteDTO:
                 _format_dto(route.steps[0].input_format),
                 *(_format_dto(step.output_format) for step in route.steps),
             )
+        ),
+        eligibility=route.eligibility,
+        structural_remediation=tuple(
+            cast(RemediationDTO, _remediation_dto(item)) for item in route.structural_remediation
         ),
     )
 

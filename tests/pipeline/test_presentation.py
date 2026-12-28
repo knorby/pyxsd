@@ -372,6 +372,8 @@ def _route(
     *,
     remediation: tuple[Remediation, ...] = (),
     probes: tuple[ProviderProbe, ...] = (),
+    eligibility: str = "eligible",
+    structural_remediation: tuple[Remediation, ...] = (),
 ) -> RouteCandidate:
     return RouteCandidate(
         route_id,
@@ -385,6 +387,19 @@ def _route(
         loss=("style",),
         total_cost=2,
         step_transports=("in-process",),
+        eligibility=eligibility,  # type: ignore[arg-type]
+        structural_remediation=structural_remediation,
+    )
+
+
+def _ineligible(route_id: str) -> RouteCandidate:
+    structural = Remediation("transform catalog:demo/transform/convert@1 does not preserve lexical")
+    return _route(
+        route_id,
+        "blocked",
+        remediation=(structural,),
+        eligibility="ineligible",
+        structural_remediation=(structural,),
     )
 
 
@@ -942,6 +957,97 @@ def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
     assert empty.available == () and empty.blocked == ()
     assert empty.total_available == 0 and empty.total_blocked == 0
     assert empty.available_truncated is False and empty.blocked_truncated is False
+
+
+def test_present_routes_projects_structural_eligibility_separately() -> None:
+    ineligible = _ineligible("route-i")
+    blocked = _route("route-b", "blocked", remediation=(_remediation(),))
+    dto = present_routes(RouteSet((_route("route-a"),), (blocked, ineligible)))
+    assert dto.available[0].eligibility == "eligible"
+    assert dto.available[0].structural_remediation == ()
+    assert dto.blocked[0].eligibility == "eligible"
+    assert dto.blocked[0].structural_remediation == ()
+    assert dto.blocked[0].remediation[0].summary == "Install the provider or choose an alternative."
+    assert dto.blocked[1].eligibility == "ineligible"
+    assert dto.blocked[1].status == "blocked"
+    assert [item.summary for item in dto.blocked[1].structural_remediation] == [
+        "transform catalog:demo/transform/convert@1 does not preserve lexical"
+    ]
+    assert _json(dto).count("ineligible") == 1
+    with pytest.raises(ValueError, match="eligibility must be"):
+        RouteDTO("route-x", "blocked", "plan-hash", "v", eligibility="unknown")
+    with pytest.raises(TypeError, match="structural_remediation"):
+        RouteDTO(
+            "route-x",
+            "blocked",
+            "plan-hash",
+            "v",
+            structural_remediation=(Remediation("not a DTO"),),
+        )
+
+
+def test_cli_labels_structural_ineligibility_separately_from_setup_blockers(capsys) -> None:
+    from pyxsd import pipeline_cli
+    from pyxsd.catalog import SetupInstruction, SetupReport, SetupRoute, SetupRouteStep
+
+    structural = Remediation("transform catalog:demo/transform/convert@1 does not preserve lexical")
+    ineligible = _ineligible("route-i")
+    blocked = _route("route-b", "blocked", remediation=(_remediation(),))
+    payload = asdict(present_routes(RouteSet((), (blocked, ineligible))))
+    pipeline_cli._routes_human(payload)
+    out = capsys.readouterr().out
+    assert "blocked routes: 1" in out
+    assert "ineligible routes: 1" in out
+    blocked_section, ineligible_section = out.split("ineligible routes:")
+    assert "route-b" in blocked_section.split("blocked routes:")[1]
+    assert "remediation: Install the provider or choose an alternative." in blocked_section
+    assert "route-i" in ineligible_section
+    assert "remediation:" not in ineligible_section
+    assert f"structural: {structural.summary}" in ineligible_section
+
+    step = SetupRouteStep("t", "in-process", ())
+    report = SetupReport(
+        "f",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (
+            SetupRoute(
+                "route-b",
+                "blocked",
+                (step,),
+                ("format/a@1",),
+                (SetupInstruction(None, "Install the provider."),),
+            ),
+            SetupRoute(
+                "route-i",
+                "ineligible",
+                (step,),
+                ("format/a@1",),
+                (SetupInstruction(None, structural.summary),),
+            ),
+        ),
+    )
+    pipeline_cli._print_setup(report, json_mode=False, checked=True)
+    out = capsys.readouterr().out
+    assert "route-b blocked t" in out
+    assert "remediation: Install the provider." in out
+    assert "route-i ineligible t" in out
+    assert f"structural: {structural.summary}" in out
+    assert "all requirements available" not in out
+    assert pipeline_cli._setup_blocked(report) is True
+    eligible = SetupReport(
+        "f",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (SetupRoute("route-b", "declared", (step,)), SetupRoute("route-a", "available", (step,))),
+    )
+    assert pipeline_cli._setup_blocked(eligible) is False
 
 
 # -- plan ------------------------------------------------------------------------

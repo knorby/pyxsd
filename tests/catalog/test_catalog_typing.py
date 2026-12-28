@@ -99,7 +99,7 @@ def reports(catalog: Catalog, store: VerifiedResourceStore) -> None:
     step = SetupRouteStep("demo:transform/x@1", "in-process", ("demo:requirement/x@1",))
     route = SetupRoute("route-1", "available", (step,), ("format/a@1",), ())
     assert_type(route.id, str)
-    assert_type(route.state, Literal["declared", "available", "blocked"])
+    assert_type(route.state, Literal["declared", "available", "blocked", "ineligible"])
     assert_type(route.steps, tuple[SetupRouteStep, ...])
     assert_type(route.intermediate_formats, tuple[str, ...])
     assert_type(route.instructions, tuple[SetupInstruction, ...])
