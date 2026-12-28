@@ -540,7 +540,7 @@ def test_agents_file_keeps_durable_rules_and_drops_temporary_working_notes():
         assert token in lowered, token
     assert _has_sentence(_agents(), "max_expansions", "RoutePlanningError", lower=True)
     for sentence in _lower_sentences(_agents()):
-        if "routeplanningererror" in sentence:
+        if "routeplanningerror" in sentence:
             assert "max_steps" not in sentence, sentence
             assert "max_cost" not in sentence, sentence
 
@@ -675,7 +675,7 @@ def test_guides_name_only_max_expansions_as_a_planning_error():
         assert _has_sentence(text, "max_steps", "max_cost", "ineligible", lower=True), name
         # No sentence may claim the step or cost budget raises RoutePlanningError.
         for sentence in _lower_sentences(text):
-            if "routeplanningererror" in sentence:
+            if "routeplanningerror" in sentence:
                 assert "max_steps" not in sentence, (name, sentence)
                 assert "max_cost" not in sentence, (name, sentence)
         assert "a `max_steps`, `max_cost`, or `max_expansions` limit" not in lowered, name
