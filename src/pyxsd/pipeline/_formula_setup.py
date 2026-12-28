@@ -104,24 +104,21 @@ class _RoutePreflight(FormulaPreflight):
         if cached is not None:
             return cached
         try:
-            if record.id not in self.views:
-                authorized = None
-                if type(self.policy).read is not CatalogResourcePolicy.read:
-                    authorized = self.policy.read(str(record.id), base=None, purpose="schema")
-                view = _resolve_record(
-                    self.policy,
-                    record,
-                    base=None,
-                    purpose="schema",
-                    refresh=False,
-                    allow_network=False,
-                )
-                content = view.read_bytes()
-                if authorized is not None and authorized.content != content:
-                    raise ResourceVerificationError(
-                        "policy bytes differ from the verified resource"
-                    )
-                self.views[record.id] = view
+            authorized = None
+            if type(self.policy).read is not CatalogResourcePolicy.read:
+                authorized = self.policy.read(str(record.id), base=None, purpose="schema")
+            view = _resolve_record(
+                self.policy,
+                record,
+                base=None,
+                purpose="schema",
+                refresh=False,
+                allow_network=False,
+            )
+            content = view.read_bytes()
+            if authorized is not None and authorized.content != content:
+                raise ResourceVerificationError("policy bytes differ from the verified resource")
+            self.views[record.id] = view
         except _RESOURCE_ERRORS as error:
             outcome: _Outcome = ("unverified", str(error))
         else:
