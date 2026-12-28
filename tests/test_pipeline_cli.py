@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.catalog.test_distribution import catalog_points, drop_packages, install_distribution
 from tests.catalog.test_sources import StreamSource
 from tests.providers.provider_fakes import Point, entry_point
 
@@ -337,15 +338,16 @@ def read_stderr_json(capsys):
     return json.loads(capsys.readouterr().err)
 
 
-def install_catalog(monkeypatch, data, *, overrides=()):
+def install_catalog(monkeypatch, data, *, overrides=(), include_core=False):
     source = StreamSource(data, overrides=overrides)
     point = Point(
         entry_point("test", "demo_pkg:catalog", group="pyxsd.catalog"),
         lambda: source,
     )
+    installed = (*catalog_points("pyxsd"), point) if include_core else (point,)
     monkeypatch.setattr(
         "pyxsd.catalog.sources.importlib.metadata.entry_points",
-        lambda *, group: (point,) if group == "pyxsd.catalog" else (),
+        lambda *, group: installed if group == "pyxsd.catalog" else (),
     )
     return point
 
@@ -981,30 +983,63 @@ def test_budget_hint_uses_nested_error_and_ignores_unrelated_keys():
     )
 
 
-def test_provider_registry_binds_builtin_xslt(tmp_path):
-    """A catalog record naming the bundled XSLT provider resolves to it."""
-    manifest = tmp_path / "catalog.toml"
-    manifest.write_text(
-        """
+def test_providers_show_binds_builtin_xslt(cli, capsys):
+    provider = "catalog:pyxsd/provider/xslt@1"
+    assert cli(["providers", "show", provider, "--json"]) == 0
+    payload = read_stdout_json(capsys)
+    assert payload["record"]["id"] == provider
+    assert payload["probe"]["available"]
+    assert payload["probe"]["capabilities"] == ["transform.xslt"]
+
+
+@pytest.mark.parametrize(
+    ("distribution", "source_entry", "name", "declared_distribution", "implementation"),
+    [
+        ("impostor", "pyxsd", "xslt", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider"),
+        ("pyxsd", "other", "xslt", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider"),
+        ("pyxsd", "pyxsd", "other", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider"),
+        ("pyxsd", "pyxsd", "xslt", "impostor", "pyxsd.pipeline.xslt:XsltProvider"),
+        ("pyxsd", "pyxsd", "xslt", "pyxsd", "impostor:provider"),
+        (None, None, "xslt", "pyxsd", "pyxsd.pipeline.xslt:XsltProvider"),
+    ],
+)
+def test_provider_registry_does_not_bind_copied_xslt(
+    monkeypatch, tmp_path, distribution, source_entry, name, declared_distribution, implementation
+):
+    manifest = f"""\
 catalog_version = 1
-manifest_id = "test_pipeline_cli/4"
-namespace = "demo"
+manifest_id = "providers"
+namespace = "pyxsd"
 manifest_revision = "1"
 
-[providers.xslt]
-revision = "builtin-1"
+[providers.{name}]
+revision = "1"
 kind = "python"
-distribution = "pyxsd"
-entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+distribution = "{declared_distribution}"
+entry_point = "{implementation}"
 capabilities = ["transform.xslt"]
-""",
-        encoding="utf-8",
-    )
-    catalog = Catalog.load([FileCatalogSource(str(manifest))])
+"""
+    if distribution is None:
+        path = tmp_path / "providers.toml"
+        path.write_text(manifest, encoding="utf-8")
+        catalog = Catalog.load([FileCatalogSource(path)])
+    else:
+        install_distribution(
+            tmp_path, distribution=distribution, entry_point_name=source_entry, manifest=manifest
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        try:
+            catalog = Catalog.discover(
+                entry_points=lambda: (
+                    point
+                    for point in catalog_points(distribution)
+                    if point.value == "example_catalog.manifests"
+                )
+            )
+        finally:
+            drop_packages("example_catalog")
     registry = pipeline_cli._make_provider_registry(catalog, CatalogSettings())
-    probe = registry.probe("catalog:demo/provider/xslt@builtin-1")
-    assert probe.available is True
-    assert "transform.xslt" in probe.capabilities
+    assert not registry.probe(f"catalog:pyxsd/provider/{name}@1").available
 
 
 def test_catalog_verify_rejects_allow_network(cli, workspace, capsys):

@@ -26,6 +26,7 @@ __all__ = [
     "ManifestOffer",
     "ManifestStream",
     "PackageCatalogSource",
+    "core_catalog_source",
 ]
 
 GROUP = "pyxsd.catalog"
@@ -425,6 +426,16 @@ class PackageCatalogSource:
 
     def _source_id(self, manifest_path: str) -> str:
         return f"package:{self.package.anchor}:{manifest_path}"
+
+
+def core_catalog_source() -> PackageCatalogSource:
+    """Return the recursive package source for the catalog manifests shipped by core.
+
+    :meth:`~pyxsd.catalog.Catalog.discover` uses this factory through the
+    ``pyxsd.catalog`` entry-point group. Constructing the source does not
+    read manifests or import provider implementations.
+    """
+    return PackageCatalogSource("pyxsd", recursive=True)
 
 
 def _distribution_name(distribution: object) -> str:

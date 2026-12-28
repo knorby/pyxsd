@@ -447,18 +447,11 @@ revision = "1"
 representation = "xdm-document"
 media_type = "application/xhtml+xml"
 
-[providers.xslt]
-revision = "1"
-kind = "python"
-distribution = "not-installed"
-entry_point = "pyxsd.pipeline.xslt:XsltProvider"
-capabilities = ["transform.xslt"]
-
 [transforms.to-xhtml]
 revision = "1"
 input = "format/drawing@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "catalog:pyxsd/provider/xslt@1"
 capability = "transform.xslt"
 settings = {{ stylesheet = "resource/view@1" }}
 
@@ -548,7 +541,7 @@ def installed_catalog(tmp_path, monkeypatch):
         encoding="ascii",
     )
     dist = importlib.metadata.Distribution.at(info)
-    points = list(dist.entry_points)
+    points = (*importlib.metadata.entry_points(group="pyxsd.catalog"), *dist.entry_points)
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(
         importlib.metadata,

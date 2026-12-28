@@ -1,0 +1,12 @@
+catalog_version = 1
+manifest_id = "providers"
+namespace = "pyxsd"
+manifest_revision = "1"
+
+[providers.xslt]
+revision = "1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+description = "Run XSLT with the pyxsd processor."

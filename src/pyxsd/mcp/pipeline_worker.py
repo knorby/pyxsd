@@ -648,9 +648,8 @@ def _build_scene(
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import FetchMode
     from pyxsd.catalog.sources import ManifestOffer
-    from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
     from pyxsd.pipeline.facade import Pipeline
-    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.pipeline.xslt import _register_builtin_xslt
     from pyxsd.providers.registry import ProviderRegistry
 
     capture = capture_from_wire(operation.capture)
@@ -751,16 +750,7 @@ def _build_scene(
         entry_points=None if trusted else lambda: [],
         environment=environment_slices,
     )
-    formula_route = config.formula is not None or (
-        operation.route_id is not None and operation.route_id.startswith(_FORMULA_ROUTE_PREFIX)
-    )
-    for record in catalog.records.values():
-        if (
-            isinstance(record, ProviderRecord)
-            and "transform.xslt" in record.capabilities
-            and (not formula_route or record.entry_point == "pyxsd.pipeline.xslt:XsltProvider")
-        ):
-            registry.register(record, XsltProvider)
+    _register_builtin_xslt(catalog, registry)
     pipeline = Pipeline(
         catalog=catalog,
         providers=registry,

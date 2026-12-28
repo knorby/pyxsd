@@ -674,7 +674,7 @@ class PipelineService:
     ) -> tuple[dict[str, JsonValue], PageResult | None]:
         try:
             from pyxsd.catalog.records import ProviderRecord
-            from pyxsd.pipeline.xslt import XsltProvider
+            from pyxsd.pipeline.xslt import _register_builtin_xslt
             from pyxsd.pipeline_cli import _probe_dict, _record_dict
             from pyxsd.providers.registry import ProviderRegistry
 
@@ -682,9 +682,7 @@ class PipelineService:
                 capture, request.catalog_manifests, request.catalog_overrides
             )
             registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
-            for record in catalog.records.values():
-                if isinstance(record, ProviderRecord) and "transform.xslt" in (record.capabilities):
-                    registry.register(record, XsltProvider)
+            _register_builtin_xslt(catalog, registry)
             if request.action == "show":
                 if request.ref is None:
                     raise ToolError("invalid_argument", "Showing a provider requires ref")

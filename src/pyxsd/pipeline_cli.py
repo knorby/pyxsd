@@ -178,20 +178,14 @@ def _make_provider_registry(catalog, settings):
     """Build the provider registry for one invocation.
 
     The built-in XSLT implementation ships inside pyxsd rather than as a
-    ``pyxsd.providers`` entry point, so a catalog record naming it is bound
-    explicitly, as the trusted MCP worker does.
+    ``pyxsd.providers`` entry point. Only the installed core declaration is
+    bound explicitly.
     """
-    from pyxsd.catalog.records import ProviderRecord
-    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.pipeline.xslt import _register_builtin_xslt
     from pyxsd.providers.registry import ProviderRegistry
 
     registry = ProviderRegistry(catalog=catalog, settings=settings)
-    for record in catalog.records.values():
-        if (
-            isinstance(record, ProviderRecord)
-            and record.entry_point == "pyxsd.pipeline.xslt:XsltProvider"
-        ):
-            registry.register(record, XsltProvider)
+    _register_builtin_xslt(catalog, registry)
     return registry
 
 

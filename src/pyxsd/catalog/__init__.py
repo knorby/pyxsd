@@ -135,6 +135,7 @@ __all__ = [
     "XmlCatalogLimits",
     "XmlCatalogResolver",
     "build_bundle",
+    "core_catalog_source",
     "import_bundle",
     "install_bundle",
     "load_release_index",
@@ -260,6 +261,7 @@ if TYPE_CHECKING:
         ManifestOffer,
         ManifestStream,
         PackageCatalogSource,
+        core_catalog_source,
     )
 
 
@@ -435,6 +437,7 @@ def __getattr__(name: str) -> Any:
         "ManifestOffer",
         "ManifestStream",
         "PackageCatalogSource",
+        "core_catalog_source",
     ):
         from pyxsd.catalog import sources
 

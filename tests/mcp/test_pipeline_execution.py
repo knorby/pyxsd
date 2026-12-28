@@ -19,6 +19,7 @@ pytest.importorskip("anyio")
 pytest.importorskip("defusedxml")
 
 import anyio
+from tests.catalog.test_distribution import catalog_points
 from tests.mcp.test_pipeline_tools import (
     VALID,
     XHTML_ID,
@@ -101,13 +102,6 @@ revision = "1"
 representation = "binary"
 media_type = "application/pdf"
 
-[providers.xslt]
-revision = "1"
-kind = "python"
-distribution = "not-installed"
-entry_point = "demo-xslt"
-capabilities = ["transform.xslt"]
-
 [providers.demo-pdf]
 revision = "1"
 kind = "python"
@@ -136,7 +130,7 @@ resource = "resource/schema@1"
 revision = "1"
 input = "format/ubl@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "catalog:pyxsd/provider/xslt@1"
 capability = "transform.xslt"
 settings = { stylesheet = "resource/view@1" }
 
@@ -439,9 +433,10 @@ def fake_pdf_entry_point(monkeypatch):
     FAKE_CALLS.clear()
     FAKE_STATE["error"] = None
     point = Point(entry_point("demo-pdf", f"{__name__}:FakePdfProvider"), FakePdfProvider)
+    core = catalog_points("pyxsd")
 
     def installed_entry_points(*, group):
-        return (point,) if group == "pyxsd.providers" else ()
+        return (point,) if group == "pyxsd.providers" else core if group == "pyxsd.catalog" else ()
 
     monkeypatch.setattr(
         "pyxsd.providers.registry.importlib.metadata.entry_points", installed_entry_points
@@ -595,7 +590,11 @@ def test_trusted_local_installed_provider_route_and_chain_identity(tmp_path, fak
 
 
 def test_trusted_local_capability_without_installed_entry_point_is_blocked(tmp_path, monkeypatch):
-    monkeypatch.setattr("pyxsd.providers.registry.importlib.metadata.entry_points", lambda **_: ())
+    core = catalog_points("pyxsd")
+    monkeypatch.setattr(
+        "pyxsd.providers.registry.importlib.metadata.entry_points",
+        lambda *, group: core if group == "pyxsd.catalog" else (),
+    )
 
     async def scenario():
         async with connected(tmp_path, execution_backend="trusted-local") as (client, services):

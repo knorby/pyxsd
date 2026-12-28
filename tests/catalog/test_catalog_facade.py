@@ -142,6 +142,7 @@ EXPORTS = {
         "ManifestOffer",
         "ManifestStream",
         "PackageCatalogSource",
+        "core_catalog_source",
     ),
 }
 

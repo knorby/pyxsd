@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from tests.catalog.test_distribution import catalog_points
 
 pytest.importorskip("mcp")
 pytest.importorskip("pydantic")
@@ -60,7 +61,7 @@ SCHEMA_RES = "catalog:demo/resource/schema@1"
 REMOTE_RES = "catalog:demo/resource/remote@1"
 TO_XHTML_ID = "catalog:demo/transform/to-xhtml@1"
 TO_PDF_ID = "catalog:demo/transform/to-pdf-via-main@1"
-XSALT_PROVIDER = "catalog:demo/provider/xslt@1"
+XSLT_PROVIDER = "catalog:pyxsd/provider/xslt@1"
 MAIN_PROVIDER = "catalog:demo/provider/main@1"
 BASE_A = "https://example.test/invoice.xml"
 BASE_B = "https://example.test/other/invoice.xml"
@@ -107,13 +108,6 @@ revision = "1"
 representation = "binary"
 media_type = "application/pdf"
 
-[providers.xslt]
-revision = "1"
-kind = "python"
-distribution = "not-installed"
-entry_point = "demo-xslt"
-capabilities = ["transform.xslt"]
-
 [providers.main]
 revision = "1"
 kind = "python"
@@ -153,7 +147,7 @@ actions = [{id = "check-invoice", kind = "validate", schema = "schema/invoice@1"
 revision = "1"
 input = "format/ubl@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "catalog:pyxsd/provider/xslt@1"
 capability = "transform.xslt"
 settings = { stylesheet = "resource/view@1" }
 
@@ -233,10 +227,15 @@ async def upload_files(client, workspace, files):
 
 
 @pytest.fixture
-def no_installed_catalog(monkeypatch):
+def core_catalog_only(monkeypatch):
     import importlib.metadata
 
-    monkeypatch.setattr(importlib.metadata, "entry_points", lambda **_: ())
+    core = catalog_points("pyxsd")
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda *, group: core if group == "pyxsd.catalog" else (),
+    )
 
 
 def catalog_args(workspace):
@@ -330,7 +329,7 @@ def test_registration_annotations_and_strict_schemas(tmp_path):
     anyio.run(scenario)
 
 
-def test_catalog_records_providers_and_pagination(tmp_path, no_installed_catalog):
+def test_catalog_records_providers_and_pagination(tmp_path, core_catalog_only):
     async def scenario():
         async with connected(tmp_path, limits=Limits(enforced=True)) as (client, _services):
             workspace = await create_workspace(client)
@@ -399,18 +398,18 @@ def test_catalog_records_providers_and_pagination(tmp_path, no_installed_catalog
 
             _r, providers = await call(client, "pyxsd_providers", {**args, "action": "list"})
             entries = {p["record"]["id"]: p for p in providers["data"]["providers"]}
-            assert set(entries) == {XSALT_PROVIDER, MAIN_PROVIDER}
-            assert entries[XSALT_PROVIDER]["probe"]["available"] is True
-            assert "transform.xslt" in entries[XSALT_PROVIDER]["probe"]["capabilities"]
+            assert set(entries) == {XSLT_PROVIDER, MAIN_PROVIDER}
+            assert entries[XSLT_PROVIDER]["probe"]["available"] is True
+            assert "transform.xslt" in entries[XSLT_PROVIDER]["probe"]["capabilities"]
             main_probe = entries[MAIN_PROVIDER]["probe"]
             assert main_probe["available"] is False
             assert main_probe["remediation"]["summary"]
             _r, shown_provider = await call(
                 client,
                 "pyxsd_providers",
-                {**args, "action": "show", "ref": XSALT_PROVIDER},
+                {**args, "action": "show", "ref": XSLT_PROVIDER},
             )
-            assert shown_provider["data"]["record"]["id"] == XSALT_PROVIDER
+            assert shown_provider["data"]["record"]["id"] == XSLT_PROVIDER
             assert shown_provider["data"]["probe"]["available"] is True
             not_provider = await client.call_tool(
                 "pyxsd_providers", {**args, "action": "show", "ref": UBL_ID}
@@ -501,7 +500,7 @@ output = "format/installed-target@1"
     anyio.run(scenario)
 
 
-def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_catalog):
+def test_mcp_workspace_uses_core_without_an_addon_catalog(tmp_path, core_catalog_only):
     from tests.mcp.test_pipeline_worker import direct, make_config, make_operation, make_scene
 
     from pyxsd.mcp.pipeline_worker import _build_scene
@@ -514,7 +513,7 @@ def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_cat
         "catalog:demo/format/ubl@1",
         "catalog:demo/format/xhtml@1",
         "catalog:demo/format/pdf@1",
-        "catalog:demo/provider/xslt@1",
+        XSLT_PROVIDER,
         "catalog:demo/provider/main@1",
         "catalog:demo/resource/schema@1",
         "catalog:demo/resource/view@1",
@@ -537,9 +536,11 @@ def test_mcp_workspace_only_without_installed_catalog(tmp_path, no_installed_cat
             )
             assert result.is_error is False, listed
             assert listed["data"]["total"] == 12
-            assert all(
-                record["id"].startswith("catalog:demo/") for record in listed["data"]["records"]
-            )
+            assert {
+                record["id"]
+                for record in listed["data"]["records"]
+                if not record["id"].startswith("catalog:demo/")
+            } == {XSLT_PROVIDER}
 
     anyio.run(scenario)
 
@@ -594,7 +595,7 @@ def test_mcp_rejects_duplicate_catalog_id_across_sources(tmp_path):
     anyio.run(scenario)
 
 
-def test_catalog_fetch_verify_and_network_gate(tmp_path, no_installed_catalog):
+def test_catalog_fetch_verify_and_network_gate(tmp_path, core_catalog_only):
     async def scenario():
         async with connected(tmp_path) as (client, services):
             workspace = await create_workspace(client)
@@ -1727,7 +1728,10 @@ def test_pipeline_routes_compile_and_cli_identical_ids(tmp_path):
     facade_dir.mkdir()
     for name, text in base_files().items():
         (facade_dir / name).write_text(text, encoding="utf-8")
-    catalog = Catalog.load([FileCatalogSource(facade_dir / "catalog.toml")])
+    catalog = Catalog.discover(
+        [FileCatalogSource(facade_dir / "catalog.toml")],
+        entry_points=lambda: catalog_points("pyxsd"),
+    )
     from pyxsd.catalog.cache import ResourceCache
 
     cache = object.__new__(ResourceCache)

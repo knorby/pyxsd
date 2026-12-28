@@ -95,7 +95,7 @@ def _by_chain(routes, chain):
 
 
 def test_mcp_catalog_overrides_are_per_call_and_reach_each_operation(tmp_path, monkeypatch):
-    install_catalog(monkeypatch, simple_catalog("ubl"))
+    install_catalog(monkeypatch, simple_catalog("ubl"), include_core=True)
 
     async def scenario():
         async with connected(tmp_path) as (client, services):
@@ -620,7 +620,8 @@ def test_known_transform_resource_block_prevents_trusted_handoff(tmp_path):
             '[transforms.bar-to-foo-alternate]\nrevision = "1"\ninput = "format/bar-xml@1"\n'
             'output = "format/foo@1"\nprovider = "provider/demo@1"\ncapability = "convert"',
             '[transforms.bar-to-foo-alternate]\nrevision = "1"\ninput = "format/bar-xml@1"\n'
-            'output = "format/foo@1"\nprovider = "provider/builtin@1"\ncapability = "transform.xslt"',
+            'output = "format/foo@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+            'capability = "transform.xslt"',
         )
         .replace(
             """modes = [
@@ -629,13 +630,6 @@ def test_known_transform_resource_block_prevents_trusted_handoff(tmp_path):
             'resources = { missing = "resource/missing@1" }',
         )
         + """
-[providers.builtin]
-revision = "1"
-kind = "python"
-distribution = "pyxsd"
-entry_point = "pyxsd.pipeline.xslt:XsltProvider"
-capabilities = ["transform.xslt"]
-
 [resources.missing]
 revision = "1"
 path = "missing.txt"
@@ -756,21 +750,38 @@ def test_v1_exact_chain_keeps_route_identity_and_no_formula_binding(tmp_path):
 
 
 @pytest.mark.parametrize("builtin", [True, False])
-def test_clean_formula_only_runs_an_explicit_builtin_xslt_provider(tmp_path, builtin):
+def test_clean_formula_only_runs_the_core_xslt_provider(tmp_path, builtin):
     async def scenario():
         async with connected(tmp_path) as (client, services):
             workspace = await create_workspace(client)
             files = formula_files()
-            entry = "pyxsd.pipeline.xslt:XsltProvider" if builtin else "external-xslt"
             files["catalog.toml"] = (
                 files["catalog.toml"]
-                .replace('"demo:provider"', f'"{entry}"')
+                .replace('"demo:provider"', '"pyxsd.pipeline.xslt:XsltProvider"')
                 .replace('["convert", "render"]', '["transform.xslt"]')
                 .replace('capability = "convert"', 'capability = "transform.xslt"')
                 .replace('capability = "render"', 'capability = "transform.xslt"')
                 .replace(', requirements = ["requirement/alternate-enabled@1"]', "")
             )
+            provider_id = "catalog:demo/provider/demo@1"
+            if builtin:
+                provider_id = "catalog:pyxsd/provider/xslt@1"
+                files["catalog.toml"] = files["catalog.toml"].replace(
+                    '"provider/demo@1"', f'"{provider_id}"'
+                )
             await upload_files(client, workspace, _mcp_files(files))
+            result, provider = await call(
+                client,
+                "pyxsd_providers",
+                {
+                    "workspace_id": workspace,
+                    "catalog_manifests": [{"path": "catalog.toml"}],
+                    "action": "show",
+                    "ref": provider_id,
+                },
+            )
+            assert not result.is_error, provider
+            assert provider["data"]["probe"]["available"] is builtin
             common = {
                 "workspace_id": workspace,
                 "document": {"path": "input.xml"},
@@ -991,7 +1002,7 @@ def test_mcp_formula_blocked_setup_merges_candidate_remediation(tmp_path):
             files = formula_files()
             files["catalog.toml"] = (
                 files["catalog.toml"]
-                .replace('"demo:provider"', '"pyxsd.pipeline.xslt:XsltProvider"')
+                .replace('"provider/demo@1"', '"catalog:pyxsd/provider/xslt@1"')
                 .replace('["convert", "render"]', '["transform.xslt"]')
                 .replace('capability = "convert"', 'capability = "transform.xslt"')
                 .replace('capability = "render"', 'capability = "transform.xslt"')

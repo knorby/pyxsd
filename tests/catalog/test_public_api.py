@@ -150,6 +150,7 @@ PUBLIC_EXPORTS = frozenset(
         "XmlCatalogLimits",
         "XmlCatalogResolver",
         "build_bundle",
+        "core_catalog_source",
         "import_bundle",
         "install_bundle",
         "load_release_index",

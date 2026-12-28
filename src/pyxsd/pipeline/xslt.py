@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, ClassVar
 
+from pyxsd.catalog.ids import CatalogId
+from pyxsd.catalog.records import ProviderRecord
 from pyxsd.pipeline._association_resources import _read_association_resource
 from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable, Remediation
 from pyxsd.providers.base import ProviderProbe
@@ -16,6 +18,7 @@ if TYPE_CHECKING:
 
     from pyxsd.associations.model import StylesheetCandidate
     from pyxsd.catalog.records import TransformRecord
+    from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import ResolvedResource
     from pyxsd.namespaces import NamespaceContext
     from pyxsd.pipeline.adapters import AdapterContext, TransformAdapter, TransformInput
@@ -23,12 +26,30 @@ if TYPE_CHECKING:
     from pyxsd.pipeline.providers import ProviderExecutionContext
     from pyxsd.pipeline.values import FormatRef
     from pyxsd.providers.base import ProviderContext
+    from pyxsd.providers.registry import ProviderRegistry
     from pyxsd.resource_policy import ResourcePolicy, ResourcePurpose
     from pyxsd.xslt import CompiledStylesheet, ExecutionLimits
 
 __all__ = ["XsltProvider"]
 
 _CAPABILITY = "transform.xslt"
+_CORE_PROVIDER = CatalogId.parse("catalog:pyxsd/provider/xslt@1")
+
+
+def _register_builtin_xslt(catalog: Catalog, registry: ProviderRegistry) -> None:
+    """Bind XSLT only to the provider declared through core's installed source."""
+    record = catalog.records.get(_CORE_PROVIDER)
+    if not isinstance(record, ProviderRecord):
+        return
+    provenance = record.provenance
+    if (
+        record.distribution == "pyxsd"
+        and record.entry_point == "pyxsd.pipeline.xslt:XsltProvider"
+        and provenance in catalog._installed_manifests
+        and getattr(provenance, "distribution", None) == "pyxsd"
+        and getattr(provenance, "entry_point", None) == "pyxsd"
+    ):
+        registry.register(record, XsltProvider)
 
 
 @dataclass(frozen=True, slots=True)

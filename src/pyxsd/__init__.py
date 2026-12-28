@@ -5,7 +5,7 @@ XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT.
 
 from typing import TYPE_CHECKING
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 __all__ = [
     "XSD_NS",

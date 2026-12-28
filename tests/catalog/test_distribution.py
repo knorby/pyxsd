@@ -1,11 +1,14 @@
 """Core discovers installed manifest distributions without importing engines."""
 
+import csv
 import importlib
 import importlib.metadata
 import json
 import os
 import subprocess
 import sys
+import zipfile
+from email.parser import BytesParser
 from itertools import permutations
 from pathlib import Path
 
@@ -124,6 +127,49 @@ forbidden = {
 }
 print(json.dumps({"sources": list(catalog.sources), "forbidden": forbidden}))
 """
+
+
+@pytest.mark.skipif("PYXSD_DIST_DIR" not in os.environ, reason="requires fresh built archives")
+def test_core_wheel_discovers_builtin_provider_offline(tmp_path):
+    (wheel,) = Path(os.environ["PYXSD_DIST_DIR"]).glob("pyxsd-*.whl")
+    manifest = "pyxsd/manifests/providers.toml"
+    with zipfile.ZipFile(wheel) as archive:
+        (metadata,) = (name for name in archive.namelist() if name.endswith("/METADATA"))
+        assert BytesParser().parsebytes(archive.read(metadata))["Version"] == "1.6.0"
+        record = archive.read(metadata.removesuffix("METADATA") + "RECORD").decode()
+        assert manifest in {row[0] for row in csv.reader(record.splitlines())}
+        assert manifest in archive.namelist()
+    environment = tmp_path / "venv"
+    subprocess.run(["uv", "venv", "--python", sys.executable, str(environment)], check=True)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    subprocess.run(
+        ["uv", "pip", "install", "--offline", "--python", str(python), str(wheel.resolve())],
+        check=True,
+    )
+    script = """\
+import importlib.metadata
+import importlib.util
+import sys
+
+def deny_network(event, args):
+    if event in {"socket.connect", "socket.getaddrinfo"}:
+        raise AssertionError(event)
+
+sys.addaudithook(deny_network)
+from pyxsd.catalog import Catalog
+
+assert importlib.metadata.version("pyxsd") == "1.6.0"
+assert importlib.util.find_spec("pyxsd_catalog") is None
+(provider,) = Catalog.discover().records.values()
+assert str(provider.id) == "catalog:pyxsd/provider/xslt@1"
+assert provider.distribution == provider.provenance.distribution == "pyxsd"
+assert provider.provenance.entry_point == "pyxsd"
+assert provider.entry_point == "pyxsd.pipeline.xslt:XsltProvider"
+assert "pyxsd.pipeline.xslt" not in sys.modules
+assert "pyxsd.xslt" not in sys.modules
+assert "pyxsd_catalog" not in sys.modules
+"""
+    subprocess.run([str(python), "-I", "-c", script], check=True, cwd=tmp_path)
 
 
 def install_distribution(

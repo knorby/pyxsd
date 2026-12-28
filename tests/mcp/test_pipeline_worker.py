@@ -79,7 +79,7 @@ def manifest(*, xsd=XSD_BYTES, xsl=XSLT_BYTES, include_xhtml=True, extra=""):
 revision = "1"
 input = "format/ubl@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "catalog:pyxsd/provider/xslt@1"
 capability = "transform.xslt"
 settings = { stylesheet = "resource/view@1" }
 """
@@ -105,13 +105,6 @@ media_type = "application/xhtml+xml"
 revision = "1"
 representation = "binary"
 media_type = "application/pdf"
-
-[providers.xslt]
-revision = "1"
-kind = "python"
-distribution = "not-installed"
-entry_point = "demo-xslt"
-capabilities = ["transform.xslt"]
 
 [providers.main]
 revision = "1"
@@ -222,6 +215,32 @@ def direct(operation, *, limits=None):
     return execute_pipeline(operation, limits or Limits())
 
 
+@pytest.mark.parametrize("trusted", [False, True])
+def test_workspace_xslt_capability_does_not_bind_the_builtin(tmp_path, trusted):
+    manifest_bytes = manifest().replace(
+        b'provider = "catalog:pyxsd/provider/xslt@1"', b'provider = "provider/copied-xslt@1"'
+    )
+    scene = make_scene(
+        tmp_path,
+        files={
+            "catalog.toml": manifest_bytes
+            + b"""
+[providers.copied-xslt]
+revision = "1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+"""
+        },
+    )
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID)
+    result = execute_pipeline(make_operation(scene, config, "routes"), Limits(), trusted=trusted)
+    assert result["routes"]["available"] == []
+    (candidate,) = result["routes"]["blocked"]
+    assert candidate["steps"][0]["transform_id"] == TO_XHTML_ID
+
+
 def scoped(tmp_path, name="scoped"):
     directory = tmp_path / name
     directory.mkdir(parents=True, exist_ok=True)
@@ -329,7 +348,7 @@ def test_real_worker_inspect_routes_and_compile(tmp_path):
 def test_worker_applies_override_only_to_workspace_and_inspects_without_loading_provider(
     tmp_path, monkeypatch
 ):
-    install_catalog(monkeypatch, simple_catalog("ubl"))
+    install_catalog(monkeypatch, simple_catalog("ubl"), include_core=True)
     catalog_points = importlib.metadata.entry_points
 
     def forbidden():
@@ -1960,7 +1979,7 @@ def test_real_worker_blocked_chain_reports_core_setup(tmp_path, monkeypatch):
     base = manifest()
     old = (
         b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
-        b'output = "format/xhtml@1"\nprovider = "provider/xslt@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
         b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
     )
     new = (
@@ -2211,7 +2230,7 @@ capability = "convert"
 """
     old = (
         b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
-        b'output = "format/xhtml@1"\nprovider = "provider/xslt@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
         b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
     )
     new = (
@@ -2309,7 +2328,7 @@ def test_trusted_worker_rechecks_route_identity_and_requirements(tmp_path):
 
     old = (
         b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
-        b'output = "format/xhtml@1"\nprovider = "provider/xslt@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
         b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
     )
     new = (
@@ -2401,7 +2420,7 @@ def test_real_worker_blocked_route_id_uses_selected_candidate_setup(tmp_path):
 def test_real_worker_blocked_route_id_reports_missing_mode_requirement(tmp_path):
     old = (
         b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
-        b'output = "format/xhtml@1"\nprovider = "provider/xslt@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
         b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
     )
     new = (
@@ -2454,7 +2473,7 @@ setup = { summary = "Configure the missing service." }
 def test_real_worker_clean_rejects_external_chain_modes_with_setup(tmp_path):
     old = (
         b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
-        b'output = "format/xhtml@1"\nprovider = "provider/xslt@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
         b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
     )
     new = old + b'\nmodes = [{ transport = "cli" }, { transport = "runner" }]'

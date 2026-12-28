@@ -13,18 +13,19 @@ from typing import Literal, assert_type
 from pyxsd.catalog import (
     ActionSpec, ActionValue, BundleReport, Catalog, CatalogId, CatalogRef,
     CatalogResourcePolicy, FileCatalogSource, FormatRecord,
-    FormulaPreflight, FormulaRecord, NativeScalar, NativeValue, ProfileRecord,
+    FormulaPreflight, FormulaRecord, NativeScalar, NativeValue, PackageCatalogSource, ProfileRecord,
     ProviderRecord, ReleaseAsset, ReleaseIndex, RequirementRecord, ResolvedFormula,
     ResourceRecord, SchemaRecord, SetupCandidate,
     SetupInstruction, SetupMode, SetupProvider, SetupReport, SetupResource, SetupRoute,
     SetupRouteStep, TransformMode, TransformRecord,
-    VerifiedResourceStore, install_bundle, load_release_index, release_url,
+    VerifiedResourceStore, core_catalog_source, install_bundle, load_release_index, release_url,
 )
 
 resource = ResourceRecord("demo", "file", "1", path="file.xml", sha256="a" * 64,
                           media_type="text/xml", extension_data={"demo": {"items": [1]}})
 assert_type(resource.extension_data, Mapping[str, Mapping[str, NativeValue]])
 source = FileCatalogSource("catalogs", overrides=["catalog:demo/schema/root@1"])
+assert_type(core_catalog_source(), PackageCatalogSource)
 assert_type(source.path, str)
 assert_type(source.overrides, tuple[str, ...])
 schema = SchemaRecord("demo", "schema", "1", language="xsd", resource="resource/file@1",
