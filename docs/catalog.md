@@ -24,22 +24,44 @@ bindings for later steps.
 
 A **transform** is one atomic format edge: it names its input and output
 formats, a **provider** and the capability it needs, required bindings, named
-resources such as stylesheets, the guarantees it supplies, and one or more
-transport modes with their own requirements. A **formula** names the input and
-output formats of a conversion goal and declares what every candidate must
-satisfy: an optional profile, required bindings, named resources, guarantees,
+resources such as stylesheets or validation grammars, the guarantees it
+supplies, the properties it preserves, and one or more transport modes with
+their own requirements. A **formula** names the input and output formats of a
+conversion goal and declares what every candidate must satisfy: an optional
+profile, required bindings, named resources, guarantees, preserved properties,
 and shared requirements. It never names a chain. Full transform chains are
 discovered by the route planner from connected atomic edges, so a new edge
 composes with every compatible installed edge and direct and indirect routes
 to one target are returned side by side.
 
-A **requirement** describes a prerequisite, such as a verified resource, an
-installed Python distribution or extra, a prepared runner, or a system
-executable, and carries display-only setup guidance. A formula declares the
-requirements shared by all its candidates; each transform mode declares its
-own. Resolving a formula needs no installed provider. When planning a route
-for a formula, pyxsd discovers the candidate chains and checks which
-execution modes are available in the current environment.
+`guarantees` and `preserves` express different promises. Each fact in a
+formula's `guarantees` must be established by at least one transform in the
+route — a historical fact such as a completed validation. Each property in its
+`preserves` must be declared by every transform in the route — a route-wide
+invariant such as unchanged lexical values. One shared evaluation serves
+planning, preflight, and locking: a route that omits a guarantee is reported
+without a provider probe, and a route whose edge does not preserve a required
+property is reported as ineligible and names that exact transform.
+
+A **requirement** describes a runtime prerequisite — a composed `bundle`, an
+installed Python `distribution` or `extra`, a prepared `runner`, a system
+`executable`, a `native-library`, or a `service` — and carries display-only
+setup guidance. Content resources are never requirements: they are declared by
+the records that use them. A formula declares the requirements shared by all
+its candidates; each transform mode declares its own. Resolving a formula needs
+no installed provider. When planning a route for a formula, pyxsd discovers the
+candidate chains and checks which execution modes are available in the current
+environment.
+
+**Structural eligibility is separate from local readiness.** A formula candidate
+whose declared graph, formula constraints, preservation requirements, loss
+policy, or preferences cannot be satisfied is `ineligible` in every
+environment: it is reported with its `structural_remediation` and is never
+selected or turned into an exception. An `eligible` candidate is `available` or
+`blocked` by local readiness alone — an installed provider, a found executable,
+verified bytes — so a missing provider blocks only the routes that need it and
+leaves the candidate visible. Malformed records and integrity failures still
+raise.
 
 ## Declare records in native TOML
 
@@ -129,6 +151,49 @@ Each concrete record carries its namespace, name, and revision, and
 `CatalogRecord` exposes its `id`, `description`, `provenance`, and immutable
 extension data.
 
+## Declare bare formats, transform resources, and guarantees
+
+A manifest may declare formats alone: a **bare format** is a record, not a
+package or module. A vocabulary that only names a format contributes that
+record to the manifest that owns it — a converter keeps its converter-specific
+representations, and a shared catalog keeps its bare output formats in one
+shared manifest — with no `__init__.py`, entry point, or provider. A format
+declares `representation` (`xdm-document`, `xdm-map`, `xdm-sequence`,
+`resource-package`, or `binary`), its identifying media type or root names, and
+optional `extensions`, `package_members`, and `suggested_schemas`. Any edge may
+then name `catalog:<namespace>/format/<name>@<revision>` as a port.
+
+A transform declares the content resources it uses on the record itself:
+`resources = { stylesheet = "resource/..." }` or
+`resources = { schema = "resource/..." }`. Each value names a
+`ResourceRecord`; planning and execution resolve and verify the resource and
+pass it to the provider under that name (`input.resources["stylesheet"]`), and
+a missing, wrong, or conflicting resource fails closed. Content resources are
+never requirements: no requirement record stands in for one, and the version-1
+grammar has no `resource` or `data` requirement kind. The same records declare
+`guarantees` (facts at least one edge establishes) and `preserves` (properties
+every edge must carry through).
+
+```toml
+[transforms.present]
+revision = "1"
+input = "format/invoice@1"
+output = "format/xhtml@1"
+provider = "catalog:pyxsd/provider/xslt@1"
+capability = "transform.xslt"
+resources = { stylesheet = "resource/invoice-xhtml@1" }
+guarantees = ["valid-invoice"]
+preserves = ["lexical-values"]
+
+[formulas.published-invoice]
+revision = "1"
+input = "format/invoice@1"
+output = "format/xhtml@1"
+required_bindings = ["invoice"]
+guarantees = ["valid-invoice"]
+preserves = ["lexical-values"]
+```
+
 ## Index extension collections
 
 `pyxsd.bindings.v1` is a supported optional extension namespace for describing
@@ -189,8 +254,8 @@ Operation and rule member references in policy IDs are `#member` local names,
 `collection#member`, or disambiguated by kind and receiver as
 `kind:receiver:name` and `collection#kind:receiver:name` (`operation` and
 `rule` kinds; `direct`, `view`, or `document` receiver for document rules).
-T12's `Catalog.extension_selection` and `extensions_for` handle host grants
-and factory materialization separately.
+`Catalog.extension_selection` and `extensions_for` handle host grants and
+factory materialization separately.
 
 `pyxsd catalog list` includes each indexed collection with its target,
 binding, and default flag; `pyxsd catalog show` on a schema or format adds
@@ -237,7 +302,17 @@ the validating schemas rather than only their entry resources, so a missing
 or corrupt include blocks the routes that validate with that schema while
 unrelated routes stay available.
 
-The same report is available in Python:
+Preflight reports content resources first. `SetupReport.resources` holds every
+relevant content resource once, in canonical order, as a `SetupResource` with
+its ID, state (`declared`, `available`, `missing`, `incompatible`, or
+`unverified`), verification evidence, and display-only fetch guidance; each
+`SetupRoute.resource_ids` names the exact closure of that route. The closure is
+the single source of resource status: formula and transform `resources`, each
+schema's declared `closure`, extension dependencies, and selected package
+members — never a synthetic requirement record. `FormulaPreflight.describe`
+reports the closure as `declared` and reads no resource; `FormulaPreflight.check`
+verifies each resource once through the offline store and never fetches. The
+same `SetupReport` is available in Python:
 
 ```python
 from pyxsd.catalog import Catalog, FileCatalogSource, FormulaPreflight
@@ -280,6 +355,44 @@ identity is `installed:{distribution}:{entry_point}:{manifest_id}`; duplicate
 logical IDs within one entry point, and enumeration order in general, never
 select a duplicate winner: two sources that define the same canonical ID fail
 with both source identities.
+
+## Core-owned records and the built-in XSLT provider
+
+Core ships one package manifest of its own and publishes the `pyxsd.catalog`
+entry point `pyxsd = "pyxsd.catalog:core_catalog_source"`. The zero-argument
+factory `core_catalog_source()` returns `PackageCatalogSource("pyxsd",
+recursive=True)`, so normal `Catalog.discover()` finds core's records through
+the same entry-point mechanism as any other installed distribution while
+explicit `Catalog.load(...)` stays explicit-only. Core owns the provider record
+`catalog:pyxsd/provider/xslt@1` with `distribution = "pyxsd"` and
+`entry_point = "pyxsd.pipeline.xslt:XsltProvider"`, and a stylesheet transform
+references that canonical ID directly without copying the record.
+
+Built-in trust is bound to that provenance, not to a string. The CLI and the
+trusted MCP worker register the built-in `XsltProvider` only when the record
+carries the exact `catalog:pyxsd/provider/xslt@1` ID, the `pyxsd` distribution
+and entry point, and installed provenance from the `pyxsd` distribution's own
+`pyxsd.catalog` entry point: a manifest that copies the entry point value from
+another distribution does not acquire built-in trust by copying.
+Application-local registration stays available explicitly through
+`ProviderRegistry.register(record, factory)`, which binds a factory to that one
+exact record ID.
+
+## Enumerate every candidate for release selection
+
+`FormulaPreflight.describe` plans formula routes with `max_routes=None` and
+declares no result-count cap: every direct and indirect candidate is returned,
+including candidates that are structurally `ineligible` and candidates whose
+provider or executable is absent locally, so a consumer sees the complete
+candidate set and its eligibility. Interactive surfaces keep the default
+`RoutePreferences.max_routes` of 32 and report what they omit
+(`omitted_available` and `omitted_blocked`); a presentation omission is not
+search exhaustion. Release selection consumes the unlimited result, keeps only
+candidates whose `eligibility` is `"eligible"` (never an `ineligible` route)
+before choosing or ranking, and lets lock and planning errors propagate instead
+of catching them to discard an alternative: a malformed record, an integrity
+failure, or an exhausted search budget aborts the build instead of narrowing
+the selection.
 
 ## Apply exact local overrides
 

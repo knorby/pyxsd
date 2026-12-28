@@ -473,3 +473,185 @@ def test_docs_and_examples_name_no_retired_catalog_model():
             assert token.lower() not in lowered, (path.relative_to(ROOT), token)
         for pattern in retired_patterns:
             assert not re.search(pattern, text), (path.relative_to(ROOT), pattern)
+
+
+# --- durable agent guidance and public contracts ------------------------------
+
+
+def _agents() -> str:
+    return _root("AGENTS.md")
+
+
+def test_agents_file_keeps_durable_rules_and_drops_temporary_working_notes():
+    text = _agents()
+    lowered = _lower(text)
+    for pattern in (
+        r"\bv1\.5\.0\b",
+        r"\bunreleased and still in development\b",
+        r"\bmerged prs\b",
+        r"\bstill in development\b",
+        r"\buntil the first `pyxsd-catalog` release\b",
+        r"\bspending time or money\b",
+        r"\bdo not spend time or money\b",
+        r"\bbreak their record models\b",
+        r"\btask \d+\b",
+        r"\bt\d{1,2}\b",
+        r"\bsession\b",
+        r"\bdocs/superpowers\b",
+        r"\bthe last release tag\b",
+        r"\bcompatibility rules for released\b",
+    ):
+        assert not re.search(pattern, lowered), pattern
+    for durable in (
+        "## catalog, routes, providers, and provisioning",
+        "core owns the reusable catalog and execution machinery",
+        "no privileged conversion hub",
+        "route enumeration returns every candidate",
+        "display-only guidance",
+        "not a package manager",
+        "keep core independent of",
+        "## python api documentation",
+        "## every change needs 100% patch coverage",
+        "## xsts conformance",
+        "## do not depend on the developer machine",
+        "## concurrency",
+        "## prefer schema-backed xml representations",
+        "## example outputs carry no library markers",
+    ):
+        assert durable in lowered, durable
+    # The durable design rules that replaced the status notes.
+    for rule in (
+        "structural eligibility is not local readiness",
+        "`guarantees` are existential",
+        "`preserves` are universal",
+        "content resources are declared by the records that use them",
+        "formula enumeration is complete",
+        "search-budget exhaustion",
+        "core-owned `catalog:pyxsd/provider/xslt@1`",
+        "docs/catalog.md",
+        "docs/pipelines.md",
+        "route matrix",
+    ):
+        assert rule in lowered, rule
+
+
+def test_catalog_guide_documents_bare_formats_and_core_provider_trust():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    lowered = _lower(text)
+    for token in (
+        "bare format",
+        "formats alone",
+        "core_catalog_source",
+        "catalog:pyxsd/provider/xslt@1",
+        "pyxsd.pipeline.xslt:XsltProvider",
+        "ProviderRegistry.register",
+    ):
+        assert token in flat, token
+    assert _has_sentence(text, "copying", "entry point", "trust", lower=True)
+    assert _has_sentence(text, "distribution", "pyxsd", lower=True)
+    assert "0.1.0" not in flat
+    assert not re.search(r"\b\d+\.\d+\.\d+\b", flat)
+    assert "pyxsd-catalog" in flat and "pip install pyxsd-catalog" not in lowered
+
+
+def test_catalog_guide_documents_resource_first_declarations():
+    text = _doc("catalog.md")
+    flat = _flat(text)
+    lowered = _lower(text)
+    for token in (
+        "SetupReport.resources",
+        "SetupRoute.resource_ids",
+        "SetupResource",
+        "FormulaPreflight.describe",
+        "FormulaPreflight.check",
+        "resources = { stylesheet = ",
+        "bundle",
+        "extra",
+        "distribution",
+        "runner",
+        "executable",
+        "native-library",
+        "service",
+    ):
+        assert token in flat, token
+    # Content resources are never requirements; the retired wording that
+    # listed a verified resource among requirement examples is gone.
+    assert "such as a verified resource" not in lowered
+    assert "content resources are never requirements" in lowered
+    assert _has_sentence(text, "describe", "reads no resource", lower=True)
+    assert _has_sentence(text, "check", "verifies each resource once", lower=True)
+    assert _has_sentence(text, "resource_ids", "closure", lower=True)
+
+
+def test_catalog_guide_documents_guarantees_versus_preserves():
+    text = _doc("catalog.md")
+    lowered = _lower(text)
+    for token in ("`guarantees`", "`preserves`", "at least one transform", "every transform"):
+        assert token in lowered, token
+    assert _has_sentence(text, "guarantees", "at least one", lower=True)
+    assert _has_sentence(text, "preserves", "every transform", lower=True)
+    for surface in ("planning", "preflight", "locking"):
+        assert surface in lowered, surface
+    assert _has_sentence(text, "names", "transform", lower=True)
+    assert "does not preserve" in lowered
+
+
+def test_guides_document_structural_eligibility_and_complete_enumeration():
+    catalog_text = _doc("catalog.md")
+    pipeline_text = _doc("pipelines.md")
+    for name, text in (("catalog.md", catalog_text), ("pipelines.md", pipeline_text)):
+        flat = _flat(text)
+        lowered = _lower(text)
+        for token in ("eligibility", "structural_remediation", "ineligible", "max_routes=None"):
+            assert token in flat, (name, token)
+        assert _has_sentence(text, "ineligible", "every environment", lower=True), name
+        assert _has_sentence(text, "eligible", "local", "readiness", lower=True), name
+        assert "32" in flat, name
+    for token in ("omitted_available", "omitted_blocked", "RoutePlanningError", "search budget"):
+        assert token in _flat(pipeline_text), token
+    assert _has_sentence(pipeline_text, "exhaust", "raises", lower=True)
+    assert _has_sentence(pipeline_text, "omitted_available", "omitted_blocked", lower=True)
+    lowered = _lower(catalog_text)
+    for token in ("describe", "complete", "release", "eligible"):
+        assert token in lowered, token
+    assert _has_sentence(catalog_text, "release", "ineligible", lower=True)
+    assert _has_sentence(catalog_text, "lock", "errors", "propagate", lower=True)
+    assert _has_sentence(catalog_text, "declare", "no", "cap", lower=True) or _has_sentence(
+        catalog_text, "describe", "result-count", lower=True
+    )
+
+
+def test_pipeline_guide_documents_transform_resources_and_generic_packaging():
+    text = _doc("pipelines.md")
+    flat = _flat(text)
+    lowered = _lower(text)
+    for token in (
+        "resources = { stylesheet = ",
+        "input.resources",
+        "compose_xhtml",
+        "resource-package",
+    ):
+        assert token in flat, token
+    assert _has_sentence(text, "transform", "resources", "policy", lower=True)
+    assert _has_sentence(text, "compose_xhtml", "stylesheet", lower=True)
+    assert _has_sentence(text, "self-contained", lower=True)
+    assert _has_sentence(text, "package", "members", "resourcebag", lower=True)
+    # Generic packaging is a core seam; no vocabulary owns it.
+    for accidental in ("xrechnung", "invoice.css", "ubl", "weasyprint"):
+        assert not re.search(rf"\b{re.escape(accidental)}\b", lowered), accidental
+
+
+def test_guides_carry_no_task_number_working_notes():
+    for page in ("catalog.md", "pipelines.md"):
+        text = _doc(page)
+        assert not re.search(r"\bT\d{1,2}\b", text), (page, re.search(r"\bT\d{1,2}\b", text))
+        assert "task " not in _lower(text)
+
+
+def test_guides_document_bounded_presentation_omissions():
+    text = _doc("pipelines.md")
+    lowered = _lower(text)
+    assert "presentation" in lowered and "omission" in lowered
+    assert _has_sentence(text, "truncation", "exhaustion", lower=True)
+    assert _has_sentence(text, "interactive", "32", lower=True)

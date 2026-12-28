@@ -327,10 +327,63 @@ format, and the per-step transports; routes carry no implementation ID, and a
 new atomic edge extends the candidates without any authored chain. Fidelity outranks directness: routes rank first by declared
 fidelity (`lossless` 4, `faithful` 3, `rendering` 2, `lossy` 1, with
 accepted-loss and cost preferences applied), so a shorter lossy route does
-not beat a longer faithful one merely for being direct. Blocked routes stay
-visible with structured remediation for unaccepted loss, excess cost or
-steps, missing ports or bindings, unavailable capabilities, or an invalid
-profile.
+not beat a longer faithful one merely for being direct.
+
+### Structural eligibility, readiness, and omissions
+
+Every candidate carries an `eligibility` of `"eligible"` or `"ineligible"`.
+A route is `ineligible` when its declared structure cannot satisfy the formula
+or preferences in every environment — a missing guarantee, a transform that
+does not preserve a required property, an unconnected port, an unaccepted loss,
+excess cost or steps, an invalid profile — and its `structural_remediation`
+names each such reason without running a provider probe. A formula's
+`guarantees` are existential (at least one edge must establish each fact) and
+its `preserves` are universal (every edge must declare each property); the same
+evaluator serves planning, preflight, and locking, so a preserving and a
+non-preserving route stay inspectable side by side. An eligible route's
+`status` is local readiness alone: `available` or `blocked` because a provider,
+executable, environment, or verified resource is present or absent here.
+Blocked candidates stay listed with structured remediation and never change
+structural eligibility.
+
+`RoutePreferences.max_routes` bounds the returned candidates; its default is
+`32` for interactive discovery, and `max_routes=None` returns every candidate
+the search budgets reach. Formula preflight and release selection use
+`max_routes=None`. A bounded result reports `omitted_available` and
+`omitted_blocked`. Presentation omission is output truncation after ranking,
+distinct from search exhaustion: truncation drops results beyond the result
+cap and reports the counts, while an exhausted search budget raises
+`RoutePlanningError` (a `max_steps`, `max_cost`, or `max_expansions` limit was
+hit) rather than returning a partial success. Search never prunes a completed
+candidate by local readiness: an ineligible or locally blocked candidate
+remains visible for diagnostics, and no provider probe is needed to establish a
+structural deficit.
+
+### Transform resources and generic packaging
+
+A catalog transform declares the content resources it needs on its own record
+as `resources = { stylesheet = "resource/..." }` or
+`resources = { schema = "resource/..." }`, each naming a `ResourceRecord`, and
+planning and execution resolve and verify those transform resources through
+the caller's resource policy and pass them to the provider under the declared
+name. The provider reads `input.resources["stylesheet"]` or
+`input.resources["schema"]` from the verified mapping, and a missing, wrong, or
+conflicting resource fails closed. Content resources are never requirements:
+the selected closure — transform and formula resources, each schema's declared
+`closure`, extension dependencies, and selected package members — is what
+preflight, locks, and bundles use, and no `resource` or `data` requirement kind
+exists.
+
+Generic composition keeps vocabulary knowledge out of the core engines. A
+`resource-package` format holds archive or package members in the document's
+`ResourceBag`, and `pyxsd.formats.xhtml.compose_xhtml` composes an XHTML
+document with its verified local resources and an optional default stylesheet
+into an XHTML package, leaving the document's linked or inline presentation in
+place. A page that embeds its own presentation is therefore self-contained: a
+producer that emits it needs no family-specific packaging edge, and an
+unrelated document never receives another producer's styling. Any catalog
+family composes such pages through the same ordinary atomic edges to a package
+format and then to a renderer.
 
 ## Formats and schema languages
 

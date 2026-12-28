@@ -70,20 +70,6 @@
 
 ## Catalog, routes, providers, and provisioning
 
-- The last release tag, `v1.5.0`, contains neither `src/pyxsd/catalog` nor
-  `src/pyxsd/pipeline`. These packages are unreleased and still in development;
-  merged PRs create no compatibility contract. Break their record models and
-  interfaces cleanly during redesign instead of preserving legacy chains or
-  readers. Compatibility rules for released schema/binding/validation/XSLT APIs
-  do not extend to these unreleased packages.
-- Build the correct end state directly rather than preserving development code
-  or keeping its old tests green. Rewrite or delete superseded implementations
-  and tests; never add a shim, retain a broken behavior, or contrive a test just
-  to avoid changing the old suite. Replace obstructing tests with focused tests
-  for the approved behavior. Protect released APIs, but do not spend time or
-  money preserving anything inside these unreleased packages. This replacement
-  rule applies only until the first `pyxsd-catalog` release; afterwards normal
-  compatibility, deprecation, and test-preservation discipline applies.
 - Core owns the reusable catalog and execution machinery: record grammars and
   base models, source discovery, resources/locks/bundles, schema acquisition,
   the typed route graph, provider contracts and probes, requirement/setup
@@ -101,6 +87,34 @@
   one or vice versa. Do not author full end-to-end transform chains or retain
   `ImplementationRecord.steps`; formulas describe goals and constraints and the
   planner discovers chains.
+- `guarantees` are existential: each fact must be established by at least one
+  edge of the route. `preserves` are universal: each property must be declared
+  by every edge. One shared evaluator serves planning, preflight, and locking
+  and names the exact transform that misses a property.
+- Structural eligibility is not local readiness. A route whose declared
+  structure cannot satisfy the formula in any environment is `ineligible` with
+  its `structural_remediation`, whatever the local setup; an eligible route is
+  `available` or `blocked` by local readiness alone. Never hide a locally
+  blocked candidate or turn a formula-ineligible one into an exception.
+- Content resources are declared by the records that use them — transform and
+  formula `resources`, schema `closure`, selected bundle members — and never as
+  requirement records. Requirement kinds are runtime prerequisites only
+  (`bundle`, `extra`, `distribution`, `runner`, `executable`, `native-library`,
+  `service`). Preflight reports the relevant closure as `SetupReport.resources`
+  and each route's exact `resource_ids`; `describe` reads no resource, and
+  `check` verifies each resource once through the offline store.
+- Formula enumeration is complete. `FormulaPreflight.describe` and release
+  selection plan with `max_routes=None`; interactive surfaces keep the default
+  cap of 32 and must disclose `omitted_available` and `omitted_blocked`.
+  Search-budget exhaustion raises `RoutePlanningError` rather than returning a
+  partial success, and a consumer that selects among candidates filters on
+  `eligibility == "eligible"` only after core returned every candidate and lets
+  malformed-record, integrity, and lock errors propagate.
+- Core distributes the core-owned `catalog:pyxsd/provider/xslt@1` through its
+  own installed source. Built-in XSLT trust binds only the exact core provider
+  ID with the `pyxsd` distribution, entry point, and installed provenance; a
+  manifest that copies the entry-point string from another distribution gains
+  no trust, while application-local explicit registration stays available.
 - Providers, modules, executables, native libraries, Python extras, runners,
   services, and credentials are installed and configured explicitly by the
   operator. `pyxsd` is not a package manager and never runs Homebrew, apt,
@@ -121,6 +135,11 @@
   these behaviors with synthetic formats, routes, requirements, and providers
   in core; real provider and vocabulary records belong in their contributing
   distributions.
+- The public contracts above live in `docs/catalog.md` (records, resources,
+  preflight, locks) and `docs/pipelines.md` (routes, eligibility, omissions,
+  and execution); a contributing catalog documents its copyable walkthroughs
+  in its own `CONTRIBUTING.md` and keeps a generated route matrix current with
+  a `--check` that reads installed public declarations only.
 
 ## Test in development stages
 
