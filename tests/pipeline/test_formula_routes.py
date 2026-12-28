@@ -678,6 +678,51 @@ def test_missing_requirement_alternate_available_when_configured(scene, monkeypa
     assert route_for(result, "bar-to-foo-alternate").status == "available"
 
 
+@pytest.mark.parametrize("extra, omitted", [(28, (0, 0)), (29, (0, 0)), (32, (2, 1))])
+def test_interactive_formula_routes_cap_output_but_can_enumerate_every_identity(
+    tmp_path, monkeypatch, extra, omitted
+):
+    scene = build_scene(
+        tmp_path,
+        monkeypatch,
+        manifest=CATALOG
+        + "".join(
+            f"""
+[transforms.extra-{index:02d}]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+required_bindings = ["bar"]
+guarantees = ["keeps-bar-ids", "keeps-values"]
+"""
+            for index in range(extra)
+        ),
+    )
+    bounded = routes(scene, formula=FORMULA)
+    assert len(bounded.available) + len(bounded.blocked) == min(32, extra + 3)
+    assert (bounded.omitted_available, bounded.omitted_blocked) == omitted
+
+    preferences = RoutePreferences(max_routes=None)
+    assert preferences.max_routes is None
+    complete = routes(scene, formula=FORMULA, preferences=preferences)
+    assert (complete.omitted_available, complete.omitted_blocked) == (0, 0)
+    assert chains(complete) == {
+        ("bar-to-foo-direct",),
+        ("bar-to-html", "html-to-foo"),
+        *((f"extra-{index:02d}",) for index in range(extra)),
+    }
+    (alternate,) = complete.blocked
+    assert [step.transform_id.name for step in alternate.steps] == ["bar-to-foo-alternate"]
+    assert [route.id for route in bounded.available] == [
+        route.id for route in complete.available[: len(bounded.available)]
+    ]
+    assert [route.id for route in bounded.blocked] == [
+        route.id for route in complete.blocked[: len(bounded.blocked)]
+    ]
+
+
 def test_unavailable_provider_blocks_only_its_candidate(tmp_path, monkeypatch):
     manifest = (
         CATALOG

@@ -43,8 +43,9 @@ from pyxsd.catalog import (
 from pyxsd.catalog import preflight as preflight_module
 from pyxsd.catalog.preflight import _format_name
 from pyxsd.pipeline import Remediation
+from pyxsd.pipeline import routes as route_module
 from pyxsd.pipeline.documents import PipelineDocument
-from pyxsd.pipeline.routes import RoutePlanner
+from pyxsd.pipeline.routes import RoutePlanner, RoutePlanningError, RoutePreferences
 from pyxsd.pipeline.values import DocumentProvenance, SourceRef
 from pyxsd.pipeline.values import FormatRef as PipelineFormatRef
 from pyxsd.providers import ProviderProbe, ProviderRegistry
@@ -246,6 +247,123 @@ def test_describe_is_declaration_only(store, monkeypatch):
     assert _candidate(report, "direct-python").instructions[-1] == api.SetupInstruction(
         "pip", 'pip install "demo-tools[direct]"'
     )
+
+
+def _enumeration_catalog(tmp_path, count):
+    manifest = """
+catalog_version = 1
+manifest_id = "preflight/enumeration"
+namespace = "demo"
+manifest_revision = "1"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[providers.missing]
+revision = "1"
+kind = "python"
+distribution = "missing-tools"
+entry_point = "missing:provider"
+capabilities = ["convert"]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+guarantees = ["keeps-values"]
+"""
+    names = [f"direct-{index:02d}" for index in range(count)]
+    for name in [*names, "missing-provider", "normalizing"]:
+        provider = "missing" if name == "missing-provider" else "demo"
+        guarantee = "" if name == "normalizing" else 'guarantees = ["keeps-values"]'
+        manifest += f"""
+[transforms.{name}]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/{provider}@1"
+capability = "convert"
+modes = [{{ transport = "in-process" }}]
+cost = {10 if name == "missing-provider" else 1}
+{guarantee}
+"""
+    return _write_catalog(tmp_path, manifest), names
+
+
+def test_preflight_keeps_every_route_independent_of_local_readiness(tmp_path, store, monkeypatch):
+    catalog, names = _enumeration_catalog(tmp_path, 33)
+    direct = {(ref("transform", name),) for name in names}
+    missing = (ref("transform", "missing-provider"),)
+    normalizing = (ref("transform", "normalizing"),)
+    with monkeypatch.context() as patch:
+        patch.setattr(ProviderRegistry, "probe", _forbidden)
+        described = _routes(
+            api.FormulaPreflight(
+                catalog, store, providers=ProviderRegistry(catalog=catalog, entry_points=_forbidden)
+            ).describe(FORMULA)
+        )
+    assert {chain: route.state for chain, route in described.items()} == {
+        **dict.fromkeys(direct | {missing}, "declared"),
+        normalizing: "ineligible",
+    }
+    assert "keeps-values" in described[normalizing].instructions[0].command
+
+    providers = ProviderRegistry(catalog=catalog, entry_points=lambda: ())
+
+    class Adapter:
+        probe = staticmethod(_available)
+        transform = staticmethod(_forbidden)
+
+        @staticmethod
+        def supports_transport(transport, policy):
+            return transport == "in-process"
+
+    providers.register(catalog.get(PROVIDER), Adapter)
+    report = api.FormulaPreflight(catalog, store, providers=providers).check(FORMULA)
+    assert {item.provider_id: item.state for item in report.providers} == {
+        PROVIDER: "available",
+        ref("provider", "missing"): "missing",
+    }
+    checked = _routes(report)
+    assert {chain: route.state for chain, route in checked.items()} == {
+        **dict.fromkeys(direct, "available"),
+        missing: "blocked",
+        normalizing: "ineligible",
+    }
+    assert {chain: route.id for chain, route in checked.items()} == {
+        chain: route.id for chain, route in described.items()
+    }
+
+
+@pytest.mark.parametrize("operation", ["describe", "check"])
+def test_preflight_aborts_when_search_runs_out_after_a_completed_route(
+    tmp_path, store, monkeypatch, operation
+):
+    catalog, _ = _enumeration_catalog(tmp_path, 1)
+    preflight = api.FormulaPreflight(catalog, store, providers=_providers(catalog, _forbidden))
+    monkeypatch.setattr(
+        route_module,
+        "RoutePreferences",
+        lambda **kwargs: RoutePreferences(max_expansions=1, **kwargs),
+    )
+    with pytest.raises(RoutePlanningError) as caught:
+        getattr(preflight, operation)(FORMULA)
+    assert caught.value.code == "route-search-limit"
+    assert caught.value.remediation.configuration_keys == ("max_expansions",)
 
 
 def test_describe_without_profile_or_routes_and_format_name_fallback(tmp_path, store):

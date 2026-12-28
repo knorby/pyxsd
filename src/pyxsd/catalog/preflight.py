@@ -1122,7 +1122,7 @@ class FormulaPreflight:
     ) -> tuple[RouteCandidate, ...]:
         from pyxsd.catalog.policy import CatalogResourcePolicy
         from pyxsd.pipeline.documents import PipelineDocument
-        from pyxsd.pipeline.routes import RoutePlanner
+        from pyxsd.pipeline.routes import RoutePlanner, RoutePreferences
         from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
         from pyxsd.providers.registry import ProviderRegistry
         from pyxsd.remote import RemoteResourcePolicy
@@ -1165,6 +1165,7 @@ class FormulaPreflight:
             target,
             source=source,
             formula=resolved,
+            preferences=RoutePreferences(max_routes=None),
             extension_policy=extension_policy,
             declared_only=True,
         )

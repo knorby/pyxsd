@@ -936,7 +936,7 @@ def test_present_routes_preserves_order_steps_probes_and_remediation() -> None:
     assert blocked_dto.probes[0].remediation is not None
 
 
-def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
+def test_present_routes_omissions_include_planner_and_presentation_caps() -> None:
     routes = RouteSet(
         (_route("route-1"), _route("route-2"), _route("route-3")),
         (_route("route-4", "blocked"),),
@@ -947,7 +947,7 @@ def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
     assert [item.id for item in dto.available] == ["route-1", "route-2"]
     assert dto.total_available == 5
     assert dto.available_truncated is True
-    assert dto.omitted_available == 2
+    assert dto.omitted_available == 3
     assert [item.id for item in dto.blocked] == ["route-4"]
     assert dto.total_blocked == 2
     assert dto.blocked_truncated is True
@@ -957,6 +957,14 @@ def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
     assert empty.available == () and empty.blocked == ()
     assert empty.total_available == 0 and empty.total_blocked == 0
     assert empty.available_truncated is False and empty.blocked_truncated is False
+
+
+def test_cli_discloses_omitted_routes(capsys) -> None:
+    from pyxsd import pipeline_cli
+
+    payload = asdict(present_routes(RouteSet(omitted_available=2, omitted_blocked=1)))
+    pipeline_cli._routes_human(payload)
+    assert "omitted routes: 2 available, 1 blocked" in capsys.readouterr().out
 
 
 def test_present_routes_projects_structural_eligibility_separately() -> None:

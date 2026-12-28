@@ -160,10 +160,12 @@ class RoutePreferences:
 
     ``preferred_transforms`` and ``preferred_providers`` name catalog IDs or
     canonical ID strings. ``accepted_loss`` holds declared loss tags the
-    caller accepts. Budgets must be non-negative integers; ``max_cost`` may
-    be ``None`` for no cost limit.
+    caller accepts. Search budgets must be non-negative integers;
+    ``max_cost`` may be ``None`` for no cost limit. ``max_routes`` is a
+    positive result-count limit, or ``None`` to return all candidates found
+    within the search budgets.
 
-    :raises ValueError: A budget is not a non-negative integer.
+    :raises ValueError: A search budget or result-count limit is invalid.
     """
 
     preferred_transforms: tuple[str, ...] = ()
@@ -171,7 +173,7 @@ class RoutePreferences:
     accepted_loss: frozenset[str] = frozenset()
     max_cost: int | None = None
     max_steps: int = 8
-    max_routes: int = 32
+    max_routes: int | None = 32
     max_expansions: int = 10000
 
     def __post_init__(self) -> None:
@@ -187,7 +189,10 @@ class RoutePreferences:
         if self.max_cost is not None:
             object.__setattr__(self, "max_cost", _budget(self.max_cost, "max_cost"))
         object.__setattr__(self, "max_steps", _budget(self.max_steps, "max_steps"))
-        object.__setattr__(self, "max_routes", _budget(self.max_routes, "max_routes"))
+        if self.max_routes is not None and (
+            type(self.max_routes) is not int or self.max_routes <= 0
+        ):
+            raise ValueError("max_routes must be a positive integer or None")
         object.__setattr__(self, "max_expansions", _budget(self.max_expansions, "max_expansions"))
 
 
@@ -440,8 +445,11 @@ def _ranked_routes(candidates: Sequence[RouteCandidate], prefs: RoutePreferences
         (candidate for candidate in candidates if candidate.status == "blocked"),
         key=lambda candidate: _rank(candidate, prefs),
     )
-    kept_available = available[: prefs.max_routes]
-    kept_blocked = blocked[: prefs.max_routes - len(kept_available)]
+    limit = prefs.max_routes
+    if limit is None:
+        return RouteSet(tuple(available), tuple(blocked))
+    kept_available = available[:limit]
+    kept_blocked = blocked[: limit - len(kept_available)]
     return RouteSet(
         tuple(kept_available),
         tuple(kept_blocked),
@@ -524,10 +532,11 @@ class RoutePlanner:
         argument without a compiled ``association_program`` is accepted only
         with hints off. ``formula`` constrains discovery to its ports, profile,
         bindings, guarantees, preservation, resources, and requirements without prescribing
-        transform edges. Every simple path within the search budget is
-        returned; ranking orders available and blocked candidates without
-        removing direct or indirect alternatives. A candidate whose declared
-        structure cannot satisfy the formula or the preferences is
+        transform edges. Search explores simple paths, stopping extension
+        of nonterminal prefixes that already exceed the step or cost budget.
+        Completed candidates are ranked before applying the result-count limit;
+        omitted counts include both direct and indirect alternatives. A
+        candidate whose declared structure cannot satisfy the formula or the preferences is
         ``ineligible`` and reported without any provider probe; an eligible
         candidate is ``available`` or ``blocked`` by local readiness alone.
         When ``declared_only`` is true, discovery skips provider probes, local
@@ -1103,14 +1112,14 @@ class RoutePlanner:
         # FormatRef and the record-derived format for the same catalog format
         # suppress each other as repeats.
         path_states = [(initial[0], initial[2], initial[3])]
-        stack: list[tuple[tuple, tuple[_Edge, ...], int]] = [(initial, (), 0)]
+        stack: list[tuple[tuple, tuple[_Edge, ...], int, int]] = [(initial, (), 0, 0)]
         while stack:
-            state, path, index = stack[-1]
+            state, path, cost, index = stack[-1]
             if index >= len(items):
                 stack.pop()
                 path_states.pop()
                 continue
-            stack[-1] = (state, path, index + 1)
+            stack[-1] = (state, path, cost, index + 1)
             edge = materialize(items[index], state[1])
             if edge is None:
                 continue
@@ -1138,7 +1147,14 @@ class RoutePlanner:
                 continue
             if edge.synthetic is not None:
                 found.append((new_path, True))
-            stack.append((next_state, new_path, 0))
+            # Keep completed candidates for structural diagnostics, but
+            # extending an over-budget prefix cannot restore eligibility.
+            next_cost = cost + edge.cost
+            if len(new_path) > preferences.max_steps or (
+                preferences.max_cost is not None and next_cost > preferences.max_cost
+            ):
+                continue
+            stack.append((next_state, new_path, next_cost, 0))
             path_states.append(key)
         return found
 

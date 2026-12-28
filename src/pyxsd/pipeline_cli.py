@@ -1280,6 +1280,11 @@ def _cmd_pipeline_inspect(ctx: _Context, args: argparse.Namespace) -> int:
 
 
 def _routes_human(payload: dict[str, Any]) -> None:
+    if payload["omitted_available"] or payload["omitted_blocked"]:
+        print(
+            f"omitted routes: {payload['omitted_available']} available, "
+            f"{payload['omitted_blocked']} blocked"
+        )
     # Structurally ineligible routes are blocked, but their reasons are not
     # setup blockers, so they get their own section and label.
     ineligible = [route for route in payload["blocked"] if route["eligibility"] == "ineligible"]

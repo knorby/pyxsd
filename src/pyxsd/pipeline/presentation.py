@@ -886,8 +886,9 @@ class RouteDTO:
 class RoutesDTO:
     """Ranked available and blocked routes with exact totals.
 
-    Totals include planner-omitted routes, so ``truncated`` is true
-    whenever inline routes do not cover the exact total.
+    Omitted counts include routes excluded by either planning or presentation
+    limits. ``truncated`` is true whenever inline routes do not cover the
+    exact total.
     """
 
     available: tuple[RouteDTO, ...] = ()
@@ -2080,8 +2081,8 @@ def present_routes(routes: RouteSet, limits: SurfaceLimits | None = None) -> Rou
         blocked=blocked_inline,  # type: ignore[arg-type]
         total_blocked=total_blocked_count,
         blocked_truncated=len(blocked_inline) < total_blocked_count,
-        omitted_available=routes.omitted_available,
-        omitted_blocked=routes.omitted_blocked,
+        omitted_available=total_available - len(available_inline),
+        omitted_blocked=total_blocked_count - len(blocked_inline),
     )
 
 
