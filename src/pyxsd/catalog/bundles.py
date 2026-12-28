@@ -11,7 +11,7 @@ import re
 import stat
 import sys
 import tarfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -20,7 +20,12 @@ from typing import IO, Any, cast
 from urllib.parse import urlsplit
 
 from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, ResourceUnavailable
-from pyxsd.catalog.formulas import ResolvedFormula, formula_closure
+from pyxsd.catalog.formulas import (
+    ResolvedFormula,
+    _route_transforms,
+    _select_route_transports,
+    formula_closure,
+)
 from pyxsd.catalog.ids import CatalogId, CatalogKind
 from pyxsd.catalog.lock import CatalogLock
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -364,16 +369,25 @@ def build_bundle(
     *,
     catalog: Catalog,
     transforms: Iterable[object] = (),
+    transports: Mapping[Any, str] | None = None,
+    providers: Any = None,
+    policy: CatalogResourcePolicy | None = None,
+    trusted: bool = True,
     extension_policy: _PolicyInput = None,
 ) -> BundleIndex:
     """Write the selected content closure of one resolved formula as a verified bundle.
 
     The bundle carries the formula's declared closure plus the dependencies
     and content of the exact ordered ``transforms`` selected for its route;
-    unselected transform alternatives contribute nothing. ``extension_policy``
-    selects any additional content requirements. The selection is not written
-    to the version 1 index; the matching :class:`~pyxsd.catalog.CatalogLock`
-    records it.
+    unselected transform alternatives contribute nothing. ``transports``
+    selects one declared mode for each route transform; when omitted, the
+    first locally available declared mode is selected with the shared
+    requirement inspection, provider transport support, policy, store, and
+    trusted-local restriction used by route planning and locking. Unmapped
+    non-step transforms such as profile actions use their declared default
+    mode. ``extension_policy`` selects any additional content requirements.
+    The selection is not written to the version 1 index; the matching
+    :class:`~pyxsd.catalog.CatalogLock` records it.
 
     Only verified cache bytes are read; nothing is fetched, installed, or
     executed. Archive-backed resources are bundled as their complete
@@ -403,8 +417,23 @@ def build_bundle(
     if provenance is None:
         raise BundleError(f"formula {formula.formula.id} has no manifest provenance to bundle")
     _load_codec()
+    selected = _route_transforms(catalog, formula.formula, transforms)
+    selected_transports = _select_route_transports(
+        catalog,
+        formula,
+        selected,
+        transports=transports,
+        providers=providers,
+        policy=policy,
+        store=store,
+        trusted=trusted,
+    )
     closure = formula_closure(
-        formula, catalog=catalog, extension_policy=extension_policy, transforms=transforms
+        formula,
+        catalog=catalog,
+        extension_policy=extension_policy,
+        transforms=selected,
+        transports=selected_transports,
     )
 
     with TemporaryDirectory(prefix="pyxsd-bundle-") as stage_dir:

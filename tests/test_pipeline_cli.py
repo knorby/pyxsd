@@ -2914,6 +2914,13 @@ def test_runner_mode_cli_check_and_route_listing_agree(
         if route["steps"][0]["transform_id"] == RUNNER_TRANSFORM_ID
     )
     assert chosen["transport"] == ("runner" if configured else "in-process")
+    locked = create_lock(tmp_path, workspace, FORMULA_ID, "--transform", RUNNER_TRANSFORM_ID)
+    assert cli(locked) == 0
+    lock_payload = read_stdout_json(capsys)
+    lock_document = json.loads(lock_payload["lock_json"])
+    assert lock_document["records"]["transports"] == {
+        RUNNER_TRANSFORM_ID: ("runner" if configured else "in-process")
+    }
     human = [item for item in routes if item != "--json"]
     assert cli(human) == 0
     text = capsys.readouterr().out

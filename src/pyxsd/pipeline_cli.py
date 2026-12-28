@@ -884,14 +884,24 @@ def _cmd_catalog_bundle_build(ctx: _Context, args: argparse.Namespace) -> int:
     record = _resolve_record(ctx, args.formula)
     if not isinstance(record, FormulaRecord):
         raise _UsageError(f"{args.formula} is not a formula record")
+    from pyxsd.catalog.formulas import _select_route_transports
+
     resolved = resolve_formula(ctx.catalog(), record)
     transforms = _formula_transform_selection(ctx, record, args.transform)
+    transports = _select_route_transports(
+        ctx.catalog(),
+        resolved,
+        transforms,
+        providers=ctx.providers(),
+        policy=ctx.catalog_policy(),
+    )
     index = build_bundle(
         resolved,
         ctx.store(),
         Path(args.output),
         catalog=ctx.catalog(),
         transforms=transforms,
+        transports=transports,
     )
     if args.json:
         _emit(asdict(index))
@@ -1007,8 +1017,17 @@ def _cmd_lock_create(ctx: _Context, args: argparse.Namespace) -> int:
         for key, target in sorted(catalog.aliases.items())
         if target == str(record.id) or target in view_ids
     ]
+    selection_options: dict[str, Any] = {}
+    if isinstance(record, FormulaRecord):
+        selection_options = {"providers": ctx.providers(), "policy": ctx.catalog_policy()}
     lock = CatalogLock._record_selection(
-        catalog, target, aliases, None, views, transforms=transforms
+        catalog,
+        target,
+        aliases,
+        None,
+        views,
+        transforms=transforms,
+        **selection_options,
     )
     lock_path.write_text(lock.to_json(), encoding="utf-8")
     locked = sorted(json.loads(lock.to_json())["resources"])

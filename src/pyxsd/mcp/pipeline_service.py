@@ -669,20 +669,26 @@ class PipelineService:
         except BaseException as exc:
             raise _fault(exc) from exc
 
+    @staticmethod
+    def _provider_registry(catalog: Any) -> Any:
+        from pyxsd.pipeline.xslt import _register_builtin_xslt
+        from pyxsd.providers.registry import ProviderRegistry
+
+        registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+        _register_builtin_xslt(catalog, registry)
+        return registry
+
     def _providers_sync(
         self, capture: InputCapture, request: ProvidersRequest
     ) -> tuple[dict[str, JsonValue], PageResult | None]:
         try:
             from pyxsd.catalog.records import ProviderRecord
-            from pyxsd.pipeline.xslt import _register_builtin_xslt
             from pyxsd.pipeline_cli import _probe_dict, _record_dict
-            from pyxsd.providers.registry import ProviderRegistry
 
             catalog = self._build_catalog(
                 capture, request.catalog_manifests, request.catalog_overrides
             )
-            registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
-            _register_builtin_xslt(catalog, registry)
+            registry = self._provider_registry(catalog)
             if request.action == "show":
                 if request.ref is None:
                     raise ToolError("invalid_argument", "Showing a provider requires ref")
@@ -872,6 +878,13 @@ class PipelineService:
                     for key, target in sorted(catalog.aliases.items())
                     if target == str(record.id) or target in view_ids
                 ]
+                selection_options: dict[str, Any] = {}
+                if formula is not None:
+                    selection_options = {
+                        "providers": self._provider_registry(catalog),
+                        "policy": self._catalog_policy(catalog, self._store(), allow_network=False),
+                        "trusted": False,
+                    }
                 lock = CatalogLock._record_selection(
                     catalog,
                     target,
@@ -880,6 +893,7 @@ class PipelineService:
                     views,
                     extension_policy=extension_policy,
                     transforms=transforms,
+                    **selection_options,
                 )
                 locked = sorted(json.loads(lock.to_json())["resources"])
                 if formula is None:

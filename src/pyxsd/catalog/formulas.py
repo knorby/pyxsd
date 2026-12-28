@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-from pyxsd.catalog.errors import CatalogDefinitionError
+from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError
 from pyxsd.catalog.extension_resolution import (
     _SCHEMA_BINDING,
     ResolvedExtensions,
@@ -26,6 +27,7 @@ from pyxsd.catalog.records import (
     CatalogRecord,
     FormulaRecord,
     ProfileRecord,
+    ProviderRecord,
     RequirementRecord,
     ResourceRecord,
     SchemaRecord,
@@ -34,6 +36,11 @@ from pyxsd.catalog.records import (
 )
 from pyxsd.catalog.registry import Catalog, _schema_resources
 from pyxsd.extension_policy import _OFF, _PolicyInput
+
+if TYPE_CHECKING:
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.catalog.resources import VerifiedResourceStore
+    from pyxsd.providers.registry import ProviderRegistry
 
 __all__ = ["FormulaClosure", "ResolvedFormula", "formula_closure", "resolve_formula"]
 
@@ -682,12 +689,133 @@ class FormulaClosure:
     resources: tuple[ResourceRecord, ...]
 
 
+def _validate_transports(value: object) -> Mapping[Any, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError("transports must be a mapping or None")
+    return cast(Mapping[Any, str], value)
+
+
+def _select_route_transports(
+    catalog: Catalog,
+    resolved: ResolvedFormula | None,
+    selected: Sequence[TransformRecord],
+    *,
+    transports: object = None,
+    providers: ProviderRegistry | None = None,
+    policy: CatalogResourcePolicy | None = None,
+    store: VerifiedResourceStore | None = None,
+    trusted: bool = True,
+) -> dict[CatalogId, str]:
+    """Select one declared transport mode for each exact route transform.
+
+    An explicit ``transports`` mapping must key every route transform and
+    name one of its declared modes. Otherwise the first locally available
+    declared mode is selected with the same requirement inspection, provider
+    transport support, trusted-local restriction, and policy/store used by
+    route planning and runtime preparation. Without a supplied policy or
+    store, requirement inspection uses an isolated offline store.
+    """
+    mapped = _validate_transports(transports)
+    if type(trusted) is not bool:
+        raise TypeError("trusted must be a bool")
+    from pyxsd.catalog.policy import CatalogResourcePolicy as _Policy
+    from pyxsd.catalog.resources import VerifiedResourceStore as _Store
+
+    if policy is not None and not isinstance(policy, _Policy):
+        raise TypeError("policy must be a CatalogResourcePolicy or None")
+    if store is not None and type(store) is not _Store:
+        raise TypeError("store must be a VerifiedResourceStore or None")
+    if providers is not None and not callable(getattr(providers, "_execution_snapshot", None)):
+        raise TypeError("providers must provide _execution_snapshot")
+    if mapped is not None:
+        selected_by_id = {record.id: record for record in selected}
+        chosen: dict[CatalogId, str] = {}
+        for key, value in mapped.items():
+            record = _route_transform(catalog, key)
+            if record.id not in selected_by_id:
+                raise ValueError(
+                    f"transport selection names transform {record.id} outside the selected route"
+                )
+            if not isinstance(value, str):
+                raise TypeError("transport values must be strings")
+            _selected_mode(record, value)
+            chosen[record.id] = value
+        missing = sorted(str(identity) for identity in selected_by_id if identity not in chosen)
+        if missing:
+            raise ValueError(
+                f"transports must select a mode for every route transform; missing {missing[0]}"
+            )
+        return chosen
+    if not selected:
+        return {}
+    if all(len(record.modes) == 1 for record in selected):
+        return {record.id: record.modes[0].transport for record in selected}
+    from pyxsd.catalog.cache import ResourceCache
+    from pyxsd.catalog.settings import FetchMode
+    from pyxsd.remote import RemoteResourcePolicy
+
+    temporary: TemporaryDirectory[str] | None = None
+    if policy is not None:
+        if policy.catalog is not catalog:
+            raise ValueError("policy.catalog is not the catalog being selected")
+        effective_policy = policy
+    elif store is not None:
+        effective_policy = _Policy(
+            catalog,
+            RemoteResourcePolicy(),
+            store=store,
+            fetch_mode=FetchMode.OFFLINE,
+        )
+    else:
+        temporary = TemporaryDirectory(prefix="pyxsd-route-transports-")
+        effective_policy = _Policy(
+            catalog,
+            RemoteResourcePolicy(),
+            store=_Store(ResourceCache(temporary.name)),
+            fetch_mode=FetchMode.OFFLINE,
+        )
+    try:
+        from pyxsd.pipeline._formula_setup import _RouteInspection, _select_transport
+
+        inspection = _RouteInspection(effective_policy)
+        owner = None if resolved is None else resolved.formula.id
+        chosen_modes: dict[CatalogId, str] = {}
+        for record in selected:
+            if providers is None:
+                snapshot: Any = ()
+            else:
+                provider = cast(ProviderRecord, _target(catalog, record.provider))
+                try:
+                    probe, context, adapter = providers._execution_snapshot(
+                        provider, record.capability
+                    )
+                except CatalogError:
+                    snapshot = ()
+                else:
+                    snapshot = ((probe, context, adapter),) if adapter is not None else ()
+            transport, _failures, _needs = _select_transport(
+                record,
+                snapshot,
+                inspection,
+                owner=owner if owner is not None else record.id,
+                trusted=trusted,
+            )
+            chosen_modes[record.id] = transport
+        return chosen_modes
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
+
+
 def formula_closure(
     formula: ResolvedFormula,
     *,
     catalog: Catalog | None = None,
     extension_policy: _PolicyInput = None,
     transforms: Iterable[object] = (),
+    transports: Mapping[Any, str] | None = None,
 ) -> FormulaClosure:
     """Return the declared records and content resources of a formula selection.
 
@@ -696,16 +824,20 @@ def formula_closure(
     selects the catalog extension behavior for each validation action. Only
     effective collections contribute setup and content dependencies.
     ``transforms`` is the exact ordered route selected for the formula; only
-    its edges and their dependencies join the closure.
+    its edges and their dependencies join the closure. ``transports`` selects
+    one declared mode for each route transform; unmapped non-step transforms
+    such as profile actions use their declared default mode.
 
     :raises TypeError: ``formula`` is not a :class:`ResolvedFormula`, no
-        catalog is available or it is not a :class:`Catalog`, or
-        ``transforms`` is not an iterable of transform selections.
+        catalog is available or it is not a :class:`Catalog`,
+        ``transforms`` is not an iterable of transform selections, or
+        ``transports`` is not a mapping or None.
     :raises CatalogDefinitionError: The selected transform sequence does not
         connect the formula ports or violates a guarantee or preservation requirement.
     """
     if not isinstance(formula, ResolvedFormula):
         raise TypeError("formula must be a ResolvedFormula")
+    mapped = _validate_transports(transports)
     if catalog is None:
         catalog = getattr(formula, "_catalog", None)
     if catalog is None:
@@ -713,5 +845,16 @@ def formula_closure(
     if not isinstance(catalog, Catalog):
         raise TypeError("catalog must be a Catalog")
     selected = _route_transforms(catalog, formula.formula, transforms)
-    closure = _closure(catalog, formula, extension_policy=extension_policy, transforms=selected)
+    selected_transports = None
+    if mapped is not None:
+        selected_transports = _select_route_transports(
+            catalog, formula, selected, transports=mapped
+        )
+    closure = _closure(
+        catalog,
+        formula,
+        extension_policy=extension_policy,
+        transforms=selected,
+        transports=selected_transports,
+    )
     return FormulaClosure(closure.records, closure.resources)

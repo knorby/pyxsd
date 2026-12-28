@@ -485,6 +485,25 @@ def test_create_checks_argument_types_before_lookup(name, value):
         CatalogLock.create(_catalog(), "unknown", **{name: value})
 
 
+@pytest.mark.parametrize("value", [[], "", 0, False, b"", bytearray()])
+def test_create_validates_transports_mapping_even_when_falsy(value):
+    catalog = _catalog()
+    with pytest.raises(TypeError, match="transports"):
+        CatalogLock.create(catalog, PROFILE, transports=value)
+    with pytest.raises(TypeError, match="transports"):
+        CatalogLock._record_selection(
+            catalog, select_lock(catalog, PROFILE), (), None, (), transports=value
+        )
+    route = _catalog(ROUTE_MANIFEST)
+    with pytest.raises(TypeError, match="transports"):
+        CatalogLock.create(
+            route,
+            ROUTE_FORMULA,
+            transforms=(ROUTE_EDGE_ONE,),
+            transports=value,
+        )
+
+
 def test_type_errors_precede_definition_errors_in_argument_order():
     with pytest.raises(TypeError, match="catalog"):
         CatalogLock.create(None, "unknown", aliases=None, overlay=0, resources=None)
@@ -1536,6 +1555,96 @@ def test_v1_lock_pins_manifest_id_and_discovered_transforms(tmp_path):
         lock.to_json()
         == json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n"
     )
+
+
+def test_lock_transport_selection_validates_shared_inputs(tmp_path):
+    from pyxsd.catalog.errors import CatalogError
+
+    manifest = ROUTE_MANIFEST.replace(
+        b'capability = "convert"\n\n[transforms.two]',
+        b'capability = "convert"\nmodes = [{ transport = "in-process" }, { transport = "cli" }]\n\n[transforms.two]',
+    )
+    catalog = _catalog(manifest)
+    selected = (ROUTE_EDGE_ONE, ROUTE_EDGE_TWO)
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(),
+        store=_store(tmp_path / "policy-store"),
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    with pytest.raises(TypeError, match="trusted must be a bool"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            trusted="yes",  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="policy must be a CatalogResourcePolicy"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            policy=object(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="store must be a VerifiedResourceStore"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            store=object(),
+        )
+    with pytest.raises(TypeError, match="providers must provide"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            providers=object(),
+        )
+    with pytest.raises(TypeError, match="pass policy or resource_policy"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            policy=policy,
+            resource_policy=policy,
+        )
+    other = _catalog(manifest)
+    other_policy = CatalogResourcePolicy(
+        other,
+        RemoteResourcePolicy(),
+        store=_store(tmp_path / "other-store"),
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    with pytest.raises(ValueError, match=r"policy\.catalog is not the catalog"):
+        CatalogLock.create(
+            catalog,
+            ROUTE_FORMULA,
+            transforms=selected,
+            resource_policy=other_policy,
+        )
+
+    class BrokenProviders:
+        def _execution_snapshot(self, *args, **kwargs):
+            raise CatalogError("provider probe failed")
+
+    lock = CatalogLock.create(
+        catalog,
+        ROUTE_FORMULA,
+        transforms=selected,
+        providers=BrokenProviders(),
+        policy=policy,
+    )
+    assert json.loads(lock.to_json())["records"]["transports"] == {
+        ROUTE_EDGE_ONE: "in-process",
+        ROUTE_EDGE_TWO: "in-process",
+    }
+    stored = CatalogLock.create(
+        catalog,
+        ROUTE_FORMULA,
+        transforms=selected,
+        resource_policy=policy,
+    )
+    assert stored.verify(catalog) == ()
 
 
 def test_route_lock_records_selected_transports_and_validates_changes():

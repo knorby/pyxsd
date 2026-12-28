@@ -26,9 +26,10 @@ from pyxsd.catalog.formulas import (
     _dependencies,
     _extension_dependencies,
     _profile_extensions,
-    _route_transform,
     _route_transforms,
+    _select_route_transports,
     _selected_mode,
+    _validate_transports,
     resolve_formula,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
@@ -402,26 +403,33 @@ class CatalogLock:
         overlay: ProfileOverlay | None = None,
         transforms: Iterable[object] = (),
         transports: Mapping[Any, str] | None = None,
+        providers: Any = None,
+        policy: CatalogResourcePolicy | None = None,
+        resource_policy: CatalogResourcePolicy | None = None,
+        store: Any = None,
+        trusted: bool = True,
         resources: Iterable[ResolvedResource] = (),
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
-        """Record one resolved selection without probing providers or fetching.
+        """Record one resolved selection without fetching resources.
 
         ``profile`` names a profile or a formula by full catalog ID or as the
         catalog's own record. A profile locks its declared closure. A formula
         locks the exact ordered route named by ``transforms``: the selected
         transform edges, their selected transport modes, the records they and
         the formula depend on, and all declared content. ``transports`` may
-        select a transport for each route transform; when omitted, each route
-        transform's first locally available declared mode is selected from the
-        catalog's requirements using an offline store, falling back to its
-        first declared mode when none is available. Profile-action and other
-        non-step transforms use their declared default mode. Alias keys must
-        already resolve in the catalog. Resource views must already have been
-        verified against catalog source pins, belong to the locked content, and
-        may be omitted; a locked resource without a view is recorded from its
-        catalog pins. ``extension_policy`` selects behavior within the
-        catalog's workflow and host constraints.
+        select a transport for each route transform; when omitted, the first
+        locally available declared mode is selected with the shared
+        requirement inspection, provider transport support, policy/store, and
+        trusted-local restriction that route planning uses. ``providers``,
+        ``policy`` (or ``resource_policy``), ``store``, and ``trusted`` supply
+        those shared selection inputs. Profile-action and other non-step
+        transforms use their declared default mode. Alias keys must already
+        resolve in the catalog. Resource views must already have been verified
+        against catalog source pins, belong to the locked content, and may be
+        omitted; a locked resource without a view is recorded from its catalog
+        pins. ``extension_policy`` selects behavior within the catalog's
+        workflow and host constraints.
 
         :raises TypeError: An argument has an unsupported type.
         :raises KeyError: A selected record, alias or alias target is absent.
@@ -437,6 +445,11 @@ class CatalogLock:
         _check_overlay(overlay)
         views = _views(resources)
         route = _transform_argument(transforms)
+        validated_transports = _validate_transports(transports)
+        if policy is not None and resource_policy is not None:
+            raise TypeError("pass policy or resource_policy, not both")
+        if policy is None:
+            policy = resource_policy
         target = select_lock(catalog, profile)
         return cls._record_selection(
             catalog,
@@ -446,7 +459,11 @@ class CatalogLock:
             views,
             extension_policy,
             transforms=route,
-            transports=transports,
+            transports=validated_transports,
+            providers=providers,
+            policy=policy,
+            store=store,
+            trusted=trusted,
         )
 
     @classmethod
@@ -461,7 +478,12 @@ class CatalogLock:
         previous: CatalogLock | None = None,
         transforms: tuple[object, ...] = (),
         transports: Mapping[Any, str] | None = None,
+        providers: Any = None,
+        policy: CatalogResourcePolicy | None = None,
+        store: Any = None,
+        trusted: bool = True,
     ) -> CatalogLock:
+        validated_transports = _validate_transports(transports)
         profile = target.profile
         if profile is None:
             formula = target.formula
@@ -477,12 +499,16 @@ class CatalogLock:
                 aliases,
                 views,
                 transforms=transforms,
-                transports=transports,
+                transports=validated_transports,
+                providers=providers,
+                policy=policy,
+                store=store,
+                trusted=trusted,
                 extension_policy=extension_policy,
             )
         if transforms:
             raise CatalogDefinitionError("a profile lock records no route transforms")
-        if transports:
+        if validated_transports:
             raise CatalogDefinitionError("a profile lock records no route transports")
         locked_overlay = None
         scoped: ProfileRecord | ResolvedProfile = profile
@@ -543,6 +569,10 @@ class CatalogLock:
         *,
         transforms: Iterable[object] = (),
         transports: Mapping[Any, str] | None = None,
+        providers: Any = None,
+        policy: CatalogResourcePolicy | None = None,
+        store: Any = None,
+        trusted: bool = True,
         previous: CatalogLock | None = None,
         extension_policy: _PolicyInput = None,
     ) -> CatalogLock:
@@ -551,7 +581,16 @@ class CatalogLock:
         selected = _route_transforms(catalog, resolved.formula, transforms)
         if not selected:
             raise CatalogDefinitionError("a formula lock requires the selected route transforms")
-        selected_transports = _selected_transports(catalog, resolved, selected, transports)
+        selected_transports = _select_route_transports(
+            catalog,
+            resolved,
+            selected,
+            transports=transports,
+            providers=providers,
+            policy=policy,
+            store=store,
+            trusted=trusted,
+        )
         closure = _closure(
             catalog,
             resolved,
@@ -1613,63 +1652,6 @@ def _alias_keys(values: Iterable[str]) -> tuple[str, ...]:
         if not isinstance(key, str):
             raise TypeError(f"aliases[{index}] must be a str")
     return keys
-
-
-def _selected_transports(
-    catalog: Catalog,
-    resolved: ResolvedFormula,
-    selected: tuple[TransformRecord, ...],
-    transports: Mapping[Any, str] | None,
-) -> dict[CatalogId, str]:
-    if transports is not None:
-        if not isinstance(transports, Mapping):
-            raise TypeError("transports must be a mapping or None")
-        selected_by_id = {record.id: record for record in selected}
-        chosen: dict[CatalogId, str] = {}
-        for key, value in transports.items():
-            record = _route_transform(catalog, key)
-            if record.id not in selected_by_id:
-                raise ValueError(
-                    f"transport selection names transform {record.id} outside the selected route"
-                )
-            if not isinstance(value, str):
-                raise TypeError("transport values must be strings")
-            _selected_mode(record, value)
-            chosen[record.id] = value
-        missing = sorted(str(identity) for identity in selected_by_id if identity not in chosen)
-        if missing:
-            raise ValueError(
-                f"transports must select a mode for every route transform; missing {missing[0]}"
-            )
-        return chosen
-    if all(len(record.modes) == 1 for record in selected):
-        return {record.id: record.modes[0].transport for record in selected}
-    from tempfile import TemporaryDirectory
-
-    from pyxsd.catalog.cache import ResourceCache
-    from pyxsd.catalog.resources import VerifiedResourceStore
-    from pyxsd.catalog.settings import FetchMode
-    from pyxsd.pipeline._formula_setup import _RouteInspection, _select_transport
-
-    with TemporaryDirectory(prefix="pyxsd-lock-") as root:
-        store = VerifiedResourceStore(ResourceCache(root))
-        policy = CatalogResourcePolicy(
-            catalog,
-            RemoteResourcePolicy(),
-            store=store,
-            fetch_mode=FetchMode.OFFLINE,
-        )
-        inspection = _RouteInspection(policy)
-        return {
-            record.id: _select_transport(
-                record,
-                (),
-                inspection,
-                owner=resolved.formula.id,
-                trusted=True,
-            )[0]
-            for record in selected
-        }
 
 
 def _transform_argument(values: Iterable[object]) -> tuple[object, ...]:

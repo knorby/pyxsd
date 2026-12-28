@@ -727,6 +727,158 @@ def test_build_empty_formula_bundle(tmp_path, catalog, store):
     assert report.resources == () and report.imported == () and report.existing == ()
 
 
+FALLBACK_BUNDLE_ASSET = b"fallback bundle asset\n"
+FALLBACK_PROFILE_ASSET = b"fallback profile asset\n"
+FALLBACK_CLI_MEMBER = b"cli bundle member\n"
+FALLBACK_BUNDLE_MANIFEST = (
+    manifest_text()
+    + f"""
+[resources.fallback-bundle-asset]
+revision = "1"
+url = "https://example.invalid/bundle/fallback-bundle-asset"
+sha256 = "{sha256(FALLBACK_BUNDLE_ASSET).hexdigest()}"
+media_type = "text/plain"
+byte_size = {len(FALLBACK_BUNDLE_ASSET)}
+
+[resources.fallback-profile-asset]
+revision = "1"
+url = "https://example.invalid/bundle/fallback-profile-asset"
+sha256 = "{sha256(FALLBACK_PROFILE_ASSET).hexdigest()}"
+media_type = "text/plain"
+byte_size = {len(FALLBACK_PROFILE_ASSET)}
+
+[resources.fallback-cli-member]
+revision = "1"
+url = "https://example.invalid/bundle/fallback-cli-member"
+sha256 = "{sha256(FALLBACK_CLI_MEMBER).hexdigest()}"
+media_type = "text/plain"
+byte_size = {len(FALLBACK_CLI_MEMBER)}
+
+[transforms.fallback-profile-step]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/bar-xml@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = {{ profile = "resource/fallback-profile-asset@1" }}
+
+[transforms.fallback-direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [
+  {{ transport = "cli", requirements = ["requirement/outer-bundle@1"] }},
+  {{ transport = "in-process", requirements = ["requirement/fallback-bundle@1"] }},
+]
+
+[profiles.fallback-profile]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [
+  {{ id = "run-profile-step", kind = "transform", transform = "transform/fallback-profile-step@1" }},
+]
+
+[formulas.fallback-formula]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/fallback-profile@1"
+
+[formulas.fallback-outer]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+requirements = ["requirement/inner-bundle@1"]
+
+[formulas.fallback-inner]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ member = "resource/fallback-cli-member@1" }}
+
+[formulas.fallback-target]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ fallback = "resource/fallback-bundle-asset@1" }}
+
+[requirements.inner-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/fallback-inner@1" }}
+setup = {{ summary = "Prepare the fallback inner bundle." }}
+
+[requirements.outer-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/fallback-outer@1" }}
+setup = {{ summary = "Prepare the fallback outer bundle." }}
+
+[requirements.fallback-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/fallback-target@1" }}
+setup = {{ summary = "Prepare the fallback bundle." }}
+"""
+)
+FALLBACK_BUNDLE_FORMULA = ref("formula", "fallback-formula")
+FALLBACK_BUNDLE_EDGE = ref("transform", "fallback-direct")
+FALLBACK_BUNDLE_ASSET_ID = ref("resource", "fallback-bundle-asset")
+FALLBACK_PROFILE_ASSET_ID = ref("resource", "fallback-profile-asset")
+
+
+def test_build_bundle_and_closure_use_effective_fallback_transport(tmp_path, store):
+    path = tmp_path / "fallback-bundles.toml"
+    path.write_text(FALLBACK_BUNDLE_MANIFEST, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(path)])
+    seed(catalog, store)
+    for identity, data in (
+        (FALLBACK_BUNDLE_ASSET_ID, FALLBACK_BUNDLE_ASSET),
+        (FALLBACK_PROFILE_ASSET_ID, FALLBACK_PROFILE_ASSET),
+    ):
+        record = catalog.get(identity)
+        assert isinstance(record, ResourceRecord)
+        store.put(
+            record,
+            ResourceData(str(record.url), data),
+            provenance=record.provenance,
+        )
+    expected_ids = sorted([FALLBACK_BUNDLE_ASSET_ID, FALLBACK_PROFILE_ASSET_ID], key=str)
+    resolved = resolve_formula(catalog, FALLBACK_BUNDLE_FORMULA)
+    closure = formula_closure(
+        resolved,
+        transforms=(FALLBACK_BUNDLE_EDGE,),
+        transports={FALLBACK_BUNDLE_EDGE: "in-process"},
+    )
+    assert [str(record.id) for record in closure.resources] == expected_ids
+    lock = CatalogLock.create(
+        catalog,
+        FALLBACK_BUNDLE_FORMULA,
+        transforms=(FALLBACK_BUNDLE_EDGE,),
+        store=store,
+    )
+    document = json.loads(lock.to_json())
+    assert document["records"]["transports"] == {FALLBACK_BUNDLE_EDGE: "in-process"}
+    assert sorted(document["resources"]) == expected_ids
+    destination = tmp_path / "fallback.tar.zst"
+    index = build_bundle(
+        resolved,
+        store,
+        destination,
+        catalog=catalog,
+        transforms=(FALLBACK_BUNDLE_EDGE,),
+    )
+    assert [item.resource_id for item in index.resources] == expected_ids
+    fresh = VerifiedResourceStore(ResourceCache(tmp_path / "fallback-fresh"))
+    report = import_bundle(destination, catalog=catalog, store=fresh, lock=lock)
+    assert report.resources == tuple(expected_ids)
+
+
 def test_build_bundle_selects_one_route_and_rejects_unrelated_routes(tmp_path, store):
     path = tmp_path / "skinned.toml"
     path.write_text(manifest_text() + SKINS, encoding="utf-8")

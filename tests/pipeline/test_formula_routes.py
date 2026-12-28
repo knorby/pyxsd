@@ -1494,6 +1494,40 @@ profile = "profile/profile-with-action@1"
     assert scene.calls == calls
 
 
+def test_lock_uses_planner_effective_transport_with_provider_support(tmp_path, monkeypatch):
+    from json import loads
+
+    manifest = CATALOG.replace(
+        """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        """modes = [
+  { transport = "cli" },
+  { transport = "in-process" },
+]
+
+[transforms.bar-to-foo-alternate]""",
+    )
+    scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+    scene.converter.transports = {"in-process"}
+    direct = route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct")
+    assert direct.status == "available"
+    assert direct.step_transports == ("in-process",)
+    lock = CatalogLock.create(
+        scene.catalog,
+        FORMULA,
+        transforms=(DIRECT,),
+        providers=scene.providers,
+        policy=scene.pipeline._catalog_policy(),
+    )
+    document = loads(lock.to_json())
+    assert document["records"]["transports"] == {str(DIRECT): "in-process"}
+    assert lock.verify(scene.catalog) == ()
+
+
 def test_fallback_mode_lock_runtime_and_verification_agree(tmp_path, monkeypatch):
     from json import loads
     from types import SimpleNamespace as NS
