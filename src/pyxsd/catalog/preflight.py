@@ -27,6 +27,7 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.catalog.formulas import (
+    _closure,
     _extension_requirements,
     _formula_extensions,
     _formula_resources,
@@ -307,7 +308,7 @@ class SetupRoute:
     verdict takes precedence over ``available`` and ``blocked`` and is
     reported by :meth:`FormulaPreflight.describe` as well. ``resource_ids``
     is the exact content closure of the route: the formula's resources and
-    those of its steps, each canonical ID once in sorted order. Instructions
+    those of its steps, normalized to sorted unique canonical IDs. Instructions
     are display-only: structural remediation for an ineligible route, and
     setup remediation for a blocked one.
 
@@ -335,7 +336,7 @@ class SetupRoute:
         ids = _items(self.resource_ids, str, "resource_ids")
         for identity in ids:
             _validate_text(resource_id=identity)
-        object.__setattr__(self, "resource_ids", ids)
+        object.__setattr__(self, "resource_ids", tuple(sorted(dict.fromkeys(ids))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -996,34 +997,27 @@ class FormulaPreflight:
         else:
             transforms = all_transforms
             scoped_modes = {key: transform.modes for key, transform in transforms.items()}
-        # One resource closure feeds the report and every route: what the
-        # formula needs whatever the route, plus what each step's transform
-        # declares. Nothing is read here; a check verifies each resource once.
+        # One resource closure feeds the report and every route: each route's
+        # exact closure includes its selected transforms' mode requirements,
+        # nested bundles, declarations, and settings; the shared formula
+        # closure still reports when no routes are discovered. Nothing is read
+        # here; a check verifies each resource once.
         extensions = _formula_extensions(catalog, resolved, extension_policy)
         shared = _formula_resources(catalog, resolved, extensions)
-        step_resources = {
-            str(transform.id): _transform_resources(catalog, transform, {})
-            for transform in transforms.values()
-        }
-        closures = {
-            route.id: tuple(
-                sorted(
-                    {
-                        *shared,
-                        *(
-                            resource.id
-                            for step in route.steps
-                            for resource in step_resources[str(step.transform_id)].values()
-                        ),
-                    },
-                    key=str,
-                )
+        route_resources: list[tuple[ResourceRecord, ...]] = []
+        closures: dict[str, tuple[str, ...]] = {}
+        for route in discovered:
+            closure = _closure(
+                catalog,
+                resolved,
+                extensions=extensions,
+                transforms=tuple(transforms[str(step.transform_id)] for step in route.steps),
             )
-            for route in discovered
-        }
+            route_resources.append(closure.resources)
+            closures[route.id] = tuple(str(record.id) for record in closure.resources)
         closure_resources = dict(shared)
-        for declared in step_resources.values():
-            closure_resources.update((record.id, record) for record in declared.values())
+        for declared in route_resources:
+            closure_resources.update((record.id, record) for record in declared)
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         for ref in formula.requirements:
             record = _requirement(catalog, ref)
@@ -1397,7 +1391,7 @@ class FormulaPreflight:
         provider_evidence: Mapping[CatalogId, _ProviderEvidence],
         transforms: Mapping[str, TransformRecord],
         resource_entries: Mapping[str, SetupResource],
-        closures: Mapping[str, tuple[CatalogId, ...]],
+        closures: Mapping[str, tuple[str, ...]],
     ) -> tuple[SetupRoute, ...]:
         shared_available = all(
             candidate.state in ("available", "declared")
@@ -1408,7 +1402,7 @@ class FormulaPreflight:
         for route in discovered:
             steps: list[SetupRouteStep] = []
             issues: list[SetupInstruction] = []
-            resource_ids = tuple(str(identity) for identity in closures[route.id])
+            resource_ids = closures[route.id]
             resource_available = True
             if not describe:
                 # A resource the formula or any step of this route reaches

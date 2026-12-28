@@ -579,6 +579,260 @@ setup = {{ summary = "Prepare the second formula data." }}
     )
 
 
+OUTER_XSL = (
+    b'<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="1.0" id="outer"/>\n'
+)
+MODE_OUTER = ref("resource", "outer")
+MODE_BUNDLE_MANIFEST = f"""catalog_version = 1
+manifest_id = "preflight/mode-bundles"
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.outer]
+revision = "1"
+path = "outer.xsl"
+sha256 = "{sha256(OUTER_XSL).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.member]
+revision = "1"
+path = "member.xsl"
+sha256 = "{sha256(MEMBER_XSL).hexdigest()}"
+media_type = "application/xslt+xml"
+
+[resources.schema]
+revision = "1"
+path = "schema.xsd"
+sha256 = "{sha256(SCHEMA_XSD).hexdigest()}"
+media_type = "application/xml"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[schemas.bar-schema]
+revision = "1"
+language = "xsd"
+resource = "resource/schema@1"
+
+[profiles.bar-profile]
+revision = "1"
+source_format = "format/bar-xml@1"
+actions = [{{ id = "check", kind = "validate", schema = "schema/bar-schema@1" }}]
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.direct]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [
+  {{ transport = "in-process", requirements = ["requirement/outer-bundle@1"] }},
+]
+
+[formulas.outer-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ outer = "resource/outer@1" }}
+requirements = ["requirement/inner-bundle@1"]
+
+[formulas.inner-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ member = "resource/member@1" }}
+
+[requirements.inner-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/inner-bundle@1" }}
+setup = {{ summary = "Prepare the inner bundle." }}
+
+[requirements.outer-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/outer-bundle@1" }}
+setup = {{ summary = "Prepare the outer bundle." }}
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+profile = "profile/bar-profile@1"
+"""
+
+
+def test_mode_bundle_members_join_each_route_resource_closure(tmp_path, store, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    catalog = _resource_catalog(tmp_path, MODE_BUNDLE_MANIFEST, files=(("outer.xsl", OUTER_XSL),))
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    expected_ids = tuple(sorted([MEMBER, MODE_OUTER, SCHEMA], key=str))
+    described = preflight.describe(FORMULA)
+    assert described.resources == tuple(
+        api.SetupResource(identity, "declared") for identity in expected_ids
+    )
+    (route,) = described.routes
+    assert route.resource_ids == expected_ids
+    checked = preflight.check(FORMULA)
+    assert [(item.resource_id, item.state) for item in checked.resources] == [
+        (identity, "available") for identity in expected_ids
+    ]
+    assert checked.routes[0].state == "available"
+    assert checked.routes[0].resource_ids == expected_ids
+    (tmp_path / "member.xsl").unlink()
+    missing = preflight.check(FORMULA)
+    entry = _resource(missing, MEMBER)
+    assert entry.state == "missing"
+    assert entry.instructions[0].command.startswith(f"resource {MEMBER}: ")
+    assert entry.instructions[0].command.endswith(f"'pyxsd catalog fetch {MEMBER}'.")
+    (missing_route,) = missing.routes
+    assert missing_route.state == "blocked"
+    assert missing_route.resource_ids == expected_ids
+    assert any(
+        item.command.startswith(f"resource {MEMBER}: ") for item in missing_route.instructions
+    )
+
+
+RA_TXT = b"route a resource\n"
+RB_TXT = b"route b resource\n"
+RA = ref("resource", "ra")
+RB = ref("resource", "rb")
+TRANSPORT_RESOURCE_MANIFEST = f"""catalog_version = 1
+manifest_id = "preflight/transport-resources"
+namespace = "demo"
+manifest_revision = "1"
+
+[resources.ra]
+revision = "1"
+path = "ra.txt"
+sha256 = "{sha256(RA_TXT).hexdigest()}"
+media_type = "text/plain"
+
+[resources.rb]
+revision = "1"
+path = "rb.txt"
+sha256 = "{sha256(RB_TXT).hexdigest()}"
+media_type = "text/plain"
+
+[formats.bar-xml]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+
+[formats.foo]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.foo+xml"
+
+[formats.foo-html]
+revision = "1"
+representation = "xdm-document"
+media_type = "text/html"
+
+[providers.demo]
+revision = "1"
+kind = "python"
+distribution = "demo-tools"
+entry_point = "demo:provider"
+capabilities = ["convert", "render"]
+
+[transforms.a-first]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo-html@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = {{ data = "resource/ra@1" }}
+modes = [{{ transport = "cli" }}]
+
+[transforms.a-second]
+revision = "1"
+input = "format/foo-html@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+modes = [{{ transport = "in-process" }}]
+
+[transforms.b-only]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+provider = "provider/demo@1"
+capability = "convert"
+resources = {{ data = "resource/rb@1" }}
+modes = [{{ transport = "in-process" }}]
+
+[formulas.bar-to-foo]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+"""
+
+
+def test_transport_filter_reports_only_resources_of_selected_routes(tmp_path, store, monkeypatch):
+    (tmp_path / "ra.txt").write_bytes(RA_TXT)
+    (tmp_path / "rb.txt").write_bytes(RB_TXT)
+    catalog = _write_catalog(tmp_path, TRANSPORT_RESOURCE_MANIFEST)
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    described = preflight.describe(FORMULA)
+    assert [item.resource_id for item in described.resources] == [RA, RB]
+    routes = _routes(described)
+    assert routes[(ref("transform", "a-first"), ref("transform", "a-second"))].resource_ids == (RA,)
+    assert routes[(ref("transform", "b-only"),)].resource_ids == (RB,)
+    cli_described = preflight.describe(FORMULA, transport="cli")
+    assert cli_described.routes == ()
+    assert cli_described.resources == ()
+    with monkeypatch.context() as patch:
+        patch.setattr(preflight_module.FormulaPreflight, "_resource", _forbidden)
+        patch.setattr(VerifiedResourceStore, "read_local", _forbidden)
+        patch.setattr(CatalogResourcePolicy, "read", _forbidden)
+        cli_checked = preflight.check(FORMULA, transport="cli")
+    assert cli_checked.routes == ()
+    assert cli_checked.resources == ()
+    inproc_described = preflight.describe(FORMULA, transport="in-process")
+    (inproc_route,) = inproc_described.routes
+    assert tuple(step.transform_id for step in inproc_route.steps) == (ref("transform", "b-only"),)
+    assert [item.resource_id for item in inproc_described.resources] == [RB]
+    assert inproc_route.resource_ids == (RB,)
+    reads = []
+    original = preflight_module.FormulaPreflight._resource
+
+    def track(self, record):
+        reads.append(str(record.id))
+        return original(self, record)
+
+    monkeypatch.setattr(preflight_module.FormulaPreflight, "_resource", track)
+    inproc_checked = preflight.check(FORMULA, transport="in-process")
+    assert reads == [RB]
+    assert [item.resource_id for item in inproc_checked.resources] == [RB]
+    assert inproc_checked.routes[0].resource_ids == (RB,)
+    assert RA not in {item.resource_id for item in inproc_checked.resources}
+
+
 def _enumeration_catalog(tmp_path, count):
     manifest = """
 catalog_version = 1
@@ -1804,7 +2058,7 @@ def test_report_copies_sorts_and_validates():
     ]
     step = preflight_module.SetupRouteStep("t", "cli", ["req"])
     route = preflight_module.SetupRoute(
-        "r1", "blocked", [step], ["format"], instructions, ["r2", "r1"]
+        "r1", "blocked", [step], ["format"], instructions, ["r2", "r1", "r2"]
     )
     report = api.SetupReport(
         "f", None, "linux", [other, shared, candidate], providers, modes, [route], resources
@@ -1822,7 +2076,7 @@ def test_report_copies_sorts_and_validates():
         api.SetupResource("r1", "declared"),
         api.SetupResource("r2", "missing", "gone", (api.SetupInstruction(None, "Fetch r2"),)),
     )
-    assert report.routes[0].resource_ids == ("r2", "r1")
+    assert report.routes[0].resource_ids == ("r1", "r2")
     with pytest.raises(FrozenInstanceError):
         candidate.state = "missing"
     with pytest.raises(FrozenInstanceError):
@@ -2064,6 +2318,7 @@ def test_structural_ineligibility_is_reported_without_local_setup(tmp_path, stor
     route = _routes(described)[(DIRECT,)]
     assert route.state == "ineligible"
     assert [item.command for item in route.instructions] == [reason]
+    assert route.resource_ids == (BAR_XSD, STYLESHEET)
     assert described.routes[0].steps[0].transport == "in-process"
     checked = api.FormulaPreflight(
         catalog, store, providers=_providers(catalog, _available), platform="linux"
@@ -2071,6 +2326,7 @@ def test_structural_ineligibility_is_reported_without_local_setup(tmp_path, stor
     route = _routes(checked)[(DIRECT,)]
     assert route.state == "ineligible"
     assert [item.command for item in route.instructions] == [reason]
+    assert route.resource_ids == (BAR_XSD, STYLESHEET)
     assert _modes(checked)[(DIRECT, "in-process")] == "available"
 
 
