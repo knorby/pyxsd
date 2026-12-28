@@ -516,7 +516,7 @@ TRANSFORM_ERRORS = [
         "/unexpected",
         (),
         "expected keys: revision, description, input, output, provider, capability, fidelity, "
-        "loss, cost, required_bindings, settings, resources, guarantees, modes",
+        "loss, cost, required_bindings, settings, resources, guarantees, preserves, modes",
     ),
 ]
 
@@ -568,6 +568,35 @@ def test_transform_manifest_modes_default_without_key_and_do_not_invent_cli():
 
 
 FORMULA_TABLE = BASE[BASE.index("[formulas.bar-to-foo]") :]
+
+
+@pytest.mark.parametrize(
+    ("table", "record_id"),
+    [(TRANSFORM_TABLE, ref("transform", "render")), (FORMULA_TABLE, FORMULA)],
+)
+@pytest.mark.parametrize(
+    ("value", "expected", "suffix"),
+    [
+        ('["lexical-values"]', ("lexical-values",), None),
+        ('["z", "a", "z"]', ("z", "a", "z"), None),
+        ('"lexical-values"', None, "/preserves"),
+        ('[" "]', None, "/preserves/0"),
+        ("[1]", None, "/preserves/0"),
+    ],
+)
+def test_preserves_parses_like_guarantees(table, record_id, value, expected, suffix):
+    header, body = table.strip().split("\n", 1)
+    text = f"{ENVELOPE}\n{header}\npreserves = {value}\n{body}\n"
+    if suffix is None:
+        record = read(text).records[CatalogId.parse(record_id)]
+        assert record.preserves == expected
+    else:
+        with pytest.raises(CatalogDefinitionError) as caught:
+            read(text)
+        assert caught.value.pointer == "/" + header[1:-1].replace(".", "/") + suffix
+        assert "unknown" not in caught.value.message
+
+
 FORMULA_ERRORS = [
     (
         FORMULA_TABLE.replace('input = "format/bar-xml@1"\n', ""),
@@ -649,7 +678,7 @@ FORMULA_ERRORS = [
         "/unexpected",
         (),
         "expected keys: revision, description, input, output, profile, resources, "
-        "required_bindings, guarantees, requirements",
+        "required_bindings, guarantees, preserves, requirements",
     ),
 ]
 
@@ -695,6 +724,7 @@ def test_formula_is_goals_and_constraints_only():
         "resources",
         "required_bindings",
         "guarantees",
+        "preserves",
         "requirements",
     }
     assert not hasattr(formula, "implementation")

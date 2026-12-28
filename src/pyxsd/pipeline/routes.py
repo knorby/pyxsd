@@ -29,6 +29,7 @@ from pyxsd.catalog.formulas import (
     _profile_extensions,
     _profile_resources,
     _requirement,
+    _route_guarantee_errors,
     _target,
     _transform_resources,
     resolve_formula,
@@ -300,7 +301,6 @@ class _Edge:
     required_views: tuple[str, ...]
     require_valid: bool | str
     resources: dict[str, ResourceRecord]
-    guarantees: tuple[str, ...] = ()
     stylesheet: StylesheetCandidate | None = None
     synthetic: StylesheetCandidate | None = None
     disabled: bool = False
@@ -498,7 +498,7 @@ class RoutePlanner:
         resolved profile or profile record. An ``association_settings``
         argument without a compiled ``association_program`` is accepted only
         with hints off. ``formula`` constrains discovery to its ports, profile,
-        bindings, guarantees, resources, and requirements without prescribing
+        bindings, guarantees, preservation, resources, and requirements without prescribing
         transform edges. Every simple path within the search budget is
         returned; ranking orders available and blocked candidates without
         removing direct or indirect alternatives. When ``declared_only`` is
@@ -925,7 +925,6 @@ class RoutePlanner:
             _required_views(record),
             _require_valid(record),
             resources,
-            tuple(record.guarantees),
             stylesheet=stylesheet,
             provider_record=provider,
         )
@@ -980,7 +979,6 @@ class RoutePlanner:
             (),
             True,
             {},
-            (),
             stylesheet=candidate,
             synthetic=candidate,
             disabled=not candidate.enabled,
@@ -1403,17 +1401,12 @@ class RoutePlanner:
                         "its own profile."
                     )
                 )
-            supplied = {tag for edge in path for tag in edge.guarantees}
-            missing_guarantees = sorted(
-                name for name in formula.formula.guarantees if name not in supplied
-            )
-            if missing_guarantees:
-                static_remediations.append(
-                    Remediation(
-                        "route does not provide required formula guarantees: "
-                        + ", ".join(missing_guarantees)
-                    )
+            static_remediations.extend(
+                Remediation(message)
+                for message in _route_guarantee_errors(
+                    formula.formula, tuple(edge.record for edge in path)
                 )
+            )
         unaccepted = sorted(set(loss) - preferences.accepted_loss)
         if unaccepted:
             static_remediations.append(
@@ -1590,7 +1583,7 @@ class RoutePlanner:
             ]
             for name, record in formula.resources.items()
         )
-        step_resources: list[object] = []
+        steps: list[object] = []
         for transform_id, _provider_id, synthetic in transforms:
             if synthetic is not None:
                 continue
@@ -1601,9 +1594,10 @@ class RoutePlanner:
             if not isinstance(record, TransformRecord):
                 continue
             resolved_resources = _transform_resources(self.catalog, record, formula.resources)
-            step_resources.append(
+            steps.append(
                 [
                     str(transform_id),
+                    list(record.preserves),
                     sorted(
                         [
                             name,
@@ -1623,9 +1617,10 @@ class RoutePlanner:
             "profile": None if formula.profile is None else str(formula.profile.id),
             "required_bindings": list(formula_record.required_bindings),
             "guarantees": list(formula_record.guarantees),
+            "preserves": list(formula_record.preserves),
             "requirements": sorted(str(record.id) for record in formula.requirements.values()),
             "resources": resources,
-            "transform_resources": step_resources,
+            "transforms": steps,
         }
 
     def _identity(

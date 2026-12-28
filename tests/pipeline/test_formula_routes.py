@@ -379,6 +379,59 @@ def chains(result):
     return {tuple(step.transform_id.name for step in route.steps) for route in result.available}
 
 
+def preservation_manifest(*, normalizing=None, require=True, properties='["lexical-values"]'):
+    manifest = CATALOG
+    for name in ("bar-to-foo-direct", "bar-to-foo-alternate", "bar-to-html", "html-to-foo"):
+        if name != normalizing:
+            header = f"[transforms.{name}]\n"
+            manifest = manifest.replace(header, f"{header}preserves = {properties}\n")
+    if require:
+        header = "[formulas.bar-to-foo]\n"
+        manifest = manifest.replace(header, f'{header}preserves = ["lexical-values"]\n')
+    return manifest
+
+
+@pytest.mark.parametrize(
+    ("normalizing", "blocked_path"),
+    [
+        (None, None),
+        ("bar-to-foo-direct", ("bar-to-foo-direct",)),
+        ("bar-to-html", ("bar-to-html", "html-to-foo")),
+        ("html-to-foo", ("bar-to-html", "html-to-foo")),
+    ],
+)
+def test_formula_requires_every_edge_to_preserve_values(
+    tmp_path, monkeypatch, normalizing, blocked_path
+):
+    scene = build_scene(
+        tmp_path, monkeypatch, manifest=preservation_manifest(normalizing=normalizing)
+    )
+    result = routes(scene, formula=FORMULA)
+    assert chains(result) == {
+        ("bar-to-foo-direct",),
+        ("bar-to-html", "html-to-foo"),
+    } - {blocked_path}
+    if blocked_path is not None:
+        blocked = next(
+            route
+            for route in result.blocked
+            if tuple(step.transform_id.name for step in route.steps) == blocked_path
+        )
+        assert [item.summary for item in blocked.remediation] == [
+            f"transform {ref('transform', normalizing)} does not preserve lexical-values"
+        ]
+
+
+def test_route_identity_covers_formula_and_transform_preservation(tmp_path, monkeypatch):
+    def identity(manifest):
+        scene = build_scene(tmp_path, monkeypatch, manifest=manifest)
+        return route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct").id
+
+    constrained = identity(preservation_manifest())
+    assert identity(preservation_manifest(require=False)) != constrained
+    assert identity(preservation_manifest(properties='["lexical-values", "layout"]')) != constrained
+
+
 def route_for(result, name):
     return next(
         route

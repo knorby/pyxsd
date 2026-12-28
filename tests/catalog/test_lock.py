@@ -1556,6 +1556,30 @@ def test_old_lock_versions_and_old_dev_shapes_are_rejected():
             CatalogLock.from_json(json.dumps(doc))
 
 
+def test_route_lock_rejects_an_edge_without_required_preservation():
+    first_edge = b"[transforms.one]\n"
+    second_edge = b"[transforms.two]\n"
+    formula = b"[formulas.route]\n"
+    preserves = b'preserves = ["lexical-values"]\n'
+    text = ROUTE_MANIFEST.replace(first_edge, first_edge + preserves)
+    text = text.replace(second_edge, second_edge + preserves)
+    text = text.replace(formula, formula + preserves)
+    selected = (ROUTE_EDGE_ONE, ROUTE_EDGE_TWO)
+    catalog = _catalog(text)
+    lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=selected)
+    lock.verify(catalog)
+
+    normalizing = _catalog(text.replace(first_edge + preserves, first_edge))
+    message = f"transform {ROUTE_EDGE_ONE} does not preserve lexical-values"
+    with pytest.raises(CatalogDefinitionError) as caught:
+        CatalogLock.create(normalizing, ROUTE_FORMULA, transforms=selected)
+    assert caught.value.message == message
+    with pytest.raises(CatalogLockError) as caught:
+        lock.verify(normalizing)
+    assert caught.value.pointer == "/records/transforms"
+    assert caught.value.message == message
+
+
 def test_route_lock_fails_closed_on_missing_or_changed_transforms():
     catalog = _catalog(ROUTE_MANIFEST)
     lock = CatalogLock.create(catalog, ROUTE_FORMULA, transforms=(ROUTE_EDGE_ONE, ROUTE_EDGE_TWO))

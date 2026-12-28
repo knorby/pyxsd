@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import cast
@@ -182,6 +182,22 @@ def _route_transform(catalog: Catalog, selection: object) -> TransformRecord:
     return record
 
 
+def _route_guarantee_errors(
+    formula: FormulaRecord, transforms: Sequence[TransformRecord]
+) -> tuple[str, ...]:
+    """Report missing historical facts and missing preservation declarations."""
+    supplied = {name for transform in transforms for name in transform.guarantees}
+    missing = sorted(set(formula.guarantees) - supplied)
+    errors = []
+    if missing:
+        errors.append("route does not provide required formula guarantees: " + ", ".join(missing))
+    required = set(formula.preserves)
+    for transform in transforms:
+        for name in sorted(required.difference(transform.preserves)):
+            errors.append(f"transform {transform.id} does not preserve {name}")
+    return tuple(errors)
+
+
 def _route_transforms(
     catalog: Catalog, formula: FormulaRecord, transforms: Iterable[object]
 ) -> tuple[TransformRecord, ...]:
@@ -189,9 +205,10 @@ def _route_transforms(
 
     Every transform must exist in ``catalog`` as a transform record, the
     edges must form a simple cycle-free path from the formula's input format
-    to its output format in order, and their union must supply every formula
-    guarantee. Repeated transform IDs and revisited formats fail closed. The
-    sequence is never rediscovered or widened to another route.
+    to its output format in order, and the route must satisfy every formula
+    guarantee and preservation requirement. Repeated transform IDs and
+    revisited formats fail closed. The sequence is never rediscovered or
+    widened to another route.
 
     :raises TypeError: ``transforms`` is a text buffer or mapping, or an item
         has an unsupported type.
@@ -199,7 +216,7 @@ def _route_transforms(
     :raises CatalogIdentityError: A reference is malformed.
     :raises CatalogDefinitionError: An edge has the wrong kind, is out of
         order, repeats a transform or format, does not connect the formula
-        ports, or misses a guarantee.
+        ports, or violates a guarantee or preservation requirement.
     """
     if isinstance(transforms, (str, bytes, bytearray, Mapping)):
         raise TypeError("transforms must be an iterable of transform selections")
@@ -215,7 +232,6 @@ def _route_transforms(
         seen_transforms.add(record.id)
     current, target = _ports(catalog, formula)
     visited = {current}
-    guaranteed: set[str] = set()
     for record in selected:
         input_format = _target(catalog, record.input).id
         output_format = _target(catalog, record.output).id
@@ -229,17 +245,14 @@ def _route_transforms(
             )
         visited.add(output_format)
         current = output_format
-        guaranteed.update(record.guarantees)
     if selected and current != target:
         raise CatalogDefinitionError(
             f"route transforms end at {current}, not at formula output {target}"
         )
     if selected:
-        missing = sorted(set(formula.guarantees) - guaranteed)
-        if missing:
-            raise CatalogDefinitionError(
-                "route does not provide required formula guarantees: " + ", ".join(missing)
-            )
+        errors = _route_guarantee_errors(formula, selected)
+        if errors:
+            raise CatalogDefinitionError("; ".join(errors))
     return selected
 
 
@@ -602,7 +615,7 @@ def formula_closure(
         catalog is available or it is not a :class:`Catalog`, or
         ``transforms`` is not an iterable of transform selections.
     :raises CatalogDefinitionError: The selected transform sequence does not
-        connect the formula ports or misses a formula guarantee.
+        connect the formula ports or violates a guarantee or preservation requirement.
     """
     if not isinstance(formula, ResolvedFormula):
         raise TypeError("formula must be a ResolvedFormula")

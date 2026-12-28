@@ -558,7 +558,8 @@ def _record(
         if "resolver" in table:
             values["resolver"] = _schema_resolver(table["resolver"], _pointer(pointer, "resolver"))
     # Dynamic keys and required arguments were checked against the selected
-    # dataclass; its constructor still validates every supplied value.
+    # dataclass; its constructor validates and freezes arrays such as
+    # guarantees and preserves just as it does for direct Python callers.
     construct: Callable[..., CatalogRecord] = record_type
     with _at(pointer):
         return construct(namespace, name, revision, provenance=provenance, **values)

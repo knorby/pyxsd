@@ -1597,8 +1597,9 @@ class TransformRecord(_Record):
     each takes a :class:`CatalogRef` or a string parsed relative to this
     namespace. ``cost`` is a non-negative number excluding booleans. The
     capability and any supplied fidelity or loss text must be nonblank.
-    ``resources`` maps nonblank unique names to resources, ``guarantees``
-    lists nonblank edge properties, and ``modes`` declares each supported
+    ``resources`` maps nonblank unique names to resources. ``guarantees``
+    lists facts established by this transform; ``preserves`` lists properties
+    it carries through unchanged. ``modes`` declares each supported
     transport at most once. An omitted or empty ``modes`` normalizes to one
     ``in-process`` mode without requirements; no other transport is implicit.
     Bindings accept lists of nonblank strings; settings and extension tables
@@ -1621,6 +1622,7 @@ class TransformRecord(_Record):
     settings: Mapping[str, NativeValue] = field(default_factory=dict)
     resources: Mapping[str, CatalogRef] = field(default_factory=dict)
     guarantees: tuple[str, ...] = ()
+    preserves: tuple[str, ...] = ()
     modes: tuple[TransformMode, ...] = ()
 
     if TYPE_CHECKING:
@@ -1642,6 +1644,7 @@ class TransformRecord(_Record):
             settings: Mapping[str, NativeInput] = _EMPTY_INPUT,
             resources: Mapping[str, _RefInput] = _EMPTY_INPUT,
             guarantees: Sequence[str] = (),
+            preserves: Sequence[str] = (),
             modes: Sequence[TransformMode] = (),
             description: str = "",
             provenance: ManifestProvenance | None = None,
@@ -1661,6 +1664,7 @@ class TransformRecord(_Record):
             settings=_NATIVE_TABLE,
             resources=_TableOf(_REF_TYPES),
             guarantees=_ArrayOf(str),
+            preserves=_ArrayOf(str),
             modes=_ArrayOf(TransformMode),
         )
         _Record.__post_init__(self)
@@ -1678,6 +1682,7 @@ class TransformRecord(_Record):
         )
         object.__setattr__(self, "settings", _native_table(self.settings))
         object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
+        object.__setattr__(self, "preserves", _text_array(self.preserves, "preserves"))
         modes = tuple(self.modes)
         seen: set[str] = set()
         for index, mode in enumerate(modes):
@@ -1697,10 +1702,11 @@ class FormulaRecord(_Record):
     ``input`` and ``output`` refer to formats. The optional ``profile`` is the
     profile that validates the input and supplies bindings. ``resources`` maps
     nonblank, unique names to resources. ``required_bindings`` names the
-    bindings the conversion needs, ``guarantees`` the properties a discovered
-    route must supply (each guarantee is satisfied when any edge of the
-    candidate route declares it), and ``requirements`` the shared requirement
-    references. Reference strings are parsed relative to this namespace.
+    bindings the conversion needs. Each fact in ``guarantees`` must be
+    established by at least one transform in the route; each property in
+    ``preserves`` must be declared by every transform. ``requirements`` names
+    shared requirement references. Reference strings are parsed relative to
+    this namespace.
     Lists accept nonblank strings, and the resource table is copied into a
     read-only mapping that keeps its declaration order.
 
@@ -1716,6 +1722,7 @@ class FormulaRecord(_Record):
     resources: Mapping[str, CatalogRef] = field(default_factory=dict)
     required_bindings: tuple[str, ...] = ()
     guarantees: tuple[str, ...] = ()
+    preserves: tuple[str, ...] = ()
     requirements: tuple[CatalogRef, ...] = ()
 
     if TYPE_CHECKING:
@@ -1732,6 +1739,7 @@ class FormulaRecord(_Record):
             resources: Mapping[str, _RefInput] = _EMPTY_INPUT,
             required_bindings: Sequence[str] = (),
             guarantees: Sequence[str] = (),
+            preserves: Sequence[str] = (),
             requirements: Sequence[_RefInput] = (),
             description: str = "",
             provenance: ManifestProvenance | None = None,
@@ -1746,6 +1754,7 @@ class FormulaRecord(_Record):
             resources=_TableOf(_REF_TYPES),
             required_bindings=_ArrayOf(str),
             guarantees=_ArrayOf(str),
+            preserves=_ArrayOf(str),
             requirements=_ArrayOf(_REF_TYPES),
         )
         _Record.__post_init__(self)
@@ -1755,6 +1764,7 @@ class FormulaRecord(_Record):
             self, "required_bindings", _text_array(self.required_bindings, "required_bindings")
         )
         object.__setattr__(self, "guarantees", _text_array(self.guarantees, "guarantees"))
+        object.__setattr__(self, "preserves", _text_array(self.preserves, "preserves"))
 
 
 # Requirement layer -> the kinds it admits.
