@@ -91,11 +91,17 @@
   edge of the route. `preserves` are universal: each property must be declared
   by every edge. One shared evaluator serves planning, preflight, and locking
   and names the exact transform that misses a property.
-- Structural eligibility is not local readiness. A route whose declared
-  structure cannot satisfy the formula in any environment is `ineligible` with
-  its `structural_remediation`, whatever the local setup; an eligible route is
-  `available` or `blocked` by local readiness alone. Never hide a locally
-  blocked candidate or turn a formula-ineligible one into an exception.
+- Structural eligibility is not local readiness. `Pipeline.routes` returns
+  `RouteCandidate` values whose `eligibility` is `"eligible"` or `"ineligible"`:
+  a route whose declared structure cannot satisfy the formula in any
+  environment is `ineligible` and names why in `structural_remediation`,
+  whatever the local setup, while an eligible route's `status` is `available`
+  or `blocked` by local readiness alone. `FormulaPreflight.describe` returns
+  `SetupRoute` values, which have no `eligibility` field: `SetupRoute.state` is
+  `declared` for a structurally eligible route and `ineligible` for a structural
+  deficit, and `check` reports `available` or `blocked` for an eligible route.
+  Never hide a locally blocked candidate or turn a formula-ineligible one into
+  an exception.
 - Content resources are declared by the records that use them — transform and
   formula `resources`, schema `closure`, selected bundle members — and never as
   requirement records. Requirement kinds are runtime prerequisites only
@@ -106,9 +112,12 @@
 - Formula enumeration is complete. `FormulaPreflight.describe` and release
   selection plan with `max_routes=None`; interactive surfaces keep the default
   cap of 32 and must disclose `omitted_available` and `omitted_blocked`.
-  Search-budget exhaustion raises `RoutePlanningError` rather than returning a
-  partial success, and a consumer that selects among candidates filters on
-  `eligibility == "eligible"` only after core returned every candidate and lets
+  Search-budget exhaustion means an exhausted expansion budget: only
+  `max_expansions` raises `RoutePlanningError` (`route-search-limit`) rather
+  than returning a partial success. The `max_steps` and `max_cost` budgets prune
+  nonterminal prefixes and report a completed over-budget route as `ineligible`.
+  A consumer such as release selection filters `route.state == "ineligible"` out
+  of `SetupReport.routes` only after core returned every candidate and lets
   malformed-record, integrity, and lock errors propagate.
 - Core distributes the core-owned `catalog:pyxsd/provider/xslt@1` through its
   own installed source. Built-in XSLT trust binds only the exact core provider

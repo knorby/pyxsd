@@ -533,6 +533,16 @@ def test_agents_file_keeps_durable_rules_and_drops_temporary_working_notes():
         "route matrix",
     ):
         assert rule in lowered, rule
+    # The planner/preflight distinction and the budget trigger stay precise.
+    assert 'eligibility == "eligible"' not in lowered
+    assert 'route.state == "ineligible"' in lowered
+    for token in ("routecandidate", "setuproute", "setuproute.state", "structural_remediation"):
+        assert token in lowered, token
+    assert _has_sentence(_agents(), "max_expansions", "RoutePlanningError", lower=True)
+    for sentence in _lower_sentences(_agents()):
+        if "routeplanningererror" in sentence:
+            assert "max_steps" not in sentence, sentence
+            assert "max_cost" not in sentence, sentence
 
 
 def test_catalog_guide_documents_bare_formats_and_core_provider_trust():
@@ -622,6 +632,55 @@ def test_guides_document_structural_eligibility_and_complete_enumeration():
     )
 
 
+def test_guides_distinguish_route_candidate_eligibility_from_setup_route_state():
+    """`eligibility` belongs to planner RouteCandidate values; `describe` returns SetupRoute.state."""
+    catalog_text = _doc("catalog.md")
+    pipeline_text = _doc("pipelines.md")
+    for name, text in (("catalog.md", catalog_text), ("pipelines.md", pipeline_text)):
+        flat = _flat(text)
+        assert "RouteCandidate" in flat, name
+        assert 'eligibility == "eligible"' not in flat, name
+        assert _has_sentence(text, "RouteCandidate", "eligibility", lower=True), name
+    # `eligibility` is never attributed to preflight describe/SetupRoute results.
+    for sentence in _lower_sentences(catalog_text):
+        if "eligibility" not in sentence:
+            continue
+        for wrong in ("setuproute", "setupreport", "describe", "formula preflight"):
+            assert wrong not in sentence, sentence
+    # Preflight projects the verdict as SetupRoute.state, and release selection
+    # filters route.state, not eligibility.
+    catalog_flat = _flat(catalog_text)
+    pipeline_flat = _flat(pipeline_text)
+    assert "SetupRoute.state" in catalog_flat
+    assert _has_sentence(catalog_text, "SetupRoute.state", "declared", lower=True)
+    assert _has_sentence(catalog_text, "SetupRoute.state", "ineligible", lower=True)
+    assert 'route.state == "ineligible"' in catalog_flat
+    assert _has_sentence(catalog_text, "release selection", "state ==", lower=True) or (
+        _has_sentence(catalog_text, "release", "route.state", "ineligible", lower=True)
+    )
+    assert "SetupRoute.state" in pipeline_flat or _has_sentence(
+        pipeline_text, "ineligible", "structural_remediation", lower=True
+    )
+    assert _has_sentence(pipeline_text, "RouteCandidate", "structural_remediation", lower=True)
+
+
+def test_guides_name_only_max_expansions_as_a_planning_error():
+    catalog_text = _doc("catalog.md")
+    pipeline_text = _doc("pipelines.md")
+    for name, text in (("catalog.md", catalog_text), ("pipelines.md", pipeline_text)):
+        flat = _flat(text)
+        lowered = _lower(text)
+        assert "route-search-limit" in flat, name
+        assert _has_sentence(text, "max_expansions", "RoutePlanningError", lower=True), name
+        assert _has_sentence(text, "max_steps", "max_cost", "ineligible", lower=True), name
+        # No sentence may claim the step or cost budget raises RoutePlanningError.
+        for sentence in _lower_sentences(text):
+            if "routeplanningererror" in sentence:
+                assert "max_steps" not in sentence, (name, sentence)
+                assert "max_cost" not in sentence, (name, sentence)
+        assert "a `max_steps`, `max_cost`, or `max_expansions` limit" not in lowered, name
+
+
 def test_pipeline_guide_documents_transform_resources_and_generic_packaging():
     text = _doc("pipelines.md")
     flat = _flat(text)
@@ -631,12 +690,20 @@ def test_pipeline_guide_documents_transform_resources_and_generic_packaging():
         "input.resources",
         "compose_xhtml",
         "resource-package",
+        "PipelineResource",
     ):
         assert token in flat, token
     assert _has_sentence(text, "transform", "resources", "policy", lower=True)
     assert _has_sentence(text, "compose_xhtml", "stylesheet", lower=True)
     assert _has_sentence(text, "self-contained", lower=True)
     assert _has_sentence(text, "package", "members", "resourcebag", lower=True)
+    # compose_xhtml's stylesheet is required, keyword-only, and appended when
+    # the document has no matching link; the catalog default is an asset record.
+    assert "optional default stylesheet" not in lowered
+    assert _has_sentence(text, "stylesheet", "pipelineresource", lower=True)
+    assert _has_sentence(text, "stylesheet", "keyword-only", lower=True)
+    assert _has_sentence(text, "stylesheet", "relative link", lower=True)
+    assert _has_sentence(text, "stylesheet", "package-embedded asset", lower=True)
     # Generic packaging is a core seam; no vocabulary owns it.
     for accidental in ("xrechnung", "invoice.css", "ubl", "weasyprint"):
         assert not re.search(rf"\b{re.escape(accidental)}\b", lowered), accidental

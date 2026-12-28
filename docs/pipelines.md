@@ -331,20 +331,20 @@ not beat a longer faithful one merely for being direct.
 
 ### Structural eligibility, readiness, and omissions
 
-Every candidate carries an `eligibility` of `"eligible"` or `"ineligible"`.
-A route is `ineligible` when its declared structure cannot satisfy the formula
-or preferences in every environment — a missing guarantee, a transform that
-does not preserve a required property, an unconnected port, an unaccepted loss,
-excess cost or steps, an invalid profile — and its `structural_remediation`
-names each such reason without running a provider probe. A formula's
-`guarantees` are existential (at least one edge must establish each fact) and
-its `preserves` are universal (every edge must declare each property); the same
-evaluator serves planning, preflight, and locking, so a preserving and a
-non-preserving route stay inspectable side by side. An eligible route's
-`status` is local readiness alone: `available` or `blocked` because a provider,
-executable, environment, or verified resource is present or absent here.
-Blocked candidates stay listed with structured remediation and never change
-structural eligibility.
+Each `RouteCandidate` returned by `Pipeline.routes` carries an `eligibility` of
+`"eligible"` or `"ineligible"` and a `structural_remediation` that names each
+structural reason without running a provider probe. A route is `ineligible`
+when its declared structure cannot satisfy the formula or preferences in every
+environment — a missing guarantee, a transform that does not preserve a
+required property, an unconnected port, an unaccepted loss, excess cost or
+steps, an invalid profile. A formula's `guarantees` are existential (at least
+one edge must establish each fact) and its `preserves` are universal (every
+edge must declare each property); the same evaluator serves planning,
+preflight, and locking, so a preserving and a non-preserving route stay
+inspectable side by side. An eligible route's `status` is local readiness
+alone: `available` or `blocked` because a provider, executable, environment, or
+verified resource is present or absent here. Blocked candidates stay listed
+with structured remediation and never change structural eligibility.
 
 `RoutePreferences.max_routes` bounds the returned candidates; its default is
 `32` for interactive discovery, and `max_routes=None` returns every candidate
@@ -352,12 +352,15 @@ the search budgets reach. Formula preflight and release selection use
 `max_routes=None`. A bounded result reports `omitted_available` and
 `omitted_blocked`. Presentation omission is output truncation after ranking,
 distinct from search exhaustion: truncation drops results beyond the result
-cap and reports the counts, while an exhausted search budget raises
-`RoutePlanningError` (a `max_steps`, `max_cost`, or `max_expansions` limit was
-hit) rather than returning a partial success. Search never prunes a completed
-candidate by local readiness: an ineligible or locally blocked candidate
-remains visible for diagnostics, and no provider probe is needed to establish a
-structural deficit.
+cap and reports the counts. The `max_steps` and `max_cost` budgets prune only a
+nonterminal prefix that already exceeds them, because extending it cannot
+restore eligibility; a completed candidate over `max_steps` or `max_cost`
+remains visible as an ineligible route whose `structural_remediation` names the
+exceeded limit. Only an exhausted expansion budget (`max_expansions`) raises
+`RoutePlanningError` (`route-search-limit`) rather than returning a partial
+success. Search never prunes a completed candidate by local readiness: an
+ineligible or locally blocked candidate remains visible for diagnostics, and no
+provider probe is needed to establish a structural deficit.
 
 ### Transform resources and generic packaging
 
@@ -377,13 +380,18 @@ exists.
 Generic composition keeps vocabulary knowledge out of the core engines. A
 `resource-package` format holds archive or package members in the document's
 `ResourceBag`, and `pyxsd.formats.xhtml.compose_xhtml` composes an XHTML
-document with its verified local resources and an optional default stylesheet
-into an XHTML package, leaving the document's linked or inline presentation in
-place. A page that embeds its own presentation is therefore self-contained: a
-producer that emits it needs no family-specific packaging edge, and an
-unrelated document never receives another producer's styling. Any catalog
-family composes such pages through the same ordinary atomic edges to a package
-format and then to a renderer.
+document into an XHTML package with a required keyword-only
+`stylesheet: PipelineResource`. A first non-alternate stylesheet link in the
+document that matches the supplied stylesheet is retained and its duplicates
+removed; when no link matches, a relative link to the supplied stylesheet is
+appended. Other linked resources and inline presentation stay in place, and
+`assets=` supplies additional package members. The catalog's default package
+stylesheet is an empty package-embedded asset record passed as that argument,
+never an omitted argument. A page that embeds its own presentation is
+therefore self-contained: a producer that emits it needs no family-specific
+packaging edge, and an unrelated document never receives another producer's
+styling. Any catalog family composes such pages through the same ordinary
+atomic edges to a package format and then to a renderer.
 
 ## Formats and schema languages
 
@@ -457,10 +465,10 @@ search: every direct and indirect candidate that satisfies the goal is
 returned, each with its discovered transform IDs and per-step transports, and
 ranking never hides one behind another. No implementation selector exists,
 because no catalog record authors a chain. The planner reports
-available and blocked routes with setup details. The run rechecks eligibility
-and resources in its execution environment before using the selected route,
-never fetches a missing resource, and never falls back to another provider or
-route.
+available and blocked routes with setup details. The run rechecks the selected
+route's requirements and resources in its execution environment before using
+it, never fetches a missing resource, and never falls back to another provider
+or route.
 
 ## CLI: inspect, route, compile, and run
 

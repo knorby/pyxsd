@@ -53,15 +53,19 @@ no installed provider. When planning a route for a formula, pyxsd discovers the
 candidate chains and checks which execution modes are available in the current
 environment.
 
-**Structural eligibility is separate from local readiness.** A formula candidate
-whose declared graph, formula constraints, preservation requirements, loss
-policy, or preferences cannot be satisfied is `ineligible` in every
-environment: it is reported with its `structural_remediation` and is never
-selected or turned into an exception. An `eligible` candidate is `available` or
-`blocked` by local readiness alone — an installed provider, a found executable,
-verified bytes — so a missing provider blocks only the routes that need it and
-leaves the candidate visible. Malformed records and integrity failures still
-raise.
+**Structural eligibility is separate from local readiness.** `Pipeline.routes`
+returns `RouteCandidate` values that carry `eligibility` (`"eligible"` or
+`"ineligible"`) and, for a structural deficit, `structural_remediation`; their
+`status` is `available` or `blocked` by local readiness alone. A route whose
+declared graph, formula constraints, preservation requirements, loss policy, or
+preferences cannot be satisfied is `ineligible` in every environment and is
+never selected or turned into an exception. Preflight projects the same verdict
+in `SetupRoute.state`: `FormulaPreflight.describe` reports it as `declared` for
+a structurally eligible route or `ineligible` for a structural deficit (with the
+remediation text in the route's instructions), and `FormulaPreflight.check`
+reports `available` or `blocked` from local readiness alone. A missing provider
+blocks only the routes that need it and leaves the candidate visible. Malformed
+records and integrity failures still raise.
 
 ## Declare records in native TOML
 
@@ -381,18 +385,25 @@ exact record ID.
 ## Enumerate every candidate for release selection
 
 `FormulaPreflight.describe` plans formula routes with `max_routes=None` and
-declares no result-count cap: every direct and indirect candidate is returned,
-including candidates that are structurally `ineligible` and candidates whose
-provider or executable is absent locally, so a consumer sees the complete
-candidate set and its eligibility. Interactive surfaces keep the default
-`RoutePreferences.max_routes` of 32 and report what they omit
+declares no result-count cap: every direct and indirect candidate is returned
+as a `SetupRoute`, including routes with `state == "ineligible"` and routes
+whose provider or executable is absent locally, so a consumer sees the complete
+candidate set. `SetupRoute` reports the verdict as `state` — `declared` from
+`describe` for a structurally eligible route and `ineligible` for a structural
+deficit, while `check` adds `available` or `blocked` by local readiness. The
+planner's `RouteCandidate` instead carries `eligibility` (`"eligible"` or
+`"ineligible"`) and `structural_remediation`. Interactive surfaces keep the
+default `RoutePreferences.max_routes` of 32 and report what they omit
 (`omitted_available` and `omitted_blocked`); a presentation omission is not
-search exhaustion. Release selection consumes the unlimited result, keeps only
-candidates whose `eligibility` is `"eligible"` (never an `ineligible` route)
-before choosing or ranking, and lets lock and planning errors propagate instead
-of catching them to discard an alternative: a malformed record, an integrity
-failure, or an exhausted search budget aborts the build instead of narrowing
-the selection.
+search exhaustion. Release selection consumes the unlimited result, filters
+`route.state == "ineligible"` before choosing or ranking, and lets lock and
+planning errors propagate instead of catching them to discard an alternative:
+a malformed record, an integrity failure, or a search-budget error aborts the
+build instead of narrowing the selection. Search-budget exhaustion raises
+`RoutePlanningError` (`route-search-limit`) only when `max_expansions` is
+exhausted, never for the step or cost budgets. A completed route over
+`max_steps` or `max_cost` is reported as `ineligible` with remediation naming
+the exceeded limit, and only nonterminal over-budget prefixes are pruned.
 
 ## Apply exact local overrides
 
