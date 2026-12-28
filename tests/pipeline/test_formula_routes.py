@@ -1316,6 +1316,177 @@ output = "format/foo@1"
     assert scene.calls == calls and transport.requests == [include_url]
 
 
+def test_nested_bundle_member_blocks_runtime_and_matches_lock(tmp_path, monkeypatch):
+    from json import loads
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    outer = b"outer bundle resource\n"
+    member = b"inner bundle member\n"
+    manifest = (
+        CATALOG.replace(
+            """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+            """modes = [
+  { transport = "in-process", requirements = ["requirement/outer-bundle@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        )
+        + f"""
+[resources.outer-bundle-asset]
+revision = "1"
+path = "outer-bundle.txt"
+sha256 = "{sha256(outer).hexdigest()}"
+media_type = "text/plain"
+
+[resources.inner-bundle-member]
+revision = "1"
+path = "inner-bundle.txt"
+sha256 = "{sha256(member).hexdigest()}"
+media_type = "text/plain"
+
+[formulas.outer-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ outer = "resource/outer-bundle-asset@1" }}
+requirements = ["requirement/inner-bundle@1"]
+
+[formulas.inner-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ member = "resource/inner-bundle-member@1" }}
+
+[requirements.inner-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/inner-bundle@1" }}
+setup = {{ summary = "Prepare the inner bundle." }}
+
+[requirements.outer-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/outer-bundle@1" }}
+setup = {{ summary = "Prepare the outer bundle." }}
+"""
+    )
+    scene = build_scene(
+        tmp_path,
+        monkeypatch,
+        manifest=manifest,
+        files={"outer-bundle.txt": outer, "inner-bundle.txt": member},
+    )
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    bar_xsd = ref("resource", "bar-xsd")
+    outer_id = ref("resource", "outer-bundle-asset")
+    member_id = ref("resource", "inner-bundle-member")
+    lock = CatalogLock.create(scene.catalog, FORMULA, transforms=(DIRECT,))
+    expected_ids = sorted([bar_xsd, STYLE, outer_id, member_id], key=str)
+    assert sorted(loads(lock.to_json())["resources"]) == expected_ids
+    (tmp_path / "inner-bundle.txt").unlink()
+    direct = route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct")
+    assert direct.status == "blocked"
+    assert any(str(member_id) in item.summary for item in direct.remediation)
+    with pytest.raises(RoutePlanningError) as caught:
+        scene.pipeline.run_route(direct, scene.document)
+    assert caught.value.code == "route-blocked"
+    assert str(member_id) in caught.value.remediation.summary
+    assert not scene.calls
+
+
+def test_mixed_mode_runtime_uses_in_process_without_cli_bundle_member(tmp_path, monkeypatch):
+    from json import loads
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    outer = b"outer bundle resource\n"
+    member = b"inner bundle member\n"
+    manifest = (
+        CATALOG.replace(
+            """modes = [
+  { transport = "in-process", requirements = [] },
+  { transport = "cli", requirements = ["requirement/cli-enabled@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+            """modes = [
+  { transport = "in-process" },
+  { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
+]
+
+[transforms.bar-to-foo-alternate]""",
+        )
+        + f"""
+[resources.outer-bundle-asset]
+revision = "1"
+path = "outer-bundle.txt"
+sha256 = "{sha256(outer).hexdigest()}"
+media_type = "text/plain"
+
+[resources.inner-bundle-member]
+revision = "1"
+path = "inner-bundle.txt"
+sha256 = "{sha256(member).hexdigest()}"
+media_type = "text/plain"
+
+[formulas.outer-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ outer = "resource/outer-bundle-asset@1" }}
+requirements = ["requirement/inner-bundle@1"]
+
+[formulas.inner-bundle]
+revision = "1"
+input = "format/bar-xml@1"
+output = "format/foo@1"
+resources = {{ member = "resource/inner-bundle-member@1" }}
+
+[requirements.inner-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/inner-bundle@1" }}
+setup = {{ summary = "Prepare the inner bundle." }}
+
+[requirements.outer-bundle]
+revision = "1"
+layer = "data"
+kind = "bundle"
+requires = {{ formula = "formula/outer-bundle@1" }}
+setup = {{ summary = "Prepare the outer bundle." }}
+"""
+    )
+    scene = build_scene(
+        tmp_path,
+        monkeypatch,
+        manifest=manifest,
+        files={"outer-bundle.txt": outer, "inner-bundle.txt": member},
+    )
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    (tmp_path / "inner-bundle.txt").unlink()
+    direct = route_for(routes(scene, formula=FORMULA), "bar-to-foo-direct")
+    assert direct.status == "available"
+    assert direct.step_transports == ("in-process",)
+    assert not scene.calls
+    lock = CatalogLock.create(scene.catalog, FORMULA, transforms=(DIRECT,))
+    expected_ids = sorted([ref("resource", "bar-xsd"), STYLE], key=str)
+    assert sorted(loads(lock.to_json())["resources"]) == expected_ids
+    execution = scene.pipeline.run_route(direct, scene.document)
+    assert execution.final_document is not None
+    assert [call[0] for call in scene.calls] == [DIRECT]
+
+
 def test_clean_untrusted_formula_reports_external_mode_requires_trusted(tmp_path, monkeypatch):
     manifest = CATALOG.replace(
         """modes = [

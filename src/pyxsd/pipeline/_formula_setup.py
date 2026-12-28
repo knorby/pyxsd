@@ -14,11 +14,11 @@ from pyxsd.catalog.extension_resolution import ResolvedExtensions
 from pyxsd.catalog.fetch import _resolve_record
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
-    _extension_dependencies,
+    _closure,
     _extension_requirements,
-    _profile_resources,
     _requirement,
     _target,
+    _transform_closure,
 )
 from pyxsd.catalog.ids import CatalogId
 from pyxsd.catalog.policy import CatalogResourcePolicy
@@ -96,8 +96,12 @@ class _RoutePreflight(FormulaPreflight):
         super().__init__(policy.catalog, policy.store, policy=offline)
         self.policy = offline
         self.views: dict[CatalogId, ResolvedResource] = {}
+        self.outcomes: dict[CatalogId, _Outcome] = {}
 
     def _resource(self, record: ResourceRecord) -> _Outcome:
+        cached = self.outcomes.get(record.id)
+        if cached is not None:
+            return cached
         try:
             if record.id not in self.views:
                 authorized = None
@@ -118,8 +122,11 @@ class _RoutePreflight(FormulaPreflight):
                     )
                 self.views[record.id] = view
         except _RESOURCE_ERRORS as error:
-            return "unverified", str(error)
-        return "available", str(record.id)
+            outcome: _Outcome = ("unverified", str(error))
+        else:
+            outcome = ("available", str(record.id))
+        self.outcomes[record.id] = outcome
+        return outcome
 
     def resources(self, records: Iterable[ResourceRecord]) -> list[Remediation]:
         blocked = []
@@ -324,26 +331,11 @@ def _prepare_route(
         remediate.extend(blocked)
         if blocked:
             only_trusted &= needs_trusted
-        resources = list(formula.resources.values())
-        if formula.profile is not None:
-            resources.extend(_profile_resources(catalog, formula.profile))
-        resources.extend(
-            record
-            for record in _extension_dependencies(catalog, tuple(extensions))
-            if isinstance(record, ResourceRecord)
-        )
+        resources = list(_closure(catalog, formula, extensions=tuple(extensions)).resources)
         resource_failures = inspection.resources(resources)
         if resource_failures:
             remediate.extend(resource_failures)
             only_trusted = False
-    step_resources: list[ResourceRecord] = []
-    for entry in entries:
-        step_resources.extend(entry.resources.values())
-    geometry = {record.id: record for record in step_resources}
-    resource_failures = inspection.resources(list(geometry.values()))
-    if resource_failures:
-        only_trusted = False
-        remediate.extend(resource_failures)
     # A denied or corrupt input also blocks a trusted executor. Return it
     # without requesting another process or running an adapter probe.
     if remediate and not only_trusted:
@@ -405,6 +397,37 @@ def _prepare_route(
             tuple(probes.values()),
             tuple(dict.fromkeys(remediate)),
             requires_trusted=only_trusted,
+            extensions=tuple(extensions),
+        )
+    selected = {
+        entry.record.id: transport for entry, transport in zip(entries, transports, strict=True)
+    }
+    catalog_entries = [
+        entry for entry in entries if catalog.records.get(entry.record.id) is entry.record
+    ]
+    if formula is not None:
+        closure = _closure(
+            catalog,
+            formula,
+            extensions=tuple(extensions),
+            transforms=tuple(entry.record for entry in catalog_entries),
+            transports={entry.record.id: selected[entry.record.id] for entry in catalog_entries},
+        )
+    else:
+        closure = _transform_closure(
+            catalog,
+            tuple(entry.record for entry in catalog_entries),
+            transports={entry.record.id: selected[entry.record.id] for entry in catalog_entries},
+        )
+    route_resources = {record.id: record for record in closure.resources}
+    for entry in entries:
+        route_resources.update((record.id, record) for record in entry.resources.values())
+    route_failures = inspection.resources(route_resources.values())
+    if route_failures:
+        return _FormulaSetup(
+            (),
+            tuple(probes.values()),
+            tuple(dict.fromkeys(route_failures)),
             extensions=tuple(extensions),
         )
     steps: list[_PreparedStep] = []

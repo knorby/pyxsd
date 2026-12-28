@@ -715,6 +715,138 @@ def test_mode_bundle_members_join_each_route_resource_closure(tmp_path, store, m
     )
 
 
+def test_nested_bundle_member_failures_block_check_chain_planner_and_lock(
+    tmp_path, store, monkeypatch
+):
+    from json import loads
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    catalog = _resource_catalog(tmp_path, MODE_BUNDLE_MANIFEST, files=(("outer.xsl", OUTER_XSL),))
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    (tmp_path / "member.xsl").unlink()
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    expected_ids = tuple(sorted([MEMBER, MODE_OUTER, SCHEMA], key=str))
+    checked = preflight.check(FORMULA)
+    candidate = _candidate(checked, "outer-bundle")
+    assert candidate.state == "missing"
+    assert str(MEMBER) in (candidate.evidence or "")
+    (missing_route,) = checked.routes
+    assert missing_route.state == "blocked"
+    assert missing_route.resource_ids == expected_ids
+    assert _resource(checked, MEMBER).state == "missing"
+
+    chain = preflight.check_chain((ref("transform", "direct"),))
+    (chain_route,) = chain.routes
+    chain_ids = tuple(sorted([MEMBER, MODE_OUTER], key=str))
+    assert chain_route.state == "blocked"
+    assert chain_route.resource_ids == chain_ids
+    assert [item.resource_id for item in chain.resources] == list(chain_ids)
+    assert _resource(chain, MEMBER).state == "unverified"
+    assert "No such file" in _resource(chain, MEMBER).evidence
+    assert any(str(MEMBER) in item.command for item in chain_route.instructions)
+
+    source = PipelineFormatRef("application/xml", catalog_id=BAR, representation="xdm-document")
+    target = PipelineFormatRef(
+        "application/vnd.demo.foo+xml", catalog_id=FOO, representation="xdm-document"
+    )
+    document = PipelineDocument(
+        (),
+        source,
+        provenance=DocumentProvenance(SourceRef("formula-input")),
+    )
+    policy = CatalogResourcePolicy(catalog, RemoteResourcePolicy(), store=store)
+    result = RoutePlanner(
+        catalog, providers=_providers(catalog, _available), resource_policy=policy
+    ).routes(document, target, source=source, formula=FORMULA)
+    assert result.available == ()
+    (planned,) = result.blocked
+    assert planned.eligibility == "eligible"
+    assert any(str(MEMBER) in item.summary for item in planned.remediation)
+
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(ref("transform", "direct"),))
+    assert sorted(loads(lock.to_json())["resources"]) == [
+        str(identity) for identity in expected_ids
+    ]
+
+
+MIXED_MODE_MODES = """modes = [
+  { transport = "in-process" },
+  { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
+]"""
+
+MIXED_MODE_CLI_FIRST = """modes = [
+  { transport = "cli", requirements = ["requirement/outer-bundle@1"] },
+  { transport = "in-process" },
+]"""
+
+
+@pytest.mark.parametrize("cli_first", [False, True])
+def test_mixed_mode_route_uses_only_the_selected_transport_closure(
+    tmp_path, store, monkeypatch, cli_first
+):
+    from types import SimpleNamespace as NS
+
+    from pyxsd.catalog import bundles as bundle_module
+
+    modes = MIXED_MODE_CLI_FIRST if cli_first else MIXED_MODE_MODES
+    manifest = MODE_BUNDLE_MANIFEST.replace(
+        """modes = [
+  { transport = "in-process", requirements = ["requirement/outer-bundle@1"] },
+]""",
+        modes,
+    )
+    root = tmp_path / ("cli-first" if cli_first else "inproc-first")
+    root.mkdir()
+    catalog = _resource_catalog(root, manifest, files=(("outer.xsl", OUTER_XSL),))
+    monkeypatch.setattr(bundle_module, "_load_codec", lambda: NS(zstd_version="1.6.0"))
+    (root / "member.xsl").unlink()
+    preflight = api.FormulaPreflight(
+        catalog, store, providers=_providers(catalog, _available), platform="linux"
+    )
+    described = preflight.describe(FORMULA)
+    (described_route,) = described.routes
+    declared_ids = tuple(sorted([MEMBER, MODE_OUTER, SCHEMA], key=str)) if cli_first else (SCHEMA,)
+    assert described_route.resource_ids == declared_ids
+    assert tuple(item.resource_id for item in described.resources) == declared_ids
+
+    checked = preflight.check(FORMULA)
+    assert _candidate(checked, "outer-bundle").state == "missing"
+    assert _modes(checked) == {
+        (ref("transform", "direct"), "in-process"): "available",
+        (ref("transform", "direct"), "cli"): "blocked",
+    }
+    (route,) = checked.routes
+    assert route.state == "available"
+    assert route.steps[0].transport == "in-process"
+    assert route.resource_ids == (SCHEMA,)
+    assert [item.resource_id for item in checked.resources] == [SCHEMA]
+
+    inproc = preflight.check(FORMULA, transport="in-process")
+    assert inproc.routes[0].state == "available"
+    assert inproc.routes[0].resource_ids == (SCHEMA,)
+    assert [item.resource_id for item in inproc.resources] == [SCHEMA]
+
+    cli = preflight.check(FORMULA, transport="cli")
+    cli_ids = tuple(sorted([MEMBER, MODE_OUTER, SCHEMA], key=str))
+    assert cli.routes[0].state == "blocked"
+    assert cli.routes[0].resource_ids == cli_ids
+    assert _resource(cli, MEMBER).state == "missing"
+
+    chain = preflight.check_chain((ref("transform", "direct"),))
+    assert chain.routes[0].state == "available"
+    assert chain.routes[0].resource_ids == ()
+    assert chain.resources == ()
+
+    from json import loads
+
+    lock = CatalogLock.create(catalog, FORMULA, transforms=(ref("transform", "direct"),))
+    assert tuple(loads(lock.to_json())["resources"]) == described_route.resource_ids
+
+
 RA_TXT = b"route a resource\n"
 RB_TXT = b"route b resource\n"
 RA = ref("resource", "ra")

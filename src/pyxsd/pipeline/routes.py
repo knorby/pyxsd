@@ -23,14 +23,15 @@ from pyxsd.catalog.errors import CatalogDefinitionError, CatalogError, CatalogId
 from pyxsd.catalog.extension_resolution import ResolvedExtensions
 from pyxsd.catalog.formulas import (
     ResolvedFormula,
-    _extension_dependencies,
+    _closure,
     _extension_requirements,
     _formula_extensions,
+    _formula_resources,
     _profile_extensions,
-    _profile_resources,
     _requirement,
     _route_guarantee_errors,
     _target,
+    _transform_closure,
     _transform_resources,
     resolve_formula,
 )
@@ -875,16 +876,8 @@ class RoutePlanner:
         )
         failures = list(blocked)
         only_trusted = needs_trusted if blocked else True
-        resources = list(formula.resources.values())
-        if formula.profile is not None:
-            resources.extend(_profile_resources(self.catalog, formula.profile))
-        resources.extend(
-            record
-            for record in _extension_dependencies(self.catalog, tuple(extensions))
-            if isinstance(record, ResourceRecord)
-        )
-        unique_resources = list({record.id: record for record in resources}.values())
-        resource_failures = inspection.resources(unique_resources)
+        resources = list(_formula_resources(self.catalog, formula, tuple(extensions)).values())
+        resource_failures = inspection.resources(resources)
         if resource_failures:
             failures.extend(resource_failures)
             only_trusted = False
@@ -1396,15 +1389,6 @@ class RoutePlanner:
                             capabilities=(_XSLT_CAPABILITY,),
                         )
                     )
-                if edge.resources:
-                    if formula is None:
-                        dynamic_remediations.extend(
-                            context.inspection.available_resources(edge.resources.values())
-                        )
-                    else:
-                        dynamic_remediations.extend(
-                            context.inspection.resources(edge.resources.values())
-                        )
                 if edge.synthetic is None:
                     available = (
                         ((probe, provider_context, adapter),)
@@ -1467,6 +1451,36 @@ class RoutePlanner:
             )
             current = edge.output_format
             source_node = step_id
+        if not skip_dynamic:
+            route_transports = {
+                edge.record.id: transport
+                for edge, transport in zip(path, step_transports, strict=True)
+                if edge.synthetic is None
+            }
+            catalog_edges = tuple(edge.record for edge in path if edge.synthetic is None)
+            if formula is not None:
+                route_closure = _closure(
+                    self.catalog,
+                    formula,
+                    extensions=context.formula_extensions,
+                    transforms=catalog_edges,
+                    transports=route_transports,
+                )
+            else:
+                route_closure = _transform_closure(
+                    self.catalog, catalog_edges, transports=route_transports
+                )
+            route_resources = {resource.id: resource for resource in route_closure.resources}
+            for edge in path:
+                route_resources.update(
+                    (resource.id, resource) for resource in edge.resources.values()
+                )
+            if formula is None:
+                dynamic_remediations.extend(
+                    context.inspection.available_resources(route_resources.values())
+                )
+            else:
+                dynamic_remediations.extend(context.inspection.resources(route_resources.values()))
         plan = ProcessingPlan(_prune(nodes, source_node), source_node)
         static_remediations: list[Remediation] = []
         static_remediations.extend(structural_before_ports)

@@ -29,6 +29,7 @@ from pyxsd.catalog.records import (
     RequirementRecord,
     ResourceRecord,
     SchemaRecord,
+    TransformMode,
     TransformRecord,
 )
 from pyxsd.catalog.registry import Catalog, _schema_resources
@@ -344,7 +345,16 @@ def _transform_resources(
     return resources
 
 
-def _dependencies(catalog: Catalog, record: CatalogRecord) -> Iterator[CatalogRecord]:
+def _selected_mode(record: TransformRecord, transport: str) -> TransformMode:
+    for mode in record.modes:
+        if mode.transport == transport:
+            return mode
+    raise CatalogDefinitionError(f"transform {record.id} has no {transport!r} transport mode")
+
+
+def _dependencies(
+    catalog: Catalog, record: CatalogRecord, *, transport: str | None = None
+) -> Iterator[CatalogRecord]:
     if isinstance(record, FormulaRecord):
         refs = (record.input, record.output, *record.resources.values(), *record.requirements)
         if record.profile is not None:
@@ -353,7 +363,8 @@ def _dependencies(catalog: Catalog, record: CatalogRecord) -> Iterator[CatalogRe
     elif isinstance(record, TransformRecord):
         refs = (record.input, record.output, record.provider, *record.resources.values())
         yield from (_target(catalog, ref) for ref in refs)
-        for mode in record.modes:
+        modes = (record.modes[0],) if transport is None else (_selected_mode(record, transport),)
+        for mode in modes:
             yield from (_target(catalog, ref) for ref in mode.requirements)
         # A setting may pin a resource that no formula or requirement names.
         # The named inputs of an execution are not known here, so settings
@@ -535,6 +546,39 @@ def _extension_dependencies(
     return tuple(records.values())
 
 
+def _collect_closure(
+    catalog: Catalog,
+    pending: list[CatalogRecord],
+    *,
+    transports: Mapping[CatalogId, str] | None,
+) -> tuple[tuple[CatalogRecord, ...], tuple[ResourceRecord, ...]]:
+    """Traverse records through the closure, following only selected modes."""
+    seen: set[CatalogId] = set()
+    records: list[CatalogRecord] = []
+    resources: list[ResourceRecord] = []
+    while pending:
+        record = pending.pop()
+        if record.id in seen:
+            continue
+        seen.add(record.id)
+        transport = None
+        if isinstance(record, TransformRecord) and transports is not None:
+            transport = transports.get(record.id)
+            if transport is None:
+                raise CatalogDefinitionError(
+                    f"the closure has no selected transport for transform {record.id}"
+                )
+        pending.extend(_dependencies(catalog, record, transport=transport))
+        if isinstance(record, ResourceRecord):
+            resources.append(record)
+            continue
+        records.append(record)
+    return (
+        tuple(sorted(records, key=lambda record: str(record.id))),
+        tuple(sorted(resources, key=lambda record: str(record.id))),
+    )
+
+
 def _closure(
     catalog: Catalog,
     resolved: ResolvedFormula,
@@ -542,6 +586,7 @@ def _closure(
     extension_policy: _PolicyInput = None,
     extensions: tuple[ResolvedExtensions, ...] | None = None,
     transforms: tuple[TransformRecord, ...] = (),
+    transports: Mapping[CatalogId, str] | None = None,
 ) -> _Closure:
     """Collect the records and content a formula selection depends on.
 
@@ -551,8 +596,11 @@ def _closure(
     are the content those records name: formula resources, the resources of
     bundled formulas, every declared closure member of the profile schemas,
     extension dependencies, and the resources a selected transform declares or
-    its settings pins. Unselected transforms are never reached. Nothing is
-    read or probed or routed.
+    its settings pins. ``transports`` selects one transport mode per transform
+    in ``transforms``; an unselected mode's requirements are never reached.
+    When no transport map is supplied, each transform's first declared mode is
+    the selected declaration-order mode. Unselected transforms are never
+    reached. Nothing is read or probed or routed.
     """
     selections: tuple[CatalogRecord, ...] = (resolved.formula,)
     if extensions is None:
@@ -562,26 +610,29 @@ def _closure(
         *transforms,
         *_extension_requirements(catalog, extensions),
     ]
-    seen: set[CatalogId] = set()
-    records: list[CatalogRecord] = []
-    resources: list[ResourceRecord] = []
-    while pending:
-        record = pending.pop()
-        if record.id in seen:
-            continue
-        seen.add(record.id)
-        pending.extend(_dependencies(catalog, record))
-        if isinstance(record, ResourceRecord):
-            resources.append(record)
-            continue
-        if record is not resolved.formula:
-            records.append(record)
+    records, resources = _collect_closure(catalog, pending, transports=transports)
     return _Closure(
-        tuple(sorted(records, key=lambda record: str(record.id))),
-        tuple(sorted(resources, key=lambda record: str(record.id))),
+        tuple(record for record in records if record.id != resolved.formula.id),
+        resources,
         selections,
         extensions,
     )
+
+
+def _transform_closure(
+    catalog: Catalog,
+    transforms: Sequence[TransformRecord],
+    *,
+    transports: Mapping[CatalogId, str] | None = None,
+) -> _Closure:
+    """Collect the records and resources of an exact transform route.
+
+    The route's transforms and every dependency of their selected transport
+    mode join the closure; unselected modes are never reached. Nothing is
+    read or probed.
+    """
+    records, resources = _collect_closure(catalog, list(transforms), transports=transports)
+    return _Closure(records, resources, (), ())
 
 
 def _formula_resources(

@@ -31,13 +31,10 @@ from pyxsd.catalog.formulas import (
     _extension_requirements,
     _formula_extensions,
     _formula_resources,
-    _named_resources,
-    _profile,
-    _profile_resources,
     _requirement,
     _target,
     _target_record,
-    _transform_resources,
+    _transform_closure,
     resolve_formula,
 )
 from pyxsd.catalog.ids import CatalogId, CatalogRef
@@ -753,18 +750,6 @@ class FormulaPreflight:
             )
             candidates.append(candidate)
             candidate_by_key[key] = candidate
-        # The chain's resource closure is verified once through the same
-        # authorized offline inspection that route planning uses.
-        chain_resources: dict[CatalogId, ResourceRecord] = {}
-        for record in records:
-            for resource in _transform_resources(self._catalog, record, {}).values():
-                chain_resources.setdefault(resource.id, resource)
-        resource_entries = {
-            str(identity): self._setup_resource(resource, inspection.preflight._resource(resource))
-            for identity, resource in sorted(chain_resources.items(), key=lambda item: str(item[0]))
-        }
-        resources = tuple(resource_entries.values())
-        resource_ids = tuple(resource_entries)
         modes: list[SetupMode] = []
         mode_states: dict[tuple[str, str], Literal["available", "blocked"]] = {}
         mode_instructions: dict[tuple[str, str], tuple[SetupInstruction, ...]] = {}
@@ -821,6 +806,21 @@ class FormulaPreflight:
             )
             selected_transports[transform_id] = selected
             transport_failures[transform_id] = failures
+        # The chain's exact selected-mode closure is verified once through the
+        # same authorized offline inspection that route planning uses.
+        closure = _transform_closure(
+            self._catalog,
+            tuple(records),
+            transports={record.id: selected_transports[str(record.id)] for record in records},
+        )
+        resource_entries = {
+            str(resource.id): self._setup_resource(
+                resource, inspection.preflight._resource(resource)
+            )
+            for resource in closure.resources
+        }
+        resources = tuple(resource_entries.values())
+        resource_ids = tuple(resource_entries)
         steps: list[SetupRouteStep] = []
         formats: list[str] = []
         route_issues: list[SetupInstruction] = []
@@ -997,27 +997,10 @@ class FormulaPreflight:
         else:
             transforms = all_transforms
             scoped_modes = {key: transform.modes for key, transform in transforms.items()}
-        # One resource closure feeds the report and every route: each route's
-        # exact closure includes its selected transforms' mode requirements,
-        # nested bundles, declarations, and settings; the shared formula
-        # closure still reports when no routes are discovered. Nothing is read
-        # here; a check verifies each resource once.
+        # The shared formula closure reports even when no routes are discovered.
+        # Nothing is read here; a check verifies each resource once.
         extensions = _formula_extensions(catalog, resolved, extension_policy)
         shared = _formula_resources(catalog, resolved, extensions)
-        route_resources: list[tuple[ResourceRecord, ...]] = []
-        closures: dict[str, tuple[str, ...]] = {}
-        for route in discovered:
-            closure = _closure(
-                catalog,
-                resolved,
-                extensions=extensions,
-                transforms=tuple(transforms[str(step.transform_id)] for step in route.steps),
-            )
-            route_resources.append(closure.resources)
-            closures[route.id] = tuple(str(record.id) for record in closure.resources)
-        closure_resources = dict(shared)
-        for declared in route_resources:
-            closure_resources.update((record.id, record) for record in declared)
         declarations: dict[_CandidateKey, RequirementRecord] = {}
         for ref in formula.requirements:
             record = _requirement(catalog, ref)
@@ -1084,16 +1067,6 @@ class FormulaPreflight:
                 merged, instructions = self._merge_provider(record, outcome, ordered_probes)
                 outcomes[key] = merged
                 extra_instructions[key] = instructions
-            for identity in sorted(closure_resources, key=str):
-                if identity not in resource_outcomes:
-                    resource_outcomes[identity] = self._resource(closure_resources[identity])
-        resource_entries = {
-            str(identity): self._setup_resource(
-                record, None if describe else resource_outcomes[identity]
-            )
-            for identity, record in closure_resources.items()
-        }
-        resources = tuple(resource_entries[identity] for identity in sorted(resource_entries))
         candidates = tuple(
             self._candidate(
                 key,
@@ -1148,16 +1121,53 @@ class FormulaPreflight:
                     instructions=tuple(dict.fromkeys((*report.instructions, *notes))),
                 )
             providers.append(report)
+        # Transport selection settles before the closure: each route's exact
+        # closure follows only the mode selected for every step. Nothing is
+        # read here; a check verifies each resource once.
+        selected_steps: dict[str, tuple[tuple[TransformRecord, str, tuple[str, ...]], ...]] = {}
+        route_resources: list[tuple[ResourceRecord, ...]] = []
+        closures: dict[str, tuple[str, ...]] = {}
+        for route in discovered:
+            steps = self._selected_route_steps(
+                route,
+                transforms,
+                describe=describe,
+                transport=transport,
+                mode_states=mode_states,
+            )
+            selected_steps[route.id] = steps
+            closure = _closure(
+                catalog,
+                resolved,
+                extensions=extensions,
+                transforms=tuple(transform for transform, _, _ in steps),
+                transports={transform.id: name for transform, name, _ in steps},
+            )
+            route_resources.append(closure.resources)
+            closures[route.id] = tuple(str(record.id) for record in closure.resources)
+        closure_resources = dict(shared)
+        for declared in route_resources:
+            closure_resources.update((record.id, record) for record in declared)
+        if not describe:
+            for identity in sorted(closure_resources, key=str):
+                if identity not in resource_outcomes:
+                    resource_outcomes[identity] = self._resource(closure_resources[identity])
+        resource_entries = {
+            str(identity): self._setup_resource(
+                record, None if describe else resource_outcomes[identity]
+            )
+            for identity, record in closure_resources.items()
+        }
+        resources = tuple(resource_entries[identity] for identity in sorted(resource_entries))
         routes = self._routes(
             discovered,
             describe=describe,
-            transport=transport,
             candidates=candidates,
             candidate_by_key=candidate_by_key,
             mode_states=mode_states,
             mode_instructions=mode_instructions,
             provider_evidence=provider_evidence,
-            transforms=transforms,
+            selected_steps=selected_steps,
             resource_entries=resource_entries,
             closures=closures,
         )
@@ -1378,18 +1388,59 @@ class FormulaPreflight:
                     imported_notes.extend(instructions)
         return ("blocked" if blocked else "available"), tuple(dict.fromkeys(imported_notes))
 
+    def _selected_route_steps(
+        self,
+        route: RouteCandidate,
+        transforms: Mapping[str, TransformRecord],
+        *,
+        describe: bool,
+        transport: str | None,
+        mode_states: Mapping[tuple[str, str], Literal["declared", "available", "blocked"]],
+    ) -> tuple[tuple[TransformRecord, str, tuple[str, ...]], ...]:
+        """Return each route step's transform and selected transport mode."""
+        selected: list[tuple[TransformRecord, str, tuple[str, ...]]] = []
+        for index, step in enumerate(route.steps):
+            transform = transforms[str(step.transform_id)]
+            selected_transport = route.step_transports[index]
+            mode = next(
+                (item for item in transform.modes if item.transport == selected_transport),
+                transform.modes[0],
+            )
+            if transport is not None:
+                mode = next(
+                    (item for item in transform.modes if item.transport == transport),
+                    transform.modes[0],
+                )
+            elif (
+                not describe and mode_states.get((str(transform.id), mode.transport)) != "available"
+            ):
+                for candidate_mode in transform.modes:
+                    if (
+                        mode_states.get((str(transform.id), candidate_mode.transport))
+                        == "available"
+                    ):
+                        mode = candidate_mode
+                        break
+            selected.append(
+                (
+                    transform,
+                    mode.transport,
+                    _requirement_ids(self._catalog, mode.requirements),
+                )
+            )
+        return tuple(selected)
+
     def _routes(
         self,
         discovered: Iterable[RouteCandidate],
         *,
         describe: bool,
-        transport: str | None,
         candidates: tuple[SetupCandidate, ...],
         candidate_by_key: Mapping[tuple[str | None, str | None, str], SetupCandidate],
         mode_states: Mapping[tuple[str, str], Literal["declared", "available", "blocked"]],
         mode_instructions: Mapping[tuple[str, str], tuple[SetupInstruction, ...]],
         provider_evidence: Mapping[CatalogId, _ProviderEvidence],
-        transforms: Mapping[str, TransformRecord],
+        selected_steps: Mapping[str, tuple[tuple[TransformRecord, str, tuple[str, ...]], ...]],
         resource_entries: Mapping[str, SetupResource],
         closures: Mapping[str, tuple[str, ...]],
     ) -> tuple[SetupRoute, ...]:
@@ -1413,34 +1464,7 @@ class FormulaPreflight:
                         resource_available = False
                         issues.extend(entry.instructions)
             step_available = True
-            selected_transports: list[tuple[TransformRecord, str, tuple[str, ...]]] = []
-            for index, step in enumerate(route.steps):
-                transform = transforms[str(step.transform_id)]
-                selected_transport = route.step_transports[index]
-                mode = next(
-                    (item for item in transform.modes if item.transport == selected_transport),
-                    transform.modes[0],
-                )
-                if transport is not None:
-                    mode = next(
-                        (item for item in transform.modes if item.transport == transport),
-                        transform.modes[0],
-                    )
-                elif (
-                    not describe
-                    and mode_states.get((str(transform.id), mode.transport)) != "available"
-                ):
-                    for candidate_mode in transform.modes:
-                        if (
-                            mode_states.get((str(transform.id), candidate_mode.transport))
-                            == "available"
-                        ):
-                            mode = candidate_mode
-                            break
-                selected_transport = mode.transport
-                requirement_ids = _requirement_ids(self._catalog, mode.requirements)
-                selected_transports.append((transform, selected_transport, requirement_ids))
-            for transform, step_transport, requirement_ids in selected_transports:
+            for transform, step_transport, requirement_ids in selected_steps[route.id]:
                 mode_state = mode_states.get((str(transform.id), step_transport), "declared")
                 if not describe and mode_state != "available":
                     step_available = False
@@ -1672,10 +1696,12 @@ class FormulaPreflight:
         owner: CatalogId,
         outcomes: dict[CatalogId, _Outcome] | None = None,
     ) -> _Outcome:
-        """Check a bundle requirement's codec and member resources.
+        """Check a bundle requirement's codec and closure resources.
 
-        ``outcomes`` caches member verification so a report verifies each
-        member once and the bundle candidate and the resource entry agree.
+        The bundle target formula's full formula closure is verified,
+        including nested bundle requirements and their members. ``outcomes``
+        caches member verification so a report verifies each member once and
+        the bundle candidate and the resource entry agree.
         """
         formula = cast(FormulaRecord, _target_record(self._catalog, requirement))
         if formula.id == owner:
@@ -1683,13 +1709,8 @@ class FormulaPreflight:
         codec_available, codec_evidence = _bundle_codec_status()
         if not codec_available:
             return "missing", codec_evidence
-        resources = {
-            record.id: record for record in _named_resources(self._catalog, formula).values()
-        }
-        profile = _profile(self._catalog, formula)
-        if profile is not None:
-            for resource in _profile_resources(self._catalog, profile):
-                resources[resource.id] = resource
+        target = resolve_formula(self._catalog, formula)
+        resources = {record.id: record for record in _closure(self._catalog, target).resources}
         verified = {} if outcomes is None else outcomes
         state: SetupState = "available"
         evidence = [f"bundle codec {codec_evidence}"]
