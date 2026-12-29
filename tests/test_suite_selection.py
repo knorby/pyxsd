@@ -94,7 +94,7 @@ def test_xslt_engine_boundary(path: str) -> None:
         ("tests/test_arrow_integration.py", "integrations"),
         ("tests/test_projection_plan.py", "integrations"),
         ("tests/test_example_applications.py", "examples"),
-        ("tests/conformance/test_fetch.py", "conformance"),
+        ("tests/test_application_server.py", "examples"),
     ],
 )
 def test_special_directory_and_root_suites(path: str, expected: str) -> None:
