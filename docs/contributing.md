@@ -63,7 +63,7 @@ dependency-free projection behavior.
 worker per available CPU, and `loadfile` hands each worker whole test files
 rather than individual tests. Serial pytest remains supported: omit the `-n`
 and `--dist` flags and the same selected tests run in one process. The `all`
-selection ignores `tests/mcp/`; the MCP tests need the `mcp` extra and run in
+selection ignores `tests/mcp/`; the MCP tests need the `mcp` and `yaml` extras and run in
 their own CI workflow. CI runs each functional group with four workers
 (`-n 4 --dist loadfile`). A partial suite never establishes the
 repository-wide coverage floor by itself.

@@ -424,23 +424,25 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
 
 
 @pytest.mark.parametrize(
-    ("name", "error"),
+    ("name", "error", "message"),
     [
-        ("absent.zip", FileNotFoundError),
+        ("absent.zip", FileNotFoundError, "is not a file"),
         pytest.param(
             "linked.zip",
             CatalogDefinitionError,
+            "must not follow a symlink",
             marks=pytest.mark.skipif(sys.version_info < (3, 13), reason="ZIP symlink detection"),
         ),
         pytest.param(
             "dangling.zip",
             CatalogDefinitionError,
+            "must not follow a symlink",
             marks=pytest.mark.skipif(sys.version_info < (3, 13), reason="ZIP symlink detection"),
         ),
     ],
 )
 def test_zip_package_resource_distinguishes_missing_members_and_symlinks(
-    store, tmp_path, monkeypatch, name, error
+    store, tmp_path, monkeypatch, name, error, message
 ):
     anchor = "_pyxsd_test_zip_links"
     source = tmp_path / "package.zip"
@@ -462,7 +464,7 @@ def test_zip_package_resource_distinguishes_missing_members_and_symlinks(
         package=PackageLocator(anchor),
     )
     try:
-        with pytest.raises(error, match=r"is not a file|must not follow a symlink"):
+        with pytest.raises(error, match=message):
             store.read_local(zip_record(content, url=None, path=name), provenance=provenance)
     finally:
         sys.modules.pop(anchor, None)
