@@ -670,6 +670,9 @@ def _filesystem_path(member: Traversable) -> Path | None:
 
 def _is_symlink(resource: Traversable) -> bool:
     """Return whether *resource* reports itself as a symbolic link."""
+    # ZIP paths require an existing archive entry before inspecting its mode.
+    if isinstance(resource, zipfile.Path) and not resource.exists():
+        return False
     predicate = getattr(resource, "is_symlink", None)
     return bool(predicate()) if callable(predicate) else False
 
