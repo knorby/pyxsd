@@ -204,10 +204,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ${{ runner.temp }}/pyxsd-pipeline-cache
             examples/gpx/schemas
             examples/docx/schemas
-          key: example-schemas-${{ runner.os }}-${{ hashFiles('examples/*/download_schemas.py', 'examples/musicxml/download_sources.py', 'examples/musicxml/sources.toml') }}
+          key: example-schemas-${{ runner.os }}-${{ hashFiles('examples/*/download_schemas.py') }}
 
       - name: Sync environment
         run: uv sync --locked --group dev --python ${{ matrix.python-version }}
@@ -215,7 +214,6 @@ jobs:
       - name: Download example schemas
         if: matrix.group == 'examples' && steps.schemas.outputs.cache-hit != 'true'
         run: |
-          uv run --locked python examples/musicxml/download_sources.py --only musicxml-schema
           uv run --locked python examples/gpx/download_schemas.py
           uv run --locked python examples/docx/download_schemas.py
         env:
@@ -227,7 +225,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/conformance/.cache
-          key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py') }}
+          key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py', 'benchmarks/musicxml_schema.py') }}
 
       - name: Fetch the conformance corpus
         if: matrix.group == 'examples' && steps.conformance.outputs.cache-hit != 'true'

@@ -68,8 +68,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
 - Find an application workflow: {doc}`data-workflows` or
-  {doc}`rendering-examples`, including catalog-backed MusicXML, BPMN, CityGML,
-  OpenDRIVE, and XRechnung families.
+  {doc}`rendering-examples`, with links to MusicXML, BPMN, CityGML, OpenDRIVE,
+  and XRechnung applications maintained by the catalog repository.
 - Work through an MCP client: {doc}`mcp`.
 
 Read {doc}`supported` for XSD coverage and {doc}`xml-security` before

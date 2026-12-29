@@ -1,3 +1,0 @@
-# Canonical catalog selection for the musicxml example family.
-[musicxml-schema]
-resource = "catalog:pyxsd-catalog/resource/musicxml-4.0-xsd@4.0"

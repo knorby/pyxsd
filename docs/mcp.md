@@ -1037,10 +1037,10 @@ pyxsd-mcp --source-root /absolute/project
 }
 ```
 
-The rendering example families (`examples/healthcare`, `examples/citygml`,
-`examples/bpmn`, `examples/opendrive`, `examples/xrechnung`, and
-`examples/musicxml`) document their own pinned schema and document locations;
-read the relevant family README before pointing `--source-root` at its cache.
+The healthcare example and the
+[catalog applications](https://github.com/knorby/pyxsd-catalog/blob/main/docs/examples.md)
+document their pinned schema and document locations. Read the relevant
+README before setting `--source-root`.
 The comparison remains offline and reads only the operator-selected root.
 
 A migration review typically:

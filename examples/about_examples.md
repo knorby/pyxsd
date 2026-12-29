@@ -7,7 +7,7 @@ the package alone does not supply these directories.
 
 ## Application examples
 
-GPX, WordprocessingML, and MusicXML use official schemas fetched by their
+GPX and WordprocessingML use official schemas fetched by their
 family's downloader. The separate [lax DOCX example](docx/lax/README.md) uses
 deliberately imperfect input to illustrate best-effort binding. See the
 [binding guide](../docs/binding.md) for retention limits.
@@ -19,10 +19,9 @@ and MCP diagnosis. Base-XSD validity is separate from clinical/profile conforman
 
 ## Rendering example families
 
-The [rendering guide](../docs/rendering-examples.md) compares all rendering
-families. CityGML, BPMN, OpenDRIVE, XRechnung, and MusicXML have pinned manifests,
-license evidence, and family-local FastAPI servers. DOCX uses its own schema
-fetcher and has no such server. There is no cross-family application server.
+The [rendering guide](../docs/rendering-examples.md) links to the core DOCX
+conversion and to the catalog's CityGML, BPMN, OpenDRIVE, XRechnung, and
+MusicXML applications.
 
 ## Transform templates
 

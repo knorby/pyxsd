@@ -150,7 +150,7 @@ def test_example_schema_cache_tracks_runner_temp_per_step():
     assert "TMPDIR" not in job.get("env", {})
     steps = {step.get("name"): step for step in job["steps"]}
     cache = steps["Cache downloaded example schemas"]
-    assert "${{ runner.temp }}/pyxsd-pipeline-cache" in cache["with"]["path"].splitlines()
+    assert "${{ runner.temp }}/pyxsd-pipeline-cache" not in cache["with"]["path"].splitlines()
     assert "examples/gpx/schemas" in cache["with"]["path"].splitlines()
     assert "examples/docx/schemas" in cache["with"]["path"].splitlines()
     for name in (

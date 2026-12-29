@@ -90,10 +90,8 @@ Python 3.11 is the floor; CI tests 3.11–3.15.
 ### Lockfiles and dependency resolution
 
 The root `uv.lock` is tracked. The separate `pyxsd-catalog` distribution lives
-in its own repository, so core development and tests do not install it; the
-catalog-backed examples use an explicitly installed catalog distribution (for
-example `uv run --with 'pyxsd-catalog[reportlab]'`) or an isolated candidate
-wheel environment. After changing a dependency in `pyproject.toml`, run
+in its own repository with its family applications. Core development and
+tests do not install it. After changing a dependency in `pyproject.toml`, run
 `uv lock` from the repository root; to move a single package, use
 `uv lock --upgrade-package NAME`. Verify the lock with:
 
@@ -117,7 +115,10 @@ ECMA-376 WordprocessingML and SpreadsheetML, and MusicXML 4.0): fetch the
 corpus once with `uv run python -m tests.conformance.fetch`, then
 `uv run python -m tests.conformance.run` prints the pinned per-error-code
 counts and a benchmark table. A 30 s compile tripwire runs inside the
-normal suite (it skips cleanly without the corpus). Set `PYXSD_RUN_XSTS=1`
+normal suite (it skips cleanly without the corpus). The MusicXML fetch
+verifies the W3C 4.0 entry schema and both imported XSDs before localizing
+the imports. It fetches schemas only and the benchmark runs offline.
+Set `PYXSD_RUN_XSTS=1`
 to run the W3C XML Schema Test Suite against its checked-in baseline (its
 contract and baseline notes are in `tests/xsts/README.md`); the
 `PYXSD_XSTS_TIMEOUT` environment variable raises the per-case budget, which

@@ -143,11 +143,6 @@ _EXAMPLE_TERMS = (
     "example",
     "server",
     "healthcare",
-    "musicxml",
-    "citygml",
-    "bpmn",
-    "opendrive",
-    "xrechnung",
 )
 
 

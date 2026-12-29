@@ -208,11 +208,10 @@ makes validation errors fail the command; a bare run does not write XML.
   require explicit opt-in.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
-statistics, document and diagram rendering, healthcare conversion and diagnosis,
+statistics, DOCX conversion, healthcare conversion and diagnosis,
 and analytical workflows. Each family documents its inputs and setup.
-Catalog-backed MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering
-families select pinned `pyxsd-catalog` resources through their `sources.toml`
-files and verified caches.
+The [catalog application guide](https://github.com/knorby/pyxsd-catalog/blob/main/docs/examples.md)
+covers MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering.
 
 ## Scope and limits
 

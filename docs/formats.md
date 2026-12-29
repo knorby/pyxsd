@@ -493,7 +493,7 @@ else:
 - {doc}`nvdl`: strict NVDL validation and opt-in candidate-local
   `NvdlExtensions.BIND_TRANSFORM` post-actions.
 - {doc}`rendering-examples`: catalog-backed MusicXML, BPMN, CityGML,
-  OpenDRIVE, and XRechnung example families and their `sources.toml` records.
+  OpenDRIVE, and XRechnung applications maintained in the catalog repository.
 - {doc}`pipelines` and {doc}`providers`: format inspection, route selection,
   and provider probes.
 - {doc}`pyxsd.formats API <autoapi/pyxsd/formats/index>`: generated signatures

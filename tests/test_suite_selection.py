@@ -93,8 +93,8 @@ def test_xslt_engine_boundary(path: str) -> None:
         ("tests/test_conformance_runner.py", "conformance"),
         ("tests/test_arrow_integration.py", "integrations"),
         ("tests/test_projection_plan.py", "integrations"),
-        ("tests/test_musicxml_examples.py", "examples"),
-        ("tests/test_bpmn_server.py", "examples"),
+        ("tests/test_example_applications.py", "examples"),
+        ("tests/conformance/test_fetch.py", "conformance"),
     ],
 )
 def test_special_directory_and_root_suites(path: str, expected: str) -> None:

@@ -530,7 +530,7 @@ def test_catalog_lock_records_formula_selection_without_provider_releases():
 
 def test_rendering_examples_link_the_invoice_family_by_data_source():
     rendering_examples = _read("docs/rendering-examples.md")
-    assert "examples/xrechnung" in rendering_examples
+    assert "github.com/knorby/pyxsd-catalog/" in rendering_examples
     assert "UBL" in rendering_examples
 
 
