@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes.util
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import os
@@ -156,7 +157,9 @@ def _patch_python(
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
     if module_spec is not None:
         monkeypatch.setattr(
-            preflight_module.PathFinder, "find_spec", lambda name, path: module_spec
+            preflight_module,
+            "PathFinder",
+            SimpleNamespace(find_spec=lambda name, path: module_spec),
         )
 
 
@@ -1388,6 +1391,16 @@ output = "format/foo@1"
 
 
 # -- checked discovery, availability, and display-only guidance ---------------------
+
+
+def test_python_probe_fixture_leaves_global_path_finder_unchanged(monkeypatch):
+    finder = importlib.machinery.PathFinder
+    original = finder.find_spec
+    module = SimpleNamespace(name="demo_tools.styled")
+    _patch_python(monkeypatch, module_spec=module, root_name="demo_tools")
+
+    assert finder.find_spec == original
+    assert preflight_module.PathFinder.find_spec("demo_tools.styled", ["/pkg"]) is module
 
 
 def test_check_reports_discovered_routes_modes_and_available_setup(store, monkeypatch):
