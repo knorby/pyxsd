@@ -46,9 +46,9 @@ jobs:
             if [ "$PYTHON_VERSION" = "3.15" ]; then
               PYDANTIC=2.14.1
             fi
-            uv pip install "${WHEEL}[mcp]" 'mcp==2.3.0' "pydantic==$PYDANTIC" 'defusedxml==0.7.1' "anyio==$ANYIO" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
+            uv pip install "${WHEEL}[mcp,yaml]" 'mcp==2.3.0' "pydantic==$PYDANTIC" 'defusedxml==0.7.1' "anyio==$ANYIO" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
           else
-            uv pip install "${WHEEL}[mcp]" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
+            uv pip install "${WHEEL}[mcp,yaml]" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
           fi
       - name: Test installed MCP runtime (MCP-only, no Arrow)
         run: >-
@@ -96,7 +96,7 @@ jobs:
           uv build --wheel
           uv venv --python "$PYTHON_VERSION"
           WHEEL=$(find dist -name '*.whl' -print -quit)
-          uv pip install "${WHEEL}[mcp-all]" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
+          uv pip install "${WHEEL}[mcp-all,yaml]" 'pytest>=8.4' 'pytest-timeout>=2.4' 'pytest-cov>=7'
       - name: Test installed MCP and Arrow integration with branch coverage
         run: >-
           .venv/bin/python -m pytest -q tests/mcp tests/test_mcp_packaging.py
