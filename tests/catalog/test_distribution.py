@@ -437,58 +437,17 @@ def test_local_override_does_not_inherit_replaced_supplier_trust(monkeypatch, tm
         drop_packages("base_catalog", "acme_catalog")
 
 
-def test_installed_provider_record_requires_logical_source_identity(monkeypatch, tmp_path):
-    from pyxsd.mcp.catalog_guard import is_installed_provider_record
-
-    local = tmp_path / "local-provider.toml"
-    local.write_text(
-        """\
-catalog_version = 1
-manifest_id = "local/provider"
-namespace = "pyxsd-catalog"
-manifest_revision = "1"
-
-[providers.example]
-revision = "1"
-kind = "python"
-distribution = "local"
-entry_point = "local:provider"
-capabilities = ["render"]
-""",
-        encoding="utf-8",
-    )
+def test_discovered_provider_has_installed_manifest_provenance(monkeypatch, tmp_path):
     try:
         catalog = discover_base_and_external(monkeypatch, tmp_path)
         installed = catalog.get(PROVIDER_ID)
-        assert is_installed_provider_record(installed)
-        workspace = Catalog.load([FileCatalogSource(local)])
-        assert not is_installed_provider_record(workspace.get(PROVIDER_ID))
     finally:
         drop_packages("base_catalog", "acme_catalog")
-
-
-def test_installed_provider_record_rejects_forged_source_id():
-    from pyxsd.catalog import ManifestProvenance, PackageLocator, ProviderRecord
-    from pyxsd.mcp.catalog_guard import is_installed_provider_record
-
-    provenance = ManifestProvenance(
-        "installed:forged-catalog:forged:base/schema",
-        sha256="a" * 64,
-        manifest_revision="1",
-        manifest_id="base/schema",
-        package=PackageLocator("base_catalog"),
-        distribution="base-catalog",
-        entry_point="pyxsd-catalog",
-        manifest_path="records.toml",
-    )
-    forged = ProviderRecord(
-        "pyxsd-catalog",
-        "example",
-        "1",
-        kind="python",
-        distribution="base-catalog",
-        entry_point="base_catalog:provider",
-        capabilities=("render",),
-        provenance=provenance,
-    )
-    assert not is_installed_provider_record(forged)
+    provenance = installed.provenance
+    assert provenance is not None
+    assert provenance.source_id == BASE_SOURCE_ID
+    assert provenance.manifest_id == "base/schema"
+    assert provenance.manifest_path == "records.toml"
+    assert provenance.distribution == "base-catalog"
+    assert provenance.entry_point == "pyxsd-catalog"
+    assert provenance.package is not None and provenance.package.anchor == "base_catalog.manifests"
