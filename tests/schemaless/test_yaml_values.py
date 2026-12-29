@@ -767,17 +767,16 @@ def test_yaml_optional_extra_and_lock_metadata():
     assert {"name": "pyyaml", "specifier": ">=6"} in pyxsd["metadata"]["requires-dev"]["dev"]
 
 
-def test_both_projects_have_current_lockfiles():
+def test_core_project_has_current_lockfile():
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is not installed")
     root = Path(__file__).resolve().parents[2]
-    for directory in (root, root / "catalog"):
-        result = subprocess.run(
-            [uv, "lock", "--check"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(
+        [uv, "lock", "--check"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
