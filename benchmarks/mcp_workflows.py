@@ -16,13 +16,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from benchmarks import musicxml_schema
+
 from pyxsd import __version__
 from pyxsd.mcp.cache import CompileRequest, SchemaCache
 from pyxsd.mcp.captures import CaptureFile, InputCapture, InputPolicyError
 from pyxsd.mcp.config import Limits
 from pyxsd.mcp.contracts import FileRef, SchemaRef
 
-ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "mcp"
 
 
@@ -90,12 +91,16 @@ def _small_fixture_metrics(work: Path, limits: Limits) -> dict[str, object]:
 
 @contextmanager
 def _musicxml_workdir() -> Iterator[tuple[Path, str]]:
-    from examples.musicxml.common import sources as musicxml_sources
-
-    with musicxml_sources.materialize("musicxml-schema") as schema:
-        root = schema.parents[1]
-        shutil.copyfile(ROOT / "examples" / "musicxml" / "instance.xml", root / "instance.xml")
-        yield root, schema.relative_to(root).as_posix()
+    if not musicxml_schema.is_ready(musicxml_schema.CACHE):
+        raise FileNotFoundError(musicxml_schema.SETUP_HINT)
+    with tempfile.TemporaryDirectory(prefix="musicxml-") as directory:
+        root = Path(directory)
+        schemas = root / "schema"
+        schemas.mkdir()
+        for name in musicxml_schema.UPSTREAM_DIGESTS:
+            shutil.copyfile(musicxml_schema.CACHE / name, schemas / name)
+        (root / "instance.xml").write_bytes(musicxml_schema.INSTANCE)
+        yield root, "schema/musicxml.xsd"
 
 
 def _musicxml_metrics(limits: Limits) -> dict[str, object]:
@@ -120,7 +125,7 @@ def _musicxml_metrics(limits: Limits) -> dict[str, object]:
                 return {
                     "dataset": "musicxml",
                     "available": True,
-                    "license": "public-domain score from the BSD-licensed music21 corpus",
+                    "instance": "synthetic MusicXML 4.0 schema fixture",
                     "files": len(names),
                     "cold_ms": round(cold_ms, 3),
                     "warm_ms": round(warm_ms, 3),
@@ -133,7 +138,7 @@ def _musicxml_metrics(limits: Limits) -> dict[str, object]:
                     "dataset": "musicxml",
                     "available": True,
                     "benchmarked": False,
-                    "license": "public-domain score from the BSD-licensed music21 corpus",
+                    "instance": "synthetic MusicXML 4.0 schema fixture",
                     "reason": f"{type(exc).__name__}: {exc}",
                 }
             finally:
@@ -142,7 +147,7 @@ def _musicxml_metrics(limits: Limits) -> dict[str, object]:
         return {
             "dataset": "musicxml",
             "available": False,
-            "reason": "run examples/musicxml/download_sources.py to fetch the licensed corpus",
+            "reason": musicxml_schema.SETUP_HINT,
         }
 
 
