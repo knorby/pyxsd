@@ -81,8 +81,11 @@ def test_quickstart_from_supplied_files(tmp_path, monkeypatch, capsys):
     assert saved.is_valid
     assert saved.xpath("string(/i:inventory/i:item/i:name)", namespaces=namespace["ns"]) == "BOLTS"
     stubs = GUIDE.parent.parent / "stubs.md"
-    for source in _python_blocks(stubs.read_text(encoding="utf-8")):
-        exec(compile(source, "stubs.md", "exec"), namespace)
+    for index, source in enumerate(_python_blocks(stubs.read_text(encoding="utf-8"))):
+        # On Python 3.14+, stub generation reads deferred annotations from source.
+        snippet = tmp_path / f"stubs_{index}.py"
+        snippet.write_text(source, encoding="utf-8")
+        exec(compile(source, str(snippet), "exec"), namespace)
     assert namespace["declaration"].id.startswith("element:")
     assert "inventory" in capsys.readouterr().out
 
