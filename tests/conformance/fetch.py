@@ -17,7 +17,10 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+from hashlib import sha256
 from pathlib import Path
+
+from benchmarks import musicxml_schema
 
 # Schema corpora for the compile-time benchmarks. ``zip`` entries name a
 # remote zip archive; the archive is extracted under
@@ -52,9 +55,9 @@ SCHEMAS: dict[str, dict] = {
         "entry": "examples/docx/schemas/sml.xsd",
     },
     "musicxml": {
-        "url": None,
+        "url": musicxml_schema.UPSTREAM_URL,
         "url_sha256": None,
-        "kind": "catalog",
+        "kind": "xsd-closure",
         "entry": "schema/musicxml.xsd",
     },
 }
@@ -67,26 +70,11 @@ def cache_dir() -> Path:
     return Path(__file__).resolve().parent / ".cache"
 
 
-def _catalog_schema(entry: str) -> Path:
-    """Materialize the verified MusicXML archive closure into the test cache."""
-    from examples.musicxml.common import sources
-
-    target_root = cache_dir() / "musicxml"
-    target = target_root / entry
-    if not target.is_file():
-        with sources.materialize("musicxml-schema") as selected:
-            root = selected.parents[1]
-            shutil.copytree(root / "schema", target_root / "schema", dirs_exist_ok=True)
-    return target
-
-
 def entry_point(name: str) -> Path:
     """Absolute path to benchmark *name*'s entry-point schema."""
     entry = SCHEMAS[name]
-    if entry["kind"] == "zip":
+    if entry["kind"] != "local":
         return cache_dir() / name / entry["entry"]
-    if entry["kind"] == "catalog":
-        return _catalog_schema(entry["entry"])
     return REPO_ROOT / entry["entry"]
 
 
@@ -134,6 +122,26 @@ def _extract(archive: Path, target: Path) -> None:
         raise
 
 
+def _fetch_musicxml(entry: Path, *, force: bool) -> None:
+    target = entry.parent
+    if not force and musicxml_schema.is_ready(target):
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".musicxml-", dir=target) as temporary:
+        staged = Path(temporary)
+        for name, expected in musicxml_schema.UPSTREAM_DIGESTS.items():
+            path = staged / name
+            _download(f"{musicxml_schema.UPSTREAM_URL}/{name}", path)
+            if sha256(path.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"MusicXML {name} SHA-256 did not match the upstream pin")
+        main = staged / entry.name
+        main.write_bytes(musicxml_schema.local_entry(main.read_bytes()))
+        if not musicxml_schema.is_ready(staged):
+            raise ValueError("MusicXML localized schema did not match the offline closure pins")
+        for name in musicxml_schema.UPSTREAM_DIGESTS:
+            os.replace(staged / name, target / name)
+
+
 def fetch(name: str | None = None, force: bool = False) -> list[Path]:
     """Ensures one (default: every non-``local``) benchmark is cached.
 
@@ -147,7 +155,11 @@ def fetch(name: str | None = None, force: bool = False) -> list[Path]:
     for bench in names:
         entry = SCHEMAS[bench]
         target = entry_point(bench)
-        if entry["kind"] in ("local", "catalog"):
+        if entry["kind"] == "xsd-closure":
+            _fetch_musicxml(target, force=force)
+            ensured.append(target)
+            continue
+        if entry["kind"] == "local":
             if not target.is_file():
                 raise FileNotFoundError(f"benchmark schema missing: {target}")
             ensured.append(target)

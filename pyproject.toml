@@ -51,6 +51,9 @@ Changelog = "https://github.com/knorby/pyxsd/blob/develop/CHANGELOG.md"
 pyxsd = "pyxsd.__main__:main"
 pyxsd-mcp = "pyxsd.mcp.__main__:main"
 
+[project.entry-points."pyxsd.catalog"]
+pyxsd = "pyxsd.catalog:core_catalog_source"
+
 [tool.hatch.version]
 # Single source of truth for the package version (MAJOR.MINOR.MICRO);
 # the release tag must be "v" + this value.
@@ -60,8 +63,6 @@ path = "src/pyxsd/__init__.py"
 dev = [
     "pytest>=8.4",
     "pytest-cov>=7",
-    # Inspect rendered PDFs in the catalog contract tests.
-    "pypdf>=6",
     "hypothesis>=6.140",
     "mypy>=1.18",
     "ruff==0.17.7",
@@ -76,12 +77,10 @@ dev = [
     # declared here rather than inherited through pre-commit.
     "pyyaml>=6",
     "pytest-xdist>=3.8",
+    "pytest-timeout>=2.4",
     # Test provisioning for the optional bundle codec on Python versions
     # without stdlib Zstandard; end users install pyxsd[bundles] instead.
     "backports.zstd>=1.9,<2; python_version < '3.14'",
-    # The official catalog is part of the core development environment so
-    # discovery and pipeline CLI tests exercise the shipped records.
-    "pyxsd-catalog[html5lib]",
 ]
 docs = [
     "sphinx>=8.2",
@@ -95,13 +94,6 @@ docs = [
 # published extras and must never be installed by library users implicitly.
 examples-duckdb = ["duckdb>=1.4,<2"]
 examples-polars = ["polars>=1.32,<2"]
-examples-matplotlib = ["matplotlib>=3.9,<4"]
-examples-fastapi = ["fastapi>=0.115,<1", "uvicorn>=0.32,<1"]
-examples-xrechnung = ["pyxsd-catalog[xrechnung]"]
-
-[tool.uv.sources]
-pyxsd-catalog = { path = "catalog" }
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/pyxsd"]
 
@@ -169,6 +161,9 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# Fail hung tests instead of wedging a suite run. Override with
+# `-- --timeout=SECONDS` (0 disables) for slow debugging sessions.
+timeout = 600
 # Repo root on sys.path so tests.conformance (the real-schema conformance
 # suite with its gitignored-downloads cache) is importable by test modules
 # and by ``python -m``; the conformance scripts share one import path with

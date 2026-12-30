@@ -208,6 +208,28 @@ matching.
   optional `__pyxsd_validate__` hook whose findings join the instance
   report (see {doc}`extensions`). There is no post-compile class patching
   and no builtin-type extension.
+- **Trusted vocabulary operations and additive checks** publish checked
+  `@operation` functions/methods and `@validation_rule` checks once through
+  `Extensions` or catalog `pyxsd.bindings` collections. Selection uses
+  `pyxsd.ExtensionPolicy` (`operations`, `extension_validation` modes `off` /
+  `report` / `enforce`, `collections`, `operation_ids`, `rule_ids`, `exclude`);
+  `pyxsd.operation_service` (`describe_operations`, `call_operation`),
+  `pyxsd.extension_policy`, `pyxsd.extension_validation`, and
+  `pyxsd.extension_views` are supported public modules. Additive validation
+  attaches `ExtensionValidation` (`doc.validation`) with separate
+  `base_valid`, `rules_valid`, and `effective_valid` and a separate rule report
+  that never mutates `doc.report`. In MCP, `pyxsd_describe_operations` and
+  `pyxsd_call_operation` share that resolver and invocation path, and
+  `pyxsd_validate_document` / `pyxsd_validate_documents` add catalog `target`
+  and policy-narrowing validation (including native JSON/YAML/TOML targets)
+  that retain nonempty rule findings — including warnings-only findings on a
+  valid base — and explain them after workspace release through
+  `pyxsd_explain_issue` and locate them with `pyxsd_query_document` `location`.
+  Plain clean validation keeps `report: null` and no
+  report artifact, and Schematron never runs inside `pyxsd_validate_document`
+  or `pyxsd_validate_documents` (it uses `pyxsd_schematron_validate` and
+  `pyxsd_schematron_validate_documents`). Active MCP rule checks require
+  launch `trusted-local` execution and `--trust-extension` grants.
 - **Type-stub emission** (`Schema.stub()` / `pyxsd --emit-stubs`) renders
   a `.pyi` typing surface, or a compact agent-oriented view, for the
   classes a compiled schema creates at runtime; a construct that cannot be

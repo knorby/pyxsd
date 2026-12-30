@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import importlib.metadata
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import attrgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 from pyxsd.catalog.errors import (
     CatalogConflict,
     CatalogDefinitionError,
     CatalogIdentityError,
 )
+from pyxsd.catalog.extensions import (
+    ExtensionIndex,
+    build_extension_index,
+    methods_for_target,
+)
 from pyxsd.catalog.ids import CatalogId, CatalogRef
 from pyxsd.catalog.manifest import (
     Manifest,
     ManifestReader,
+    _new_manifest,
     _pointer,
     _read_manifest_stream,
     _supported_names,
@@ -25,22 +31,33 @@ from pyxsd.catalog.manifest import (
 from pyxsd.catalog.records import (
     _REFERENCE_FIELDS,
     CatalogRecord,
+    FormatRecord,
     ManifestProvenance,
+    ResourceRecord,
+    SchemaRecord,
     _Record,
     _reference_label,
 )
-from pyxsd.catalog.settings import CatalogSettings, FetchMode
+from pyxsd.catalog.settings import CatalogSettings, ExtensionGrant, FetchMode, _extension_grants
 from pyxsd.catalog.sources import (
     CatalogSource,
     EntryPointSourceLoader,
     ManifestOffer,
     ManifestStream,
 )
+from pyxsd.extension_policy import ExtensionPolicy, _PolicyInput
+from pyxsd.operations import ExtensionInventory
 from pyxsd.schemaless.toml_values import TomlLimits
 
 if TYPE_CHECKING:
+    import os
+
+    import pyxsd
+    from pyxsd.catalog.extension_resolution import ResolvedExtensions, _ExtensionRef
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.resources import ResolvedResource, VerifiedResourceStore
+    from pyxsd.catalog.schema_source import SchemaSource
+    from pyxsd.remote import RemoteResourcePolicy
     from pyxsd.resource_policy import ResourcePolicy
 
 __all__ = ["Catalog"]
@@ -79,6 +96,7 @@ class _IndexResult:
     overrides: Mapping[str, str]
     sources: tuple[str, ...]
     evidence: _LockEvidence
+    extension_index: ExtensionIndex
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -101,7 +119,10 @@ class Catalog:
     manifest once, explicit sources in the order given and installed sources
     in sorted order. ``configured_aliases`` lists the sorted
     :attr:`CatalogSettings.aliases` keys this catalog holds, and ``settings``
-    is the settings value the catalog was built with.
+    is the settings value the catalog was built with. ``extension_index``
+    holds data-only ``pyxsd.bindings.v1`` collections, target defaults, and
+    owner selections indexed against the finished records, exposed for
+    read-only method inspection by :meth:`methods_for`.
     """
 
     records: Mapping[CatalogId, CatalogRecord]
@@ -110,7 +131,11 @@ class Catalog:
     sources: tuple[str, ...]
     configured_aliases: tuple[str, ...]
     settings: CatalogSettings
+    extension_index: ExtensionIndex
     _lock_evidence: _LockEvidence = field(repr=False, compare=False)
+    _extension_grants: Mapping[str, ExtensionGrant] = field(repr=False, compare=False)
+    _installed_manifests: frozenset[ManifestProvenance] = field(repr=False, compare=False)
+    _manifest_sources: Mapping[ManifestProvenance, int] = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise TypeError("obtain a Catalog through Catalog.load() or Catalog.discover()")
@@ -121,16 +146,21 @@ class Catalog:
         sources: Iterable[CatalogSource],
         *,
         settings: CatalogSettings | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
+        extension_grants: Iterable[ExtensionGrant] = (),
     ) -> Catalog:
         """Build an index from explicit *sources* only.
 
         Entry points are never enumerated; use :meth:`discover` for installed
-        sources. ``settings`` defaults to :class:`CatalogSettings`, and
-        ``supported_extensions`` and ``limits`` are passed to every manifest
-        read. All arguments are validated before any source is read, and every
-        source is read exactly once.
+        sources. ``settings`` defaults to :class:`CatalogSettings`; ``limits`` is passed
+        to every manifest read. ``supported_extensions=None``
+        (the default) recognizes ``pyxsd.bindings.v1`` and indexes its
+        collections, defaults and selections. Pass an explicit collection to
+        replace the supported names. All arguments are validated before any
+        source is read, and every source is read exactly once.
+        ``extension_grants`` contains host-owned approvals and is copied
+        without probing or activating any binding supplier.
 
         :raises TypeError: ``sources`` is one source or is not iterable, a
             member is not a :class:`CatalogSource`, ``settings`` is not a
@@ -154,8 +184,9 @@ class Catalog:
         supported = _supported_names(supported_extensions)
         limits = _checked_limits(limits)
         members = _source_tuple(sources)
+        grants = _extension_grants(extension_grants)
         loaded = [_read(member, member.manifests(), supported, limits) for member in members]
-        return _build(loaded, settings)
+        return _build(loaded, settings, grants)
 
     @classmethod
     def discover(
@@ -165,8 +196,9 @@ class Catalog:
         installed: bool = True,
         entry_points: Callable[[], Iterable[importlib.metadata.EntryPoint]] | None = None,
         settings: CatalogSettings | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
+        extension_grants: Iterable[ExtensionGrant] = (),
     ) -> Catalog:
         """Build an index from explicit *sources* and installed sources.
 
@@ -175,8 +207,11 @@ class Catalog:
         then, when ``installed`` is true, sources from
         :class:`EntryPointSourceLoader` are read and appended in sorted order.
         ``entry_points`` injects the loader's zero-argument enumerator. With
-        ``installed=False`` no enumerator is called. ``settings``,
-        ``supported_extensions``, and ``limits`` follow :meth:`load`.
+        ``installed=False`` no enumerator is called. ``settings``, ``limits``
+        and ``extension_grants`` follow :meth:`load`.
+        ``supported_extensions=None`` (the default) supports
+        ``pyxsd.bindings.v1`` and indexes its extension data; pass an explicit
+        collection (such as ``()``) to set the supported names yourself.
 
         :raises TypeError: An argument has the same wrong type as in
             :meth:`load`, ``installed`` is not an exact :class:`bool`, or
@@ -194,6 +229,7 @@ class Catalog:
         if entry_points is not None and not callable(entry_points):
             raise TypeError("entry_points must be a zero-argument callable")
         members = _source_tuple(sources)
+        grants = _extension_grants(extension_grants)
         loaded = [_read(member, member.manifests(), supported, limits) for member in members]
         if installed:
             for member in EntryPointSourceLoader(entry_points).sources():
@@ -206,7 +242,7 @@ class Catalog:
                         installed_id=member._installed_id,
                     )
                 )
-        return _build(loaded, settings)
+        return _build(loaded, settings, grants)
 
     def get(self, ref: str | CatalogRef | CatalogId) -> CatalogRecord:
         """Return the record named by a versioned canonical reference.
@@ -257,6 +293,15 @@ class Catalog:
                 f"alias {reference} target {target} from CatalogSettings.aliases names no record"
             ) from None
 
+    def _resolve_ref(self, reference: CatalogRef) -> CatalogRecord:
+        """Resolve a declared record reference, including relative aliases."""
+        if not isinstance(reference, CatalogRef):
+            raise TypeError("reference must be a CatalogRef")
+        if reference.revision is None and reference.relative:
+            key = f"catalog:{reference.namespace}/{reference.kind.value}/{reference.name}"
+            return self.resolve(key)
+        return self.resolve(reference)
+
     def fetch(
         self,
         refs: Iterable[str | CatalogRef | CatalogId],
@@ -294,9 +339,166 @@ class Catalog:
             )
         return ResourceFetcher(policy).fetch(refs, refresh=refresh)
 
+    def schema_source(
+        self,
+        ref: str | CatalogRef | CatalogId,
+        *,
+        cache_root: str | os.PathLike[str] | None = None,
+        remote_policy: RemoteResourcePolicy | None = None,
+        resource_policy: CatalogResourcePolicy | None = None,
+    ) -> SchemaSource:
+        """Return an immutable declarative schema source for a schema record.
+
+        ``ref`` follows :meth:`resolve` and must name a
+        :class:`~pyxsd.catalog.SchemaRecord`. Reading the source's declarative
+        fields performs no I/O, fetch, supplier import, or compilation beyond
+        resolving the caller's explicit cache root. ``cache_root`` selects the
+        verified resource store root and ``remote_policy`` may narrow declared
+        acquisition origins and response limits for an explicit fetch or
+        offline compile. ``resource_policy`` supplies an already-authorized
+        catalog resource policy and verified store for a host surface; it
+        cannot be combined with ``cache_root`` or ``remote_policy``, and its
+        policy must be a :class:`~pyxsd.remote.RemoteResourcePolicy`.
+
+        :raises KeyError: ``ref`` names no record or alias target.
+        :raises CatalogIdentityError: ``ref`` is relative or malformed.
+        :raises CatalogDefinitionError: ``ref`` is not a schema record.
+        :raises TypeError: ``cache_root``, ``remote_policy``, or
+            ``resource_policy`` has an invalid type.
+        :raises ValueError: ``resource_policy`` belongs to another catalog or
+            is combined with ``cache_root`` or ``remote_policy``.
+        """
+        from pyxsd.catalog.schema_source import _new_schema_source
+
+        target = self.resolve(ref)
+        if not isinstance(target, SchemaRecord):
+            raise CatalogDefinitionError(
+                f"schema_source target {target.id} must be a schema record"
+            )
+        return _new_schema_source(
+            self,
+            target,
+            cache_root=cache_root,
+            remote_policy=remote_policy,
+            resource_policy=resource_policy,
+        )
+
+    def methods_for(
+        self,
+        ref: str | CatalogRef | CatalogId,
+        *,
+        extension_policy: ExtensionPolicy | Literal["off"] | None = None,
+    ) -> ExtensionInventory:
+        """Return advertised claims and policy availability for a target.
+
+        ``ref`` follows :meth:`resolve` (canonical versioned reference, alias
+        reference, :class:`CatalogId`, or versioned :class:`CatalogRef`) and
+        must name a schema or format record. Returns an
+        :class:`~pyxsd.operations.ExtensionInventory` rebuilt from static
+        collection descriptors: it is not an ``Extensions`` builder, imports
+        no supplier Python, and runs no factory, transport or probe.
+
+        ``extension_policy`` defaults to :class:`ExtensionPolicy` (target
+        default collections, or all candidate collections when the target
+        declares no defaults); ``"off"`` disables operations and rules while
+        still reporting ``claims``. Policy ``collections`` selects explicit
+        collection keys ``namespace:name@revision``, ``operations`` filters
+        published operations, ``extension_validation`` controls rules, and
+        ``exclude`` accepts bare member names, ``collection#member``, or
+        disambiguated ``kind:receiver:name`` and ``collection#kind:receiver:name``
+        (where rule kinds use ``rule`` and document rules use receiver
+        ``document``). ``.claims`` on the result lists every matching
+        collection with its selection status, reason and provenance.
+
+        :raises TypeError: ``ref`` or ``extension_policy`` has an unsupported type.
+        :raises KeyError: ``ref`` names no record or alias target.
+        :raises CatalogIdentityError: ``ref`` is relative or malformed.
+        :raises CatalogDefinitionError: ``ref`` is not a schema or format record.
+        """
+        if extension_policy is None:
+            policy = ExtensionPolicy()
+        elif isinstance(extension_policy, str):
+            if extension_policy != "off":
+                raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+            policy = ExtensionPolicy("off", "off")
+        elif isinstance(extension_policy, ExtensionPolicy):
+            policy = extension_policy
+        else:
+            raise TypeError("extension_policy must be an ExtensionPolicy, 'off', or None")
+        target = self.resolve(ref)
+        if not isinstance(target, (SchemaRecord, FormatRecord)):
+            raise CatalogDefinitionError(
+                f"methods_for target {target.id} must be a schema or format record"
+            )
+        return methods_for_target(self.extension_index, target, policy)
+
+    def _extension_target(
+        self, ref: str | CatalogId | CatalogRef
+    ) -> tuple[SchemaRecord | FormatRecord, ResourceRecord | None]:
+        record = self.resolve(ref)
+        if not isinstance(record, (SchemaRecord, FormatRecord)):
+            raise CatalogDefinitionError(f"extension target {record.id} must be a schema or format")
+        resource = (
+            cast(ResourceRecord, self._resolve_ref(record.resource))
+            if isinstance(record, SchemaRecord)
+            else None
+        )
+        return record, resource
+
+    def extension_selection(
+        self,
+        ref: _ExtensionRef,
+        *,
+        extension_policy: _PolicyInput = None,
+        binding: str | None = None,
+    ) -> ResolvedExtensions:
+        """Resolve one allowed selection and report blocked catalog claims.
+
+        *ref* is a schema or format reference, an :class:`ExtensionScope`, or
+        a :class:`VerifiedGrammar` identifying exactly one schema. A schema
+        defaults to its native binding; supply *binding* to choose a
+        compatible variant or disambiguate a format. This call may inspect
+        installed entry-point metadata. It imports no supplier code, invokes
+        no factories and acquires no resources.
+
+        :raises CatalogDefinitionError: The target, scope or policy is
+            incompatible, ambiguous, or requests unavailable behavior.
+        """
+        from pyxsd.catalog.extension_resolution import _resolve_selection
+
+        return _resolve_selection(self, ref, extension_policy, binding)[0]
+
+    def extensions_for(
+        self,
+        ref: _ExtensionRef,
+        *,
+        extension_policy: _PolicyInput = None,
+        extensions: pyxsd.Extensions | None = None,
+        binding: str | None = None,
+    ) -> pyxsd.Extensions:
+        """Return a fresh builder for the resolved catalog and private choices.
+
+        *ref* and *binding* follow :meth:`extension_selection`. Trusted
+        factories are verified before their registrations are used. *extensions*
+        is an explicit, final private layer. Disabling external operations
+        leaves ordinary private Python methods callable.
+
+        :raises CatalogDefinitionError: Selection or supplier verification fails.
+        :raises TypeError: *extensions* is not an :class:`~pyxsd.Extensions`.
+        """
+        from pyxsd.catalog.extension_resolution import _materialize_selection
+
+        return _materialize_selection(self, ref, extension_policy, extensions, binding)
+
 
 def _new_catalog(
-    result: _IndexResult, configured: tuple[str, ...], settings: CatalogSettings
+    result: _IndexResult,
+    configured: tuple[str, ...],
+    settings: CatalogSettings,
+    *,
+    grants: Mapping[str, ExtensionGrant] = MappingProxyType({}),
+    installed: frozenset[ManifestProvenance] = frozenset(),
+    manifest_sources: Mapping[ManifestProvenance, int] = MappingProxyType({}),
 ) -> Catalog:
     catalog = object.__new__(Catalog)
     object.__setattr__(catalog, "records", result.records)
@@ -305,7 +507,11 @@ def _new_catalog(
     object.__setattr__(catalog, "sources", result.sources)
     object.__setattr__(catalog, "configured_aliases", configured)
     object.__setattr__(catalog, "settings", settings)
+    object.__setattr__(catalog, "extension_index", result.extension_index)
     object.__setattr__(catalog, "_lock_evidence", result.evidence)
+    object.__setattr__(catalog, "_extension_grants", grants)
+    object.__setattr__(catalog, "_installed_manifests", installed)
+    object.__setattr__(catalog, "_manifest_sources", manifest_sources)
     return catalog
 
 
@@ -344,8 +550,66 @@ def _read(
     *,
     installed_id: str | None = None,
 ) -> _Loaded:
-    manifests = tuple(_manifest(offer, supported, limits) for offer in offers)
+    manifests = _finalize_manifests(tuple(_manifest(offer, supported, limits) for offer in offers))
     return _Loaded(installed_id, source, manifests)
+
+
+def _finalize_installed(manifest: Manifest) -> Manifest:
+    """Stamp the logical installed identity once ``manifest_id`` is parsed."""
+    provenance = manifest.provenance
+    if (
+        provenance.package is None
+        or provenance.distribution is None
+        or provenance.entry_point is None
+        or provenance.manifest_path is None
+    ):
+        return manifest
+    source_id = (
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{manifest.manifest_id}"
+    )
+    updated = replace(provenance, source_id=source_id)
+    for record in manifest.records.values():
+        object.__setattr__(record, "provenance", updated)
+    bindings = manifest.extension_bindings
+    if bindings is not None:
+        bindings = replace(bindings, provenance=updated)
+    return _new_manifest(
+        manifest.manifest_id,
+        manifest.namespace,
+        manifest.manifest_revision,
+        updated,
+        manifest.aliases,
+        manifest.required_extensions,
+        manifest.extension_data,
+        manifest.records,
+        bindings,
+    )
+
+
+def _manifest_location(provenance: ManifestProvenance) -> tuple[str, str, str]:
+    package = provenance.package
+    assert package is not None
+    return package.anchor, provenance.manifest_path or "", provenance.source_id
+
+
+def _finalize_manifests(manifests: tuple[Manifest, ...]) -> tuple[Manifest, ...]:
+    finalized = tuple(_finalize_installed(manifest) for manifest in manifests)
+    sightings: dict[str, list[ManifestProvenance]] = {}
+    for manifest in finalized:
+        provenance = manifest.provenance
+        if provenance.package is not None and provenance.manifest_path is not None:
+            sightings.setdefault(manifest.manifest_id, []).append(provenance)
+    for manifest_id in sorted(sightings):
+        located = sightings[manifest_id]
+        if len(located) < 2:
+            continue
+        ordered = sorted(_manifest_location(item) for item in located)
+        details = ", ".join(
+            f"{source_id} ({anchor}:{manifest_path})"
+            for anchor, manifest_path, source_id in ordered
+        )
+        raise CatalogConflict(f"manifest_id {manifest_id!r} is supplied more than once: {details}")
+    return finalized
 
 
 def _manifest(
@@ -378,9 +642,31 @@ def _manifest(
     )
 
 
-def _build(loaded: list[_Loaded], settings: CatalogSettings) -> Catalog:
+def _build(
+    loaded: list[_Loaded], settings: CatalogSettings, grants: Mapping[str, ExtensionGrant]
+) -> Catalog:
     result = _index(tuple(loaded), settings)
-    return _new_catalog(result, tuple(settings.aliases), settings)
+    installed = frozenset(
+        manifest.provenance
+        for entry in loaded
+        if entry.installed_id is not None
+        for manifest in entry.manifests
+    )
+    manifest_sources = MappingProxyType(
+        {
+            manifest.provenance: position
+            for position, entry in enumerate(loaded)
+            for manifest in entry.manifests
+        }
+    )
+    return _new_catalog(
+        result,
+        tuple(settings.aliases),
+        settings,
+        grants=grants,
+        installed=installed,
+        manifest_sources=manifest_sources,
+    )
 
 
 def _identity_list(identities: Iterable[str]) -> str:
@@ -505,6 +791,7 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         )
 
     _check_references(selected, selected_provenance, aliases)
+    _check_schema_closures(selected, aliases)
 
     contributing = set(selected_provenance.values())
     for declarers_for_alias in alias_declarers.values():
@@ -513,6 +800,15 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         manifests=tuple(sorted(contributing, key=_evidence_key)),
         aliases=MappingProxyType(alias_declarers),
     )
+    bindings = tuple(
+        manifest.extension_bindings
+        for entry in loaded
+        for manifest in entry.manifests
+        if manifest.extension_bindings is not None
+    )
+    extension_index = build_extension_index(
+        bindings, selected=selected, aliases=aliases, overrides=overrides
+    )
     records = {CatalogId.parse(identity): selected[identity] for identity in sorted(selected)}
     return _IndexResult(
         records=MappingProxyType(records),
@@ -520,6 +816,7 @@ def _index(loaded: tuple[_Loaded, ...], settings: CatalogSettings) -> _IndexResu
         overrides=MappingProxyType(overrides),
         sources=tuple(dict.fromkeys(source_ids)),
         evidence=evidence,
+        extension_index=extension_index,
     )
 
 
@@ -548,6 +845,52 @@ def _check_references(
                 _check_reference(
                     record, source_id, reference_field.name, path, reference, selected, aliases
                 )
+
+
+def _resolved_reference_id(reference: CatalogRef, aliases: Mapping[str, str]) -> str:
+    if reference.revision is not None:
+        return str(reference.to_id())
+    key = f"catalog:{reference.namespace}/{reference.kind.value}/{reference.name}"
+    return aliases.get(key, key)
+
+
+def _schema_resources(catalog: Catalog, record: SchemaRecord) -> tuple[ResourceRecord, ...]:
+    """Return a schema's declared closure as resource records, in declared order.
+
+    This is the one projection of a schema record onto the content it needs.
+    The closure already contains the entry resource exactly once, so the entry
+    is not added again, and every member follows a manifest or configured alias
+    once. Nothing is read.
+    """
+    return tuple(
+        cast(ResourceRecord, catalog._resolve_ref(reference))
+        for reference in cast(tuple[CatalogRef, ...], record.closure)
+    )
+
+
+def _check_schema_closures(
+    selected: Mapping[str, CatalogRecord], aliases: Mapping[str, str]
+) -> None:
+    """Require canonical closure identity and exactly one entry resource."""
+    for identity in sorted(selected):
+        record = selected[identity]
+        if not isinstance(record, SchemaRecord):
+            continue
+        closure = cast(tuple[CatalogRef, ...], record.closure)
+        seen: set[str] = set()
+        for index, reference in enumerate(closure):
+            target = _resolved_reference_id(reference, aliases)
+            if target in seen:
+                raise CatalogDefinitionError(
+                    f"closure contains duplicate resource {reference}", path=("closure", index)
+                )
+            seen.add(target)
+        entry = _resolved_reference_id(record.resource, aliases)
+        if entry not in seen:
+            raise CatalogDefinitionError(
+                "closure must include the schema entry resource exactly once",
+                path=("closure",),
+            )
 
 
 def _check_reference(

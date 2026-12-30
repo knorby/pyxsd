@@ -18,6 +18,19 @@ multi-tenant service, and no network listener is included.
   Trusted-local and XSLT previews run with the launching user's privileges, not
   in a sandbox. Do not use them for untrusted code, and there is no fallback to
   another execution mode.
+- Active additive rule validation through `pyxsd_validate_document`,
+  `pyxsd_validate_documents`, or selected pipeline profiles runs supplier
+  factories and rules only in trusted-local execution. It requires
+  `--execution-backend trusted-local` and an exact launch grant via repeatable
+  `--trust-extension COLLECTION=MODULE:FACTORY`. Launch policy flags
+  (`--operations`, `--extension-validation`, `--collection`, `--include-operation`,
+  `--include-rule`, and `--exclude-rule`) set the restrictive host floor; request
+  fields can only narrow it. Clean workers never import suppliers, never execute
+  rules, and never reroute ordinary clean validation into trusted execution merely
+  because a catalog is installed. With `extension_validation="off"` and a workspace
+  grammar, validation stays on the clean path and reports the rule stage as
+  `disabled`. For exact flag spellings run `pyxsd-mcp --help`; requests never
+  accept `extension_grants` or supplier import paths.
 - Arrow record preview and export run in clean workers whenever PyArrow is
   available (`pyxsd[mcp-all]` for the complete server install). Preview returns
   bounded rows; export retains digest-verified Parquet/dataset artifacts.
@@ -29,17 +42,28 @@ live `Document` instances and arbitrary host file handles never cross the protoc
 boundary. Workers receive a content-verified temporary input capture and return a
 bounded reply.
 
-The server is also **offline by construction**. It never selects
-`RemoteResourcePolicy` and has no network loader: every captured schema and
+The server has no network listener and no implicit network access. Ordinary
+workspace and clean-worker reads are **offline**: every captured schema and
 instance document is read from the session input set or the configured source
-root. The semantic parse of XML and schema bytes uses `defusedxml` under
+root, and `schemaLocation`, include, and import resolution, inspection,
+validation, and route discovery or execution make no transport requests. The
+semantic parse of XML and schema bytes uses `defusedxml` under
 `forbid_dtd=True`, `forbid_entities=True`, and `forbid_external=True`, plus the
 operator's XML byte, depth, and element limits. Subtree queries also run the
 source index, a raw Expat pass configured with `XmlParserPolicy.strict()` that
 applies the same declaration policy and limits without any external-resource
 fetcher. A remote `schemaLocation`, include, or import is not fetched; the
-reference fails rather than retrieving anything. Protecting a non-MCP
-application is a separate decision documented in {doc}`xml-security`.
+reference fails rather than retrieving anything.
+
+The one explicit network path is the `pyxsd_catalog_fetch` tool with
+`allow_network=true`: only that call selects `RemoteResourcePolicy` with
+`FetchMode.ON_DEMAND` and an `HttpClientTransport` to retrieve the named
+catalog resources into the verified session cache. Without `allow_network`, a
+cache miss fails with remediation to call `pyxsd_catalog_fetch` deliberately;
+later compile, validation, and route execution reuse the verified cache
+offline. No inspection, schema resolution, or route execution fetches
+implicitly. Protecting a non-MCP application is a separate decision documented
+in {doc}`xml-security`.
 
 ## Store and transport
 
@@ -56,6 +80,16 @@ Session inputs and operation captures live in separate per-server temporary
 scratch, outside the persistent store, and are removed afterward. They are not durable
 workspace revisions. Retained artifacts remain until explicitly deleted with
 `pyxsd_delete_artifact`.
+
+Extended validation stores nonempty rule findings as complete retained
+`kind: "report"` JSON reports (all retained rule issues, not only the current
+page's slice) with their digest and size indexed in SQLite. Their `ArtifactRef`
+values survive workspace release and server restart whenever `--persist` is in
+effect. `pyxsd_explain_issue` reads those artifacts in bounded, digest-verified
+chunks and returns the rule's `details`, `guidance`, `link`, and primary and
+related locations without spawning a worker or importing the supplier.
+Releasing input captures therefore never destroys explainability, and
+explanation never reloads a supplier or re-executes rules.
 
 Legacy `state.sqlite3` and `workspaces/` data in the selected directory is not
 opened, migrated, or deleted. A new `store-v2` directory is used instead.

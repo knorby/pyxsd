@@ -60,7 +60,8 @@ def entry(name, *, url=None, path=None, content=XSD, extra=""):
 def load_catalog(tmp_path, *entries, settings=None):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
+        'catalog_version = 1\nmanifest_id = "policy/catalog"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n' + "".join(entries),
         encoding="utf-8",
     )
     return Catalog.load([FileCatalogSource(manifest)], settings=settings)
@@ -1155,3 +1156,221 @@ def test_archive_member_resolution_is_bound_to_the_including_archive(tmp_path, s
     )
     with pytest.raises(ResourcePolicyError, match="denied archive origin"):
         denied.read("x.xsd", base=selected_a.source_id, purpose="schema")
+
+
+RNG_REF = "catalog:demo/resource/rng@1"
+RNG_NS_URI = "http://relaxng.org/ns/structure/1.0"
+
+
+def _rng_zip_members(include_leaf=True, xml_base_escapes=False):
+    escape_base = ' xml:base="https://outside.example/schemas/"' if xml_base_escapes else ""
+    main = (
+        f'<grammar xmlns="{RNG_NS_URI}">'
+        f'<include href="parts/one.rng"{escape_base}/>'
+        '<include xml:base="nested/sub/" href="two.rng"/>'
+        '<start><element name="drawing"><choice>'
+        '<ref name="from-one"/><ref name="from-two"/>'
+        '<externalRef xml:base="shared/" href="ext.rng"/>'
+        "</choice></element></start></grammar>"
+    ).encode("ascii")
+    members = {
+        "pkg/main.rng": main,
+        "pkg/parts/one.rng": (
+            f'<grammar xmlns="{RNG_NS_URI}">'
+            '<include href="leaf.rng"/>'
+            '<define name="from-one"><ref name="from-leaf"/></define></grammar>'
+        ).encode("ascii"),
+        "pkg/nested/sub/two.rng": (
+            f'<grammar xmlns="{RNG_NS_URI}"><define name="from-two"><text/></define></grammar>'
+        ).encode("ascii"),
+        "pkg/shared/ext.rng": (
+            f'<grammar xmlns="{RNG_NS_URI}"><start><text/></start></grammar>'
+        ).encode("ascii"),
+    }
+    if include_leaf:
+        members["pkg/parts/leaf.rng"] = (
+            f'<grammar xmlns="{RNG_NS_URI}"><define name="from-leaf"><text/></define></grammar>'
+        ).encode("ascii")
+    return members, main
+
+
+def _rng_catalog(
+    tmp_path,
+    store,
+    *,
+    archive_url,
+    members,
+    name="rng",
+    extra_toml="",
+):
+    content = _zip_bytes(members)
+    text = (
+        f'catalog_version = 1\nmanifest_id = "policy/rng"\n'
+        f'namespace = "demo"\nmanifest_revision = "1"\n'
+        f'[resources.{name}]\nrevision = "1"\nurl = "{archive_url}"\n'
+        f'sha256 = "{sha256(content).hexdigest()}"\nbyte_size = {len(content)}\n'
+        f'archive_entry = "pkg/main.rng"\nmedia_type = "application/zip"\n' + extra_toml
+    )
+    manifest = tmp_path / f"{name}-catalog.toml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(text, encoding="utf-8")
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    record = catalog.get(f"catalog:demo/resource/{name}@1")
+    store.put(
+        record,
+        ResourceData(archive_url, content),
+        provenance=record.provenance,
+    )
+    return catalog, record, content
+
+
+def test_relaxng_archive_nested_includes_xml_base_externalref_offline(tmp_path, store):
+    from urllib.parse import urljoin
+
+    from pyxsd.catalog import CatalogId
+    from pyxsd.pipeline import (
+        ActionAdapterRegistry,
+        DocumentProvenance,
+        FormatRef,
+        Pipeline,
+        PipelineDocument,
+        SourceRef,
+        Validity,
+    )
+    from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.xdm import XdmDocument
+
+    archive_url = "https://a.example/zips/rng.zip"
+    members, _ = _rng_zip_members()
+    catalog, record, _ = _rng_catalog(tmp_path, store, archive_url=archive_url, members=members)
+
+    # A second cached archive is corrupted after seeding: resolving archive A's
+    # members must never open or index it.
+    decoy_url = "https://b.example/zips/decoy.zip"
+    decoy_members = dict(members)
+    decoy_members["pkg/parts/leaf.rng"] = (
+        b"<grammar xmlns='http://relaxng.org/ns/structure/1.0'><define name='decoy'><empty/></define></grammar>"
+    )
+    decoy_dir = tmp_path / "decoy"
+    decoy_dir.mkdir()
+    _, decoy_record, _ = _rng_catalog(
+        decoy_dir, store, archive_url=decoy_url, members=decoy_members, name="decoy"
+    )
+    assert decoy_record.sha256 != record.sha256
+    object_path = store.cache._object_path(decoy_record.sha256)
+    object_path.write_bytes(b"corrupted decoy archive")
+
+    transport = Transport({})
+    policy = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    selected = policy.read(RNG_REF, base=None, purpose="schema")
+    assert selected.source_id == f"{urljoin(archive_url, 'pkg/main.rng')}#{RNG_REF}"
+    with pytest.raises(ResourceUnavailable):
+        policy.read(urljoin(archive_url, "pkg/parts/leaf.rng"), base=None, purpose="schema")
+
+    # Direct RELAX NG compile through CatalogResourcePolicy (no wrapper).
+    schema = RelaxNGSchema.compile(RNG_REF, resource_policy=policy)
+    assert not schema.report.has_errors, [issue.message for issue in schema.report.issues]
+    closure_names = {
+        item.canonical_id.split("#", 1)[0].rsplit("/", 1)[-1] for item in schema.dependencies
+    }
+    assert {"main.rng", "one.rng", "leaf.rng", "two.rng", "ext.rng"} <= closure_names
+    assert all(item.canonical_id.endswith(f"#{RNG_REF}") for item in schema.dependencies)
+    instance = schema.parse(BytesIO(b"<drawing>hello</drawing>"))
+    assert instance.is_valid, [issue.message for issue in instance.report.issues]
+    assert transport.limits == []
+
+    # Default pipeline ActionAdapterRegistry compiles the archive schema offline
+    # with no custom rng schema factory or policy wrapper.
+    pipe_extra = (
+        '[schemas.rng]\nrevision = "1"\nlanguage = "rng"\n'
+        'resource = "resource/rng@1"\n'
+        '[formats.drawing]\nrevision = "1"\nrepresentation = "xdm-document"\n'
+        'media_type = "application/xml"\n'
+        '[profiles.rng-p]\nrevision = "1"\nsource_format = "format/drawing@1"\n'
+        'actions = [{ id = "check", kind = "validate", schema = "schema/rng@1" }, '
+        '{ id = "ok", kind = "gate", require = ["check"] }]\n'
+    )
+    pipe_dir = tmp_path / "pipeline"
+    pipe_dir.mkdir()
+    pipe_catalog, _, _ = _rng_catalog(
+        pipe_dir,
+        store,
+        archive_url="https://a.example/zips/pipe.zip",
+        members=members,
+        extra_toml=pipe_extra,
+    )
+    pipe_store = VerifiedResourceStore(ResourceCache(tmp_path / "pipe-cache"))
+    pipe_rec = pipe_catalog.get(record.id)
+    pipe_store.put(
+        pipe_rec,
+        ResourceData("https://a.example/zips/pipe.zip", _zip_bytes(members)),
+        provenance=pipe_rec.provenance,
+    )
+    pipe_policy = CatalogResourcePolicy(
+        pipe_catalog,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=pipe_store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    pipeline = Pipeline(
+        catalog=pipe_catalog,
+        actions=ActionAdapterRegistry(),
+        resource_policy=pipe_policy,
+    )
+    fmt = FormatRef(
+        "application/xml",
+        catalog_id="catalog:demo/format/drawing@1",
+        representation="xdm-document",
+    )
+    doc = PipelineDocument(
+        (XdmDocument.parse(b"<drawing>hello</drawing>"),),
+        fmt,
+        provenance=DocumentProvenance(SourceRef("drawing.xml")),
+    )
+    plan = pipeline.compile(CatalogId.parse("catalog:demo/profile/rng-p@1"), document=doc)
+    result = pipeline.run(plan, doc)
+    assert result.validity is Validity.VALID
+    assert result.actions["check"].validity is Validity.VALID
+    assert transport.limits == []
+    assert policy._pyxsd_dependency_base("https://a.example/plain.rng") is None
+    assert policy._pyxsd_dependency_base(RNG_REF) is None
+
+
+def test_relaxng_archive_missing_and_escaping_members_fail_closed_offline(tmp_path, store):
+    from pyxsd.relaxng import RelaxNGSchema
+
+    transport = Transport({})
+    archive_url = "https://a.example/zips/missing.zip"
+    members, _ = _rng_zip_members(include_leaf=False)
+    cat_missing, _, _ = _rng_catalog(
+        tmp_path, store, archive_url=archive_url, members=members, name="missing"
+    )
+    policy_missing = CatalogResourcePolicy(
+        cat_missing,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    with pytest.raises(ResourceUnavailable):
+        RelaxNGSchema.compile("catalog:demo/resource/missing@1", resource_policy=policy_missing)
+    assert transport.limits == []
+
+    escape_url = "https://a.example/zips/escape.zip"
+    esc_members, _ = _rng_zip_members(xml_base_escapes=True)
+    cat_esc, _, _ = _rng_catalog(
+        tmp_path, store, archive_url=escape_url, members=esc_members, name="escape"
+    )
+    policy_esc = CatalogResourcePolicy(
+        cat_esc,
+        RemoteResourcePolicy(transport=transport, resolver=Resolver()),
+        store=store,
+        fetch_mode=FetchMode.OFFLINE,
+    )
+    with pytest.raises(ResourceUnavailable):
+        RelaxNGSchema.compile("catalog:demo/resource/escape@1", resource_policy=policy_esc)
+    assert transport.limits == []

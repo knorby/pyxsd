@@ -1,5 +1,6 @@
-# Version-2 base catalog for the synthetic bar -> foo formula.
-catalog_version = 2
+# Version-1 base catalog for the synthetic bar -> foo formula.
+catalog_version = 1
+manifest_id = "formulas/base"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -60,13 +61,12 @@ provider = "provider/demo@1"
 capability = "convert"
 required_bindings = ["bar"]
 settings = { stylesheet = "resource/stylesheet@1" }
-
-[requirements.bar-data]
-revision = "1"
-layer = "data"
-kind = "resource"
-requires = { resource = "resource/bar-xsd@1" }
-setup = { summary = "Import the release bundle or fetch the pinned bar schema." }
+resources = { stylesheet = "resource/stylesheet@1" }
+guarantees = ["keeps-bar-ids", "keeps-values"]
+modes = [
+  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
+  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
+]
 
 [requirements.direct-python]
 revision = "1"
@@ -90,18 +90,7 @@ output = "format/foo@1"
 profile = "profile/bar-profile@1"
 required_bindings = ["bar"]
 guarantees = ["keeps-bar-ids", "keeps-values"]
-requirements = ["requirement/bar-data@1"]
+requirements = []
 
 [formulas.bar-to-foo.resources]
 stylesheet = "resource/stylesheet@1"
-
-[implementations.bar-to-foo-direct]
-revision = "1"
-description = "One direct conversion through the demo provider."
-formula = "formula/bar-to-foo@1"
-steps = ["transform/bar-to-foo-direct@1"]
-guarantees = ["keeps-bar-ids", "keeps-values"]
-modes = [
-  { transport = "in-process", requirements = ["requirement/direct-python@1"] },
-  { transport = "cli", requirements = ["requirement/direct-cli@1"] },
-]

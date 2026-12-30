@@ -47,13 +47,17 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Validate one document with several schema languages, inspect and select
   its format explicitly, enumerate typed routes to a target, and choose what
   to write: {doc}`pipelines`.
+- Discover and call published vocabulary operations and run explainable
+  additive checks alongside XSD, RELAX NG, or native data grammar validation
+  from Python, the CLI, or MCP: {doc}`extensions` and {doc}`mcp`.
 - Validate compound documents with coordinated NVDL validation, dispatching
   sections to their schema languages, with strict mode by default and opt-in
   `NvdlExtensions.BIND_TRANSFORM` candidate-local post-actions under
   `urn:pyxsd:nvdl:extensions:1`: {doc}`nvdl`.
 - Discover a document's own schema, stylesheet, and catalog associations
   under explicit resource policy: {doc}`associations`.
-- Resolve catalog formats, profiles, and conversion formulas, and reuse
+- Resolve catalog formats, profiles, declarative schema sources, and
+  conversion goals, discover every direct and indirect route, and reuse
   verified resources offline: {doc}`catalog` includes complete OASIS XML
   Catalogs 1.1 URI, system, and public entries (rewrite, suffix, delegate,
   preference, `xml:base`, groups, `nextCatalog`) with `ResolutionStep`
@@ -64,8 +68,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Process several files: {doc}`batch`.
 - Export Pydantic models, Arrow tables, or Parquet: {doc}`integrations`.
 - Find an application workflow: {doc}`data-workflows` or
-  {doc}`rendering-examples`, including catalog-backed MusicXML, BPMN, CityGML,
-  OpenDRIVE, and XRechnung families.
+  {doc}`rendering-examples`, with links to MusicXML, BPMN, CityGML, OpenDRIVE,
+  and XRechnung applications maintained by the catalog repository.
 - Work through an MCP client: {doc}`mcp`.
 
 Read {doc}`supported` for XSD coverage and {doc}`xml-security` before

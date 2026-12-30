@@ -318,16 +318,80 @@ explicit route choice or an explicit ordered chain. Without either choice
 the CLI lists the routes and reports an ambiguous selection instead of
 running one.
 
-A direct route has one transform step. A chained route applies transforms
-in order through named intermediate formats, and the run provenance records
-every intermediate format, the route ID, and the provider probes observed
-at execution. Fidelity outranks directness: routes rank first by declared
+A direct route has one transform step. A chained route applies the discovered
+atomic transforms
+in order through named intermediate formats. Each candidate carries
+`step_transports`, one transport per step, and the run provenance records the
+optional `formula_id`, every discovered `transform_id`, every intermediate
+format, and the per-step transports; routes carry no implementation ID, and a
+new atomic edge extends the candidates without any authored chain. Fidelity outranks directness: routes rank first by declared
 fidelity (`lossless` 4, `faithful` 3, `rendering` 2, `lossy` 1, with
 accepted-loss and cost preferences applied), so a shorter lossy route does
-not beat a longer faithful one merely for being direct. Blocked routes stay
-visible with structured remediation for unaccepted loss, excess cost or
-steps, missing ports or bindings, unavailable capabilities, or an invalid
-profile.
+not beat a longer faithful one merely for being direct.
+
+### Structural eligibility, readiness, and omissions
+
+Each `RouteCandidate` returned by `Pipeline.routes` carries an `eligibility` of
+`"eligible"` or `"ineligible"` and a `structural_remediation` that names each
+structural reason without running a provider probe. A route is `ineligible`
+when its declared structure cannot satisfy the formula or preferences in every
+environment — a missing guarantee, a transform that does not preserve a
+required property, an unconnected port, an unaccepted loss, excess cost or
+steps, an invalid profile. A formula's `guarantees` are existential (at least
+one edge must establish each fact) and its `preserves` are universal (every
+edge must declare each property); the same evaluator serves planning,
+preflight, and locking, so a preserving and a non-preserving route stay
+inspectable side by side. An eligible route's `status` is local readiness
+alone: `available` or `blocked` because a provider, executable, environment, or
+verified resource is present or absent here. Blocked candidates stay listed
+with structured remediation and never change structural eligibility.
+
+`RoutePreferences.max_routes` bounds the returned candidates; its default is
+`32` for interactive discovery, and `max_routes=None` returns every candidate
+the search budgets reach. Formula preflight and release selection use
+`max_routes=None`. A bounded result reports `omitted_available` and
+`omitted_blocked`. Presentation omission is output truncation after ranking,
+distinct from search exhaustion: truncation drops results beyond the result
+cap and reports the counts. The `max_steps` and `max_cost` budgets prune only a
+nonterminal prefix that already exceeds them, because extending it cannot
+restore eligibility; a completed candidate over `max_steps` or `max_cost`
+remains visible as an ineligible route whose `structural_remediation` names the
+exceeded limit. Only an exhausted expansion budget (`max_expansions`) raises
+`RoutePlanningError` (`route-search-limit`) rather than returning a partial
+success. Search never prunes a completed candidate by local readiness: an
+ineligible or locally blocked candidate remains visible for diagnostics, and no
+provider probe is needed to establish a structural deficit.
+
+### Transform resources and generic packaging
+
+A catalog transform declares the content resources it needs on its own record
+as `resources = { stylesheet = "resource/..." }` or
+`resources = { schema = "resource/..." }`, each naming a `ResourceRecord`, and
+planning and execution resolve and verify those transform resources through
+the caller's resource policy and pass them to the provider under the declared
+name. The provider reads `input.resources["stylesheet"]` or
+`input.resources["schema"]` from the verified mapping, and a missing, wrong, or
+conflicting resource fails closed. Content resources are never requirements:
+the selected closure — transform and formula resources, each schema's declared
+`closure`, extension dependencies, and selected package members — is what
+preflight, locks, and bundles use, and no `resource` or `data` requirement kind
+exists.
+
+Generic composition keeps vocabulary knowledge out of the core engines. A
+`resource-package` format holds archive or package members in the document's
+`ResourceBag`, and `pyxsd.formats.xhtml.compose_xhtml` composes an XHTML
+document into an XHTML package with a required keyword-only
+`stylesheet: PipelineResource`. A first non-alternate stylesheet link in the
+document that matches the supplied stylesheet is retained and its duplicates
+removed; when no link matches, a relative link to the supplied stylesheet is
+appended. Other linked resources and inline presentation stay in place, and
+`assets=` supplies additional package members. The catalog's default package
+stylesheet is an empty package-embedded asset record passed as that argument,
+never an omitted argument. A page that embeds its own presentation is
+therefore self-contained: a producer that emits it needs no family-specific
+packaging edge, and an unrelated document never receives another producer's
+styling. Any catalog family composes such pages through the same ordinary
+atomic edges to a package format and then to a renderer.
 
 ## Formats and schema languages
 
@@ -394,11 +458,17 @@ edge keyed by resolved URI and content digest, or maps to a matching catalog
 transform that names the same resource. See {doc}`providers` for capability
 probes and execution boundaries.
 
-Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to restrict planning
-to the formula's authored implementation chains. Add `implementation=`
-(`--implementation`) to consider only one chain. The planner reports
-available and blocked routes with setup details. The run rechecks eligibility
-in its execution environment before using the selected route.
+Pass `formula=` to `Pipeline.routes` (CLI: `--formula`) to plan under a
+catalog formula. The formula resolves to its ports, profile, bindings,
+resources, guarantees, and requirements and then constrains the same graph
+search: every direct and indirect candidate that satisfies the goal is
+returned, each with its discovered transform IDs and per-step transports, and
+ranking never hides one behind another. No implementation selector exists,
+because no catalog record authors a chain. The planner reports
+available and blocked routes with setup details. The run rechecks the selected
+route's requirements and resources in its execution environment before using
+it, never fetches a missing resource, and never falls back to another provider
+or route.
 
 ## CLI: inspect, route, compile, and run
 
@@ -421,6 +491,9 @@ pyxsd catalog lock verify example.lock --catalog catalog.toml --cache-root .cach
 pyxsd catalog lock update example.lock catalog:example/resource/invoice-xsd@1 --catalog catalog.toml --cache-root .cache
 pyxsd providers list --catalog catalog.toml
 pyxsd providers show catalog:example/provider/xslt@1 --catalog catalog.toml
+pyxsd operations describe --target catalog:example/schema/invoice@1 --catalog catalog.toml
+pyxsd operations call invoice.xml --target catalog:example/schema/invoice@1 --select '/invoice' --operation 'example:invoice@1#operation:direct:total' --catalog catalog.toml
+pyxsd validate invoice.xml --target catalog:example/schema/invoice@1 --catalog catalog.toml
 ```
 
 Exit codes are **exit 0** for success or help, **exit 1** for a completed
@@ -451,6 +524,14 @@ to authorize cross-origin redirect hops and remote dependencies during
 routes, run, and compile (inspect defaults to `inspect`; routes and run
 default to `off`). `--allow-document-catalogs` is honored only with
 `additive` or `document` hints. See {doc}`associations` for hint semantics.
+
+`pipeline routes`, `compile`, and `run` accept the shared extension policy
+flags (`--operations`, `--extension-validation`, `--collection`,
+`--include-operation`, `--include-rule`, `--exclude-rule`, and host-only
+`--trust-extension`). The policy contributes to route identity and checked
+gates when a catalog profile is selected; `--transform` chains reject policy
+options because they have no profile action to extend. Metadata commands and
+native validation policy are described in {doc}`catalog` and {doc}`cli`.
 
 ## Failure matrix
 

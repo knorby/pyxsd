@@ -70,5 +70,10 @@ repair it.
 ## No optional dependencies
 
 Diagnosis needs only core pyxsd. The `pyxsd[mcp]` server offers the same
-verdicts as tools (`pyxsd_validate_document`, `pyxsd_explain_issue`) with
-cursor-paginated issues, but the Python API here always works.
+grammar verdicts as tools (`pyxsd_validate_document`, `pyxsd_explain_issue`) with cursor-paginated issues, but the
+Python API here always works. When an MCP run selected catalog `target` or
+policy narrowing, rule findings (`phase: "extension"`) carry separate
+`base_valid`/`rules_valid`/`effective_valid` verdicts and appear in retained
+reports even when grammar is valid: `pyxsd_explain_issue` returns their retained `details`,
+`guidance`, `link`, and primary and related `locations` after workspace release,
+and `pyxsd_query_document` with `location` re-locates them on a fresh copy of the same bytes.

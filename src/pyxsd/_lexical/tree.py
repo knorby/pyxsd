@@ -618,15 +618,15 @@ def _merge_omitted_tail(parent: LexicalElement, tail: str | None) -> None:
 
 
 def _root_location(source: IssueLocation | None, element: ET.Element) -> IssueLocation | None:
-    if source is None or source.path:
-        return source
-    return replace(source, path=(PathStep(element.tag, 1),))
+    if source is None:
+        return None
+    return replace(source, path=source.path or (PathStep(element.tag, 1),), _owner=object())
 
 
 def _child_location(parent: IssueLocation | None, name: str, index: int) -> IssueLocation | None:
     if parent is None:
         return None
-    return IssueLocation(parent.source, (*parent.path, PathStep(name, index)))
+    return IssueLocation(parent.source, (*parent.path, PathStep(name, index)), _owner=parent._owner)
 
 
 def _effective_base(parent_base: str | None, element: ET.Element) -> str | None:

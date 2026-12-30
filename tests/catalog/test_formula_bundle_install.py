@@ -120,6 +120,7 @@ def formula_record(*, distribution_version=None):
         "package:demo_pkg:core.toml",
         sha256="0" * 64,
         manifest_revision="7",
+        manifest_id="demo/core",
         package=PackageLocator("demo_pkg"),
         distribution_version=distribution_version,
     )
@@ -160,9 +161,20 @@ def load_from(monkeypatch, raw, record=None):
 
 
 def bundle_manifest_text():
-    text = manifest_text().replace(
-        'kind = "resource"\nrequires = { resource = "resource/profile-xsd@1" }',
-        'kind = "bundle"\nrequires = { formula = "formula/bundle-formula@1" }',
+    text = (
+        manifest_text()
+        .replace(
+            'guarantees = ["keeps-values"]\n\n[formulas.bundle-formula.resources]',
+            'guarantees = ["keeps-values"]\nrequirements = ["requirement/bundle-data@1"]\n\n'
+            "[formulas.bundle-formula.resources]",
+        )
+        .replace(
+            "[formulas.bundle-formula.resources]",
+            '[requirements.bundle-data]\nrevision = "1"\nlayer = "data"\nkind = "bundle"\n'
+            'requires = { formula = "formula/bundle-formula@1" }\n'
+            'setup = { summary = "Import the bundle." }\n\n'
+            "[formulas.bundle-formula.resources]",
+        )
     )
     assert text != manifest_text()
     return text
@@ -424,14 +436,21 @@ def test_load_release_index_without_package_returns_none(monkeypatch):
         input="format/bar-xml@1",
         output="format/foo@1",
         provenance=ManifestProvenance(
-            "file:core.toml", sha256="0" * 64, manifest_revision="7", base_directory="."
+            "file:core.toml",
+            sha256="0" * 64,
+            manifest_revision="7",
+            manifest_id="demo/core",
+            base_directory=".",
         ),
     )
     assert load_release_index(local) is None
 
 
 def test_load_release_index_missing_resource_returns_none(monkeypatch):
-    tree = FakeTree("demo_pkg", children=[FakeTree("core.toml", b"catalog_version = 2\n")])
+    tree = FakeTree(
+        "demo_pkg",
+        children=[FakeTree("core.toml", b'catalog_version = 1\nmanifest_id = "demo/core"\n')],
+    )
     install_tree(monkeypatch, tree)
     assert load_release_index(formula_record()) is None
 
@@ -447,6 +466,7 @@ def test_load_release_index_missing_package_names_anchor():
             "package:pyxsd_missing_release_pkg:core.toml",
             sha256="0" * 64,
             manifest_revision="7",
+            manifest_id="demo/core",
             package=PackageLocator("pyxsd_missing_release_pkg"),
         ),
     )
@@ -527,7 +547,7 @@ def test_install_downloads_exact_asset_and_matches_direct_import(
         "catalog:demo/resource/shared-a@1",
         ZIP_ID,
     )
-    assert report.existing == ("catalog:demo/resource/shared-b@1",)
+    assert report.existing == ()
 
     direct_path = tmp_path / "direct.tar.zst"
     direct_path.write_bytes(bundle)
@@ -939,7 +959,7 @@ def test_cli_install_json_and_text(tmp_path, catalog, store, monkeypatch, capsys
         "catalog:demo/resource/shared-a@1",
         ZIP_ID,
     }
-    assert payload["existing"] == ["catalog:demo/resource/shared-b@1"]
+    assert payload["existing"] == []
     assert network_calls == [True]
     assert transport.requests == [RELEASE_URL]
     assert sorted(path.name for path in (cache / "objects" / "sha256").iterdir())
@@ -952,7 +972,7 @@ def test_cli_install_json_and_text(tmp_path, catalog, store, monkeypatch, capsys
     out = capsys.readouterr().out
     assert f"installed bundle: {FORMULA}" in out
     assert f"imported {ZIP_ID}" in out
-    assert "existing catalog:demo/resource/shared-b@1" in out
+    assert "existing " not in out
     assert transport.requests == [RELEASE_URL, RELEASE_URL]
 
     code = run_cli(
@@ -1058,7 +1078,7 @@ def test_catalog_check_suggests_install_without_calling_it(
     )
     monkeypatch.setattr(pipeline_cli._Context, "catalog", lambda self: pkg_catalog)
     code = run_cli(["catalog", "check", FORMULA, "--cache-root", str(tmp_path / "cache"), "--json"])
-    assert code == 0
+    assert code == 1
     payload = json.loads(capsys.readouterr().out)
     candidate = next(
         item

@@ -1,30 +1,46 @@
-"""Mixin extensions for generated classes.
+"""Register mixins for bound types, nodes and occurrence views."""
 
-Mixins fold into the classes pyxsd generates at build time; the
-per-compile :class:`Extensions` registry selects which mixins apply to
-which type declarations.
-"""
-
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import replace as _replace
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
+from pyxsd._extension_selection import (
+    ExtensionRegistration,
+    ExtensionSelector,
+    ExtensionSnapshot,
+    _diagnostic,
+    _element_name,
+    _element_path,
+    _pointer,
+    _winning_mixins,
+)
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import ExtensionPolicy, _id_component, _member_identifiers
+from pyxsd.extension_validation import _make_rule, _mixin_rules, _Rule
 from pyxsd.namespaces import clark, local_name, local_part, namespace_of
+from pyxsd.operations import ExtensionInventory, _inventory, _is_operation, _mro
 from pyxsd.schema_context import active_report
 from pyxsd.validation import IssueSeverity, ValidationIssue, report_or_log
 
-__all__ = ["Extensions", "run_validation_hooks"]
-
-#: A compiled selector: a predicate over a type ER, or a raw path string
-#: (an unresolved ``for_path`` entry, resolved by :meth:`_resolve_paths`).
-_Selector = Callable[[Any], bool] | str
+__all__ = [
+    "ExtensionRegistration",
+    "ExtensionSelector",
+    "ExtensionSnapshot",
+    "Extensions",
+    "run_validation_hooks",
+]
 
 #: The ER class names that are type declarations, inline or global.
 _TYPE_NAMES = ("SimpleType", "ComplexType")
 
-#: One registry entry: ``(selector, mixin, registration order)``.
-_Entry = tuple[_Selector, type, int]
+_PathCache = WeakKeyDictionary[Any, dict[str, Callable[[Any], bool]]]
+_KEYWORD_SELECTOR_ARGS = {
+    "for_element": ("fallback",),
+    "for_kind": ("derived_from",),
+    "for_node": ("path", "predicate"),
+}
+_VIEW_SELECTORS = ("for_occurrence", "for_pointer", "for_schema")
 
 
 def _local_spelling(name: str) -> str:
@@ -41,38 +57,252 @@ def _local_spelling(name: str) -> str:
 
 
 class Extensions:
-    """A per-compile registry of mixin selectors.
+    """Build an ordered selection of mixins.
 
     Each registration method may be used as a decorator
     (``@ext.for_type(...)``), which registers the decorated class and
     returns it, or called directly (``ext.for_type(name, mixin=Cls)``).
-    Every ``for_*`` selector compiles to a predicate over the type ER
-    immediately; ``for_path`` is stored raw for later resolution.
-
-    Registration order is precedence: a later registration outranks an
-    earlier one, so :meth:`mixins_for` lists the most recently
-    registered match first. Instances are standalone — no global
-    registry state.
+    A binding takes a :meth:`snapshot` before resolving any selectors.
+    Later matching registrations have higher precedence. Selectors are
+    optional by default; pass ``required=True`` to require a match at
+    declaration or occurrence resolution. Legacy XSD ``for_path`` always
+    requires a resolvable declaration.
     """
 
-    def __init__(self) -> None:
-        self._entries: list[_Entry] = []
-        self._counter = 0
-        #: Compiled path predicates by owning schema ER, then raw path:
-        #: each path is resolved against the composed declaration tree
-        #: once per *compile* (a registry may be reused across compiles,
-        #: and each compile's tree yields its own predicate holding that
-        #: tree's type ER by identity). Raw path entries stay raw in
-        #: ``_entries`` so the path is always available to re-resolve;
-        #: keys are held weakly, so a schema's resolutions die with the
-        #: schema.
-        self._resolved_paths: WeakKeyDictionary[Any, dict[str, Callable[[Any], bool]]] = (
-            WeakKeyDictionary()
+    def __init__(
+        self,
+        *,
+        collection: str = "python",
+        revision: str = "unversioned",
+        extension_policy: ExtensionPolicy | None = None,
+    ) -> None:
+        """Start a registry with stable provenance and an optional resolved policy.
+
+        A supplied policy applies when binding omits an override. An override
+        can narrow its permissions but cannot weaken required validation or
+        enable a capability the policy prohibits.
+        """
+        _id_component(collection)
+        _id_component(revision)
+        if extension_policy is not None and not isinstance(extension_policy, ExtensionPolicy):
+            raise TypeError("registry extension_policy must be an ExtensionPolicy or None")
+        self._extension_policy = extension_policy
+        self._origin = (collection, revision)
+        self._entries: list[ExtensionRegistration] = []
+        self._origins: list[tuple[str, str]] = []
+        self._document_rules: list[_Rule] = []
+        self._replacements: dict[str, Callable[..., object]] = {}
+        # This cache preserves legacy path lookup by declaration tree.
+        # Neither the keys nor the predicates keep a compiled schema alive.
+        self._resolved_paths: _PathCache = WeakKeyDictionary()
+
+    @property
+    def extension_policy(self) -> ExtensionPolicy | None:
+        """The resolved policy carried into binding, if one was supplied."""
+        return self._extension_policy
+
+    def _check_operation_includes(self, policy: ExtensionPolicy) -> None:
+        declared: dict[str, list[tuple[str, str, str]]] = {}
+        for operation in _inventory(tuple(self._entries)).operations:
+            collection, revision = self._origins[operation.registration]
+            key = f"{collection}@{revision}"
+            receiver = operation.selector.receiver
+            for alias in _member_identifiers("operation", operation.name, receiver, key):
+                declared.setdefault(alias, []).append((operation.name, key, receiver))
+        for requested in policy.operation_ids:
+            matches = declared.get(requested, ())
+            if not matches:
+                raise ValueError(f"unknown published operation {requested!r}")
+            if len(matches) != 1:
+                raise ValueError(
+                    f"ambiguous published operation {requested!r}; select one collection and receiver"
+                )
+            local, key, receiver = matches[0]
+            if not policy.allows_operation(local, collection=key, receiver=receiver, default=False):
+                raise ValueError(f"included operation {requested!r} cannot be excluded")
+
+    def include(
+        self,
+        other: "Extensions",
+        *,
+        only: Iterable[type] | None = None,
+        exclude: Iterable[type] = (),
+    ) -> None:
+        """Append a copy of *other*'s current registrations in their order.
+
+        Filters select classes by identity. Every class listed in ``only``
+        or ``exclude`` must be registered in *other*; no class can appear
+        in both filters. Invalid filters raise :exc:`ValueError` without
+        changing this builder. Filters affect mixin registrations, so
+        document-level rules are included regardless of the filters.
+        A replacement is copied only when its winning definition is included.
+        Conflicting document rules raise :exc:`ValueError` before any copy.
+        """
+        entries = tuple(other._entries)
+        available = {id(entry.mixin) for entry in entries}
+        included = available if only is None else {id(mixin) for mixin in only}
+        excluded = {id(mixin) for mixin in exclude}
+        if included - available:
+            raise ValueError("unknown mixin in only filter")
+        if excluded - available:
+            raise ValueError("unknown mixin in exclude filter")
+        if only is not None and included & excluded:
+            raise ValueError("a mixin cannot appear in both only and exclude filters")
+        selected = included - excluded
+        copied = [
+            (entry, origin)
+            for entry, origin in zip(entries, other._origins, strict=True)
+            if id(entry.mixin) in selected
+        ]
+        document_rules = self._document_rules.copy()
+        for rule in other._document_rules:
+            self._insert_document_rule(document_rules, rule)
+
+        replacements = other._replacements
+        if replacements:
+            surviving = [*other._document_rules]
+            for index, (entry, origin) in enumerate(copied):
+                surviving.extend(_mixin_rules(entry.mixin, origin, entry.selector, index))
+            self._replacements.update(
+                (rule.spec.qualified_id, rule.function)
+                for rule in surviving
+                if replacements.get(rule.spec.qualified_id) is rule.function
+            )
+        self._entries.extend(entry for entry, _ in copied)
+        self._origins.extend(origin for _, origin in copied)
+        self._document_rules = document_rules
+
+    def snapshot(self, binding: str) -> ExtensionSnapshot:
+        """Freeze these registrations for ``xsd``, ``rng``, ``xml``, ``json``,
+        ``toml`` or ``yaml``.
+
+        Both RELAX NG syntaxes use ``rng``. An unknown binding raises
+        :exc:`ValueError`; a selector unsupported by that binding raises
+        :class:`~pyxsd.PyXSDError`. Select a target-specific group before
+        snapshotting a library with variants for multiple bindings.
+        """
+        return ExtensionSnapshot(
+            binding, tuple(self._entries), _rules=self._rules(), _origins=tuple(self._origins)
         )
+
+    def describe(self) -> ExtensionInventory:
+        """Describe this builder's public members and published operations.
+
+        Inspection does not resolve predicates, bind a document, invoke
+        descriptors or call operations. Identical selectors use normal
+        mixin precedence; different selectors may still overlap on a
+        concrete binding. An unsupported annotation, signature or default
+        on a winning operation raises :exc:`TypeError`.
+        """
+        inventory = _inventory(tuple(self._entries))
+        rules = tuple(
+            _replace(rule.spec, selector=inventory.selectors[rule.registration])
+            if rule.registration is not None
+            else rule.spec
+            for rule in self._rules()
+        )
+        return _replace(
+            inventory,
+            rules=rules,
+            prerequisites=tuple(dict.fromkeys(rule.requires for rule in rules)),
+        )
+
+    def for_document(
+        self, function: Callable[..., object], *, replace: bool = False
+    ) -> Callable[..., object]:
+        """Register a decorated rule receiving the whole document.
+
+        Registering the same function again is harmless. Use ``replace=True``
+        to replace an existing definition with the same qualified ID.
+        """
+        rule = _make_rule(function, self._origin, None, None)
+        self._insert_document_rule(self._document_rules, rule, replace=replace)
+        return function
+
+    @staticmethod
+    def _insert_document_rule(entries: list[_Rule], rule: _Rule, *, replace: bool = False) -> None:
+        for index, prior in enumerate(entries):
+            if rule.spec.qualified_id == prior.spec.qualified_id:
+                if rule.function is not prior.function and not replace:
+                    raise ValueError(f"duplicate validation rule {rule.spec.qualified_id}")
+                entries[index] = rule
+                return
+        entries.append(rule)
+
+    def replace_rule(self, function: Callable[..., object]) -> None:
+        """Prefer a registered definition for its qualified ID.
+
+        Other definitions for that ID become inactive, including where the
+        replacement's selector does not match. The replacement must be
+        registered in this collection before the next snapshot.
+        """
+        rule = _make_rule(function, self._origin, None, None)
+        self._replacements[rule.spec.qualified_id] = function
+
+    def _rules(self) -> tuple[_Rule, ...]:
+        by_id: dict[str, Callable[..., object]] = {}
+        rules = [
+            rule
+            for index, (entry, origin) in enumerate(zip(self._entries, self._origins, strict=True))
+            for rule in _mixin_rules(entry.mixin, origin, entry.selector, index)
+        ]
+        rules.extend(self._document_rules)
+        selected = []
+        for rule in rules:
+            key = rule.spec.qualified_id
+            if self._replacements.get(key, rule.function) is not rule.function:
+                continue
+            if by_id.setdefault(key, rule.function) is not rule.function:
+                raise ValueError(f"duplicate validation rule {key}")
+            selected.append(rule)
+        if missing := self._replacements.keys() - by_id.keys():
+            raise ValueError(f"unregistered replacement rule {min(missing)}")
+        return tuple(selected)
+
+    def register_operation(
+        self, selector: ExtensionSelector, function: Callable[..., object]
+    ) -> None:
+        """Register a decorated free function for an existing selector shape.
+
+        Pass an :class:`~pyxsd.ExtensionSelector` as exposed by :meth:`snapshot`.
+        The function's first argument receives the selected binding object.
+        The function keeps its local name and follows normal registration
+        precedence. Its contract is checked when published by :meth:`describe`.
+
+        :raises TypeError: If the selector arguments are invalid or the function
+            lacks :func:`~pyxsd.operation`.
+        :raises ValueError: If the selector kind or receiver is unknown or
+            incompatible, or the function name is private.
+        """
+        if not _is_operation(function):
+            raise TypeError("register_operation requires an @operation-decorated function")
+        name = function.__name__
+        if not name.isidentifier() or name.startswith("_"):
+            raise ValueError("register_operation requires a public function name")
+        if not isinstance(selector, ExtensionSelector):
+            raise TypeError("register_operation selector must be an ExtensionSelector")
+        try:
+            _ = selector.bindings
+        except KeyError as exc:
+            raise ValueError(f"unknown operation selector {selector.kind!r}") from exc
+        receiver = "view" if selector.kind in _VIEW_SELECTORS else "direct"
+        if selector.receiver != receiver:
+            raise ValueError(f"invalid receiver for operation selector {selector.kind!r}")
+
+        # Register the original function as a normal layout-neutral mixin
+        # method. This keeps snapshots, matching and later overrides on the
+        # original binding path, with no competing method registry.
+        mixin = type(f"_{name}_operation", (), {"__slots__": (), name: function})
+        arguments = selector.arguments
+        keywords = _KEYWORD_SELECTOR_ARGS.get(selector.kind, ())
+        start = len(arguments) - len(keywords)
+        kwargs = dict(zip(keywords, arguments[start:], strict=True))
+        register = getattr(Extensions, selector.kind)
+        register(self, *arguments[:start], **kwargs, mixin=mixin, required=selector.required)
 
     # -- registration -------------------------------------------------
 
-    def for_type(self, name: str, mixin: type | None = None) -> Any:
+    def for_type(self, name: str, mixin: type | None = None, *, required: bool = False) -> Any:
         """Registers *mixin* for a type by name.
 
         *name* is a plain local name (``"Code"``) or a Clark name
@@ -83,9 +313,11 @@ class Extensions:
         def matches(er: Any) -> bool:
             return er.name == name or getattr(er, "expandedName", None) == name
 
-        return self._register(matches, mixin)
+        return self._register("for_type", (name,), mixin, required, matcher=matches)
 
-    def for_namespace(self, uri: str | None, mixin: type | None = None) -> Any:
+    def for_namespace(
+        self, uri: str | None, mixin: type | None = None, *, required: bool = False
+    ) -> Any:
         """Registers *mixin* for every type declared in namespace *uri*.
 
         An empty or ``None`` *uri* selects declarations that have no
@@ -101,7 +333,7 @@ class Extensions:
             # prefix of another).
             return name is not None and expanded == clark(uri, name)
 
-        return self._register(matches, mixin)
+        return self._register("for_namespace", (uri,), mixin, required, matcher=matches)
 
     def for_kind(
         self,
@@ -109,6 +341,7 @@ class Extensions:
         *,
         derived_from: str | None = None,
         mixin: type | None = None,
+        required: bool = False,
     ) -> Any:
         """Registers *mixin* for types of *kind* (``simpleType`` or
         ``complexType``).
@@ -126,9 +359,9 @@ class Extensions:
             wanted = _local_spelling(derived_from)
             return any(_local_spelling(str(super)) == wanted for super in supers)
 
-        return self._register(matches, mixin)
+        return self._register("for_kind", (kind, derived_from), mixin, required, matcher=matches)
 
-    def for_path(self, path: str, mixin: type | None = None) -> Any:
+    def for_path(self, path: str, mixin: type | None = None, *, required: bool = False) -> Any:
         """Registers *mixin* for the type of the element at an instance *path*.
 
         *path* names element declarations from the document root down
@@ -144,122 +377,131 @@ class Extensions:
         extension-typed element is not followed, so a segment naming a
         base-declared child dangles loudly too.
         """
-        return self._register(path, mixin)
+        return self._register("for_path", (path,), mixin, required, matcher=path)
 
-    def where(self, predicate: Callable[[Any], bool], mixin: type | None = None) -> Any:
+    def where(
+        self, predicate: Callable[[Any], bool], mixin: type | None = None, *, required: bool = False
+    ) -> Any:
         """Registers *mixin* for every type ER satisfying *predicate*."""
-        return self._register(predicate, mixin)
+        if not callable(predicate):
+            raise TypeError("xsd register extension where: predicate must be callable")
+        return self._register("where", (predicate,), mixin, required, matcher=predicate)
 
-    # -- lookup ---------------------------------------------------------
+    def for_element(
+        self,
+        name: str,
+        *,
+        fallback: str | None = None,
+        mixin: type | None = None,
+        required: bool = False,
+    ) -> Any:
+        """Register for an exact expanded element name in RELAX NG or lexical XML.
 
-    def mixins_for(self, er: Any, schema: Any = None) -> tuple[type, ...]:
-        """The mixins matching the type ER *er*, in precedence order.
-
-        The first element is the highest-precedence (most recently
-        registered) match; a mixin registered by several matching
-        selectors appears once, at its highest-precedence position.
-
-        Raw path entries resolve against the owning *schema* ER's
-        composed declaration tree — class building happens after schema
-        composition, so the tree is complete then — once per compile
-        (the resolutions are cached per schema, and a registry reused
-        across compiles resolves the same path again against each new
-        tree). Without *schema* (an ER-tree-only caller) path entries
-        stay skipped and silent.
+        Use a Clark name for a namespaced element, or a local name for
+        an element without a namespace. With ``fallback="view"``, RELAX NG
+        may use an occurrence view for matches without a unique route.
         """
-        resolved = None
-        if schema is not None and any(
-            isinstance(selector, str) for selector, _, _ in self._entries
+        _element_name(name)
+        if fallback not in (None, "view"):
+            raise ValueError(
+                "rng/xml register extension for_element: fallback must be 'view' or None"
+            )
+        return self._register("for_element", (name, fallback), mixin, required)
+
+    def for_route(self, route_id: str, *, mixin: type | None = None, required: bool = False) -> Any:
+        """Register for one stable RELAX NG projection route.
+
+        The route ID is an opaque nonempty string without whitespace,
+        resolved by the owning projection.
+        """
+        if not isinstance(route_id, str) or not route_id or any(c.isspace() for c in route_id):
+            raise ValueError("rng register extension for_route: expected a nonempty route ID token")
+        return self._register("for_route", (route_id,), mixin, required)
+
+    def for_node(
+        self,
+        *,
+        path: str | None = None,
+        predicate: Callable[[Any], bool] | None = None,
+        mixin: type | None = None,
+        required: bool = False,
+    ) -> Any:
+        """Register for lexical XML nodes by *path* or *predicate*.
+
+        Supply exactly one selector. A predicate receives the unmodified
+        lexical node. A path is absolute, uses Clark names, and accepts
+        one-based indices among siblings of the same name.
+        """
+        if path is not None and predicate is None:
+            _element_path(path, "xml", "for_node")
+        elif path is not None or not callable(predicate):
+            raise TypeError(
+                "xml register extension for_node: supply a path or a callable predicate"
+            )
+        return self._register("for_node", (path, predicate), mixin, required)
+
+    def for_occurrence(
+        self, path: str, *, mixin: type | None = None, required: bool = False
+    ) -> Any:
+        """Register for XML occurrence views at an absolute element *path*.
+
+        Paths use Clark names and optional one-based same-name indices.
+        The selector applies to elements in the document, not declarations
+        or their generated type classes.
+        """
+        _element_path(path, "xsd/rng/xml", "for_occurrence")
+        return self._register("for_occurrence", (path,), mixin, required, receiver="view")
+
+    def for_pointer(
+        self, pointer: str, *, mixin: type | None = None, required: bool = False
+    ) -> Any:
+        """Register for JSON, TOML or YAML views at an exact RFC 6901 pointer.
+
+        The empty pointer selects the document root.
+        """
+        _pointer(pointer, "json/toml/yaml", "for_pointer")
+        return self._register("for_pointer", (pointer,), mixin, required, receiver="view")
+
+    def for_schema(
+        self,
+        resource: str | None,
+        schema_pointer: str,
+        *,
+        mixin: type | None = None,
+        required: bool = False,
+    ) -> Any:
+        """Register for JSON views with a proven application of a schema.
+
+        Use the fragment-free resource identifier (``None`` for the anonymous
+        root) and an RFC 6901 pointer relative to that resource's root.
+        """
+        if resource is not None and (
+            not isinstance(resource, str)
+            or not resource
+            or "#" in resource
+            or any(c.isspace() for c in resource)
         ):
-            resolved = self._resolve_paths(schema)
-        matched: list[tuple[int, type]] = []
-        for selector, mixin, order in self._entries:
-            if isinstance(selector, str):
-                # No owning schema to resolve against: the path entry
-                # is skipped and silent (an ER-tree-only caller).
-                if resolved is None:
-                    continue
-                predicate = resolved[selector]
-            else:
-                predicate = selector
-            if not predicate(er):
-                continue
-            matched.append((order, mixin))
-        matched.sort(key=lambda entry: entry[0], reverse=True)
-        seen: list[type] = []
-        for _, mixin in matched:
-            if not any(mixin is kept for kept in seen):
-                seen.append(mixin)
-        return tuple(seen)
-
-    # -- internals ------------------------------------------------------
-
-    def _resolve_paths(self, schema: Any) -> dict[str, Callable[[Any], bool]]:
-        """Resolves every raw path entry against *schema*'s composed tree.
-
-        Each path compiles once per schema to a predicate holding the
-        final segment's type ER by identity; the resolutions are cached
-        under *schema* (weakly, so they die with the schema) and paths
-        compile in registration order, so a failing path is reported
-        deterministically. Because the cache is per schema, a registry
-        reused for a second ``Schema.compile`` resolves each path again
-        against the new declaration tree instead of answering with a
-        stale predicate from the previous one.
-        """
-        per_schema = self._resolved_paths.setdefault(schema, {})
-        for selector, _, _ in self._entries:
-            if isinstance(selector, str) and selector not in per_schema:
-                per_schema[selector] = self._compile_path(selector, schema)
-        return per_schema
-
-    def _compile_path(self, path: str, schema: Any) -> Callable[[Any], bool]:
-        """Resolves *path* to a predicate over the final segment's type ER.
-
-        The root segment matches a global element declaration of the
-        composed schema; each next segment matches a child element
-        declaration inside the current element's type ER. The final
-        segment's element contributes the selected type ER. Any
-        unresolved segment is a programming error in the registry's
-        user: loud, naming the path.
-        """
-        segments = [segment for segment in path.split("/") if segment]
-        if not segments:
-            raise PyXSDError(f"extension path {path!r} names no element declarations")
-        element = self._match(segments[0], list(getattr(schema, "elements", None) or ()), path)
-        for segment in segments[1:]:
-            children = self._child_elements(self._declaration_type_er(element))
-            element = self._match(segment, children, path)
-        type_er = self._declaration_type_er(element)
-        if type_er is None:
-            raise PyXSDError(
-                f"extension path {path!r} reaches a declaration of no schema-declared type "
-                "(anyType or anySimpleType); no type ER can carry the mixin"
+            raise ValueError(
+                "json register extension for_schema: invalid schema resource identifier"
             )
-        selected = type_er
-        return lambda er: er is selected
-
-    @staticmethod
-    def _match(segment: str, candidates: list, path: str) -> Any:
-        """The one element declaration named *segment*, or a loud failure."""
-        matches = [er for er in candidates if er is not None and er.name == segment]
-        if len(matches) == 1:
-            return matches[0]
-        if not matches:
-            raise PyXSDError(
-                f"extension path {path!r} has no element declaration named '{segment}'"
-            )
-        raise PyXSDError(
-            f"extension path {path!r} is ambiguous: '{segment}' matches several "
-            "element declarations in the same content model"
+        _pointer(schema_pointer, "json", "for_schema")
+        return self._register(
+            "for_schema", (resource, schema_pointer), mixin, required, receiver="view"
         )
 
-    @staticmethod
-    def _child_elements(type_er: Any) -> list:
-        """The element declarations inside *type_er*'s content model."""
-        getter = getattr(type_er, "getElements", None)
-        if not callable(getter):
-            return []
-        return list(getter() or ())
+    # -- XSD lookup -----------------------------------------------------
+
+    def mixins_for(self, er: Any, schema: Any = None) -> tuple[type, ...]:
+        """Return the XSD mixins matching type ER *er* in precedence order.
+
+        A mixin appears only once, at its highest matching priority. The
+        optional owning schema ER resolves declaration paths; without it,
+        paths are skipped. Required-match checks are the compiler's job.
+        """
+        return self._for_xsd().mixins_for(er, schema)
+
+    def _for_xsd(self) -> "_XsdSelection":
+        return _XsdSelection(self.snapshot("xsd"), self._resolved_paths)
 
     @staticmethod
     def _declaration_type_er(element: Any) -> Any:
@@ -292,21 +534,213 @@ class Extensions:
             found = table.getFromName(local_part(reference), kind="type", warn=False)
         return found
 
-    def _register(self, selector: _Selector, mixin: type | None) -> Any:
-        """Appends one entry; without *mixin*, returns a decorator."""
+    def _register(
+        self,
+        kind: str,
+        arguments: tuple[object, ...],
+        mixin: type | None,
+        required: bool,
+        *,
+        matcher: Callable[[Any], bool] | str | None = None,
+        receiver: str = "direct",
+    ) -> Any:
+        selector = ExtensionSelector(kind, arguments, required, receiver)
+        if not isinstance(required, bool):
+            raise TypeError(
+                _diagnostic(
+                    "/".join(selector.bindings), "register", kind, "required must be a boolean"
+                )
+            )
+
+        def register(cls: type) -> type:
+            if not isinstance(cls, type):
+                raise TypeError(
+                    _diagnostic(
+                        "/".join(selector.bindings), "register", kind, "mixin must be a class"
+                    )
+                )
+            if kind == "for_occurrence":
+                from pyxsd.extension_views import _check_xml_view_mixin
+
+                _check_xml_view_mixin(cls, "/".join(selector.bindings), selector._label())
+            self._entries.append(ExtensionRegistration(matcher, cls, selector))
+            self._origins.append(self._origin)
+            return cls
+
         if mixin is None:
-
-            def decorator(cls: type) -> type:
-                self._append(selector, cls)
-                return cls
-
-            return decorator
-        self._append(selector, mixin)
+            return register
+        register(mixin)
         return None
 
-    def _append(self, selector: _Selector, mixin: type) -> None:
-        self._counter += 1
-        self._entries.append((selector, mixin, self._counter))
+
+class _XsdSelection:
+    """Resolve one frozen selection against an owning XSD declaration tree."""
+
+    def __init__(self, snapshot: ExtensionSnapshot, path_cache: _PathCache) -> None:
+        from pyxsd.extension_views import _XmlViewSelection
+
+        self.snapshot = snapshot
+        self._declaration_indices = tuple(
+            index
+            for index, entry in enumerate(snapshot.registrations)
+            if entry.selector.receiver == "direct"
+        )
+        self._declarations = tuple(
+            snapshot.registrations[index] for index in self._declaration_indices
+        )
+        self._building_matches: dict[int, tuple[int, ...]] = {}
+        self._class_matches: dict[int, tuple[int, ...]] = {}
+        self.xml_views = _XmlViewSelection(snapshot, self._direct_matches)
+        self._path_entries = tuple(
+            (path, entry.selector)
+            for entry in self._declarations
+            if isinstance(path := entry.matcher, str)
+        )
+        self._path_cache = path_cache
+        self._schema: Any = None
+
+    def _resolve_paths(self, schema: Any) -> dict[str, Callable[[Any], bool]]:
+        if schema is None or not self._path_entries:
+            return {}
+        resolved = self._path_cache.setdefault(schema, {})
+        for path, selector in self._path_entries:
+            if path not in resolved:
+                try:
+                    resolved[path] = self._compile_path(path, schema)
+                except PyXSDError as exc:
+                    raise PyXSDError(
+                        _diagnostic("xsd", "compile", selector._label(), str(exc))
+                    ) from exc
+        return resolved
+
+    @staticmethod
+    def _matches(
+        entry: ExtensionRegistration, er: Any, paths: dict[str, Callable[[Any], bool]]
+    ) -> bool:
+        matcher = entry.matcher
+        if isinstance(matcher, str):
+            matcher = paths.get(matcher)
+        return matcher is not None and matcher(er)
+
+    def mixins_for(self, er: Any, schema: Any) -> tuple[type, ...]:
+        paths = self._resolve_paths(schema)
+        # Evaluate legacy predicates in registration order, then apply precedence.
+        matches = tuple(
+            index
+            for index, entry in zip(self._declaration_indices, self._declarations, strict=True)
+            if self._matches(entry, er, paths)
+        )
+        self._building_matches.setdefault(id(er), matches)
+        entries = self.snapshot.registrations
+        return _winning_mixins(entries[index] for index in reversed(matches))
+
+    def class_created(self, er: Any, cls: type) -> None:
+        # Keep the selection made during construction. Inspection must not
+        # re-run a declaration predicate or infer a match from a shared mixin.
+        self._class_matches[id(cls)] = self._building_matches.pop(id(er))
+
+    def _direct_matches(self, cls: type) -> tuple[int, ...]:
+        return tuple(
+            sorted(
+                {index for owner in _mro(cls) for index in self._class_matches.get(id(owner), ())}
+            )
+        )
+
+    def prepare(self, schema: Any) -> None:
+        self._schema = schema
+        required = tuple(entry for entry in self._declarations if entry.selector.required)
+        for entry in self._unmatched(required):
+            raise PyXSDError(
+                _diagnostic(
+                    "xsd", "compile", entry.selector._label(), "no required declaration matched"
+                )
+            )
+
+    def unmatched(self) -> tuple[ExtensionRegistration, ...]:
+        optional = tuple(entry for entry in self._declarations if not entry.selector.required)
+        return self._unmatched(optional)
+
+    def _unmatched(
+        self, entries: tuple[ExtensionRegistration, ...]
+    ) -> tuple[ExtensionRegistration, ...]:
+        if not entries:
+            return ()
+        schema = self._schema
+        # Include lazy alternative declarations without requesting their classes.
+        types = [schema]
+        types.extend(
+            er
+            for declarations in schema.components.values()
+            for er in declarations
+            if type(er).__name__ in _TYPE_NAMES
+        )
+        paths = self._resolve_paths(schema)
+        return tuple(
+            entry for entry in entries if not any(self._matches(entry, er, paths) for er in types)
+        )
+
+    def class_error(self, er: Any, bases: tuple[type, ...], failure: TypeError) -> str | None:
+        direct = {id(base) for base in bases}
+        paths = self._resolve_paths(er.getSchema()) if self._path_entries else {}
+        selectors = [
+            entry.selector._label()
+            for entry in self._declarations
+            if id(entry.mixin) in direct and self._matches(entry, er, paths)
+        ]
+        if not selectors:
+            return None
+        phase = "load" if getattr(er.getSchema(), "compiledSchema", None) is not None else "compile"
+        reason = " ".join(str(failure).split())
+        return _diagnostic("xsd", phase, ", ".join(selectors), f"type {er.name!r}: {reason}")
+
+    def _compile_path(self, path: str, schema: Any) -> Callable[[Any], bool]:
+        """Resolves *path* to a predicate over the final segment's type ER.
+
+        The root segment matches a global element declaration of the
+        composed schema; each next segment matches a child element
+        declaration inside the current element's type ER. The final
+        segment's element contributes the selected type ER. Any
+        unresolved segment is a programming error in the registry's
+        user: loud, naming the path.
+        """
+        segments = [segment for segment in path.split("/") if segment]
+        if not segments:
+            raise PyXSDError(f"extension path {path!r} names no element declarations")
+        element = self._match(segments[0], list(getattr(schema, "elements", None) or ()), path)
+        for segment in segments[1:]:
+            children = self._child_elements(Extensions._declaration_type_er(element))
+            element = self._match(segment, children, path)
+        type_er = Extensions._declaration_type_er(element)
+        if type_er is None:
+            raise PyXSDError(
+                f"extension path {path!r} reaches a declaration of no schema-declared type "
+                "(anyType or anySimpleType); no type ER can carry the mixin"
+            )
+        selected = ref(type_er)
+        return lambda er: er is selected()
+
+    @staticmethod
+    def _match(segment: str, candidates: list, path: str) -> Any:
+        """The one element declaration named *segment*, or a loud failure."""
+        matches = [er for er in candidates if er is not None and er.name == segment]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            raise PyXSDError(
+                f"extension path {path!r} has no element declaration named '{segment}'"
+            )
+        raise PyXSDError(
+            f"extension path {path!r} is ambiguous: '{segment}' matches several "
+            "element declarations in the same content model"
+        )
+
+    @staticmethod
+    def _child_elements(type_er: Any) -> list:
+        """The element declarations inside *type_er*'s content model."""
+        getter = getattr(type_er, "getElements", None)
+        if not callable(getter):
+            return []
+        return list(getter() or ())
 
 
 #: The convention method a mixin may define: ``__pyxsd_validate__(self)``

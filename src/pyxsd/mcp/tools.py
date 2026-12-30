@@ -4,7 +4,7 @@ import base64
 import importlib.util
 import json
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from mcp import types
 from pydantic import ConfigDict, Field, JsonValue, SkipValidation, ValidationError
@@ -26,6 +26,7 @@ from .contracts import (
     InspectSchemaRequest,
     ListArtifactsRequest,
     ManageWorkspaceRequest,
+    OccurrenceLocation,
     Page,
     PageResult,
     PutFilesRequest,
@@ -37,9 +38,11 @@ from .contracts import (
     ToolEnvelope,
     ValidateDocumentRequest,
     ValidateDocumentsRequest,
+    WireModel,
 )
 from .errors import ToolError
 from .output_store import OutputRef
+from .pipeline_contracts import CatalogOverrides, CatalogRefId
 from .previews import PreviewTransformRequest
 from .responses import render_result
 from .safe_io import validate_paths
@@ -168,6 +171,8 @@ def _schematron_registered(settings: Settings) -> bool:
 
 
 def capability_data(services: "Services") -> dict[str, JsonValue]:
+    from pyxsd.operations_cli import _policy_dict
+
     settings = services.settings
     return {
         "version": __version__,
@@ -197,7 +202,61 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
             "execution_role": "clean",
             "python_extensions": False,
         },
+        "extensions": {
+            "tools": ["pyxsd_describe_operations", "pyxsd_call_operation"],
+            "policy": cast(JsonValue, _policy_dict(settings.extension_policy())),
+            "execution_backend": settings.execution_backend,
+            "calls_available": settings.execution_backend == "trusted-local",
+            "grants": cast(JsonValue, sorted(settings.extension_grants)),
+            "validation": {
+                "tools": ["pyxsd_validate_document", "pyxsd_validate_documents"],
+                "catalog_target": True,
+                "native_targets": True,
+                "narrowing_fields": [
+                    "operations",
+                    "extension_validation",
+                    "collections",
+                    "operation_ids",
+                    "rule_ids",
+                    "exclude",
+                ],
+                "requires_trusted_local": True,
+                "available": settings.execution_backend == "trusted-local",
+                "outcomes": [
+                    "disabled",
+                    "unavailable",
+                    "incomplete",
+                    "no-matches",
+                    "no-violations",
+                    "warnings",
+                    "violations",
+                ],
+                "explain_tool": "pyxsd_explain_issue",
+                "query_tool": "pyxsd_query_document",
+                "schematron_inside": False,
+            },
+            "discovery": {
+                "describe_operations": "pyxsd_describe_operations",
+                "call_operation": "pyxsd_call_operation",
+                "capabilities": "pyxsd://capabilities",
+            },
+        },
     }
+
+
+def _with_discovery(envelope: ToolEnvelope) -> ToolEnvelope:
+    data = cast(dict[str, JsonValue], envelope.data)
+    return envelope.model_copy(
+        update={
+            "data": {
+                **data,
+                "discovery": {
+                    "describe_operations": "pyxsd_describe_operations",
+                    "call_operation": "pyxsd_call_operation",
+                },
+            }
+        }
+    )
 
 
 def _artifact(reference: OutputRef) -> ArtifactRef:
@@ -360,7 +419,11 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                 depth=depth,
                 page=page,
             )
-            return await _invoke(services, lambda: services.exploration.inspect_schema(request))
+
+            async def operation() -> ToolEnvelope:
+                return _with_discovery(await services.exploration.inspect_schema(request))
+
+            return await _invoke(services, operation)
 
         async def find_schema_components(
             workspace_id: str,
@@ -393,46 +456,108 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
                 depth=depth,
                 page=page,
             )
-            return await _invoke(
-                services, lambda: services.exploration.find_schema_components(request)
-            )
+
+            async def operation() -> ToolEnvelope:
+                return _with_discovery(await services.exploration.find_schema_components(request))
+
+            return await _invoke(services, operation)
 
         async def validate_document(
             workspace_id: str,
             document: FileRef,
             schema_ref: SchemaRef | None = None,
             page: Page = _PAGE,
+            target: CatalogRefId | None = None,
+            catalog_manifests: tuple[FileRef, ...] = (),
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
-            """Validate one XML document, returning paged issue details.
+            """Validate one XML document or catalog-target native document.
 
-            A well-formed but schema-invalid document is a successful call with
-            data.valid == false; malformed XML faults with invalid_xml, missing
-            files fault with not_found, and a schema with unresolved
-            include/import dependencies faults with schema_incomplete. Omit
-            schema_ref to use the document's schema-location hints. Aggregate
-            counts come back inline; page issue details with page.next_cursor.
+            Plain calls (schema_ref or hints, no target/narrowing) keep the clean
+            worker path: grammar-invalid documents set data.valid false, and valid
+            documents return report: null with no report artifact. Passing a catalog
+            target (schema or native format/JSON Schema record) or narrowing fields
+            selects an authorized extended run: base grammar verdict, rule verdict
+            and effective verdict stay separate in data.extension (base_valid,
+            rules_valid, effective_valid, status, outcome, counts, reason).
+            Nonempty rule findings are paged and retained in a kind='report'
+            artifact (data.extension.report) even when base_valid is true, usable
+            with pyxsd_explain_issue after workspace release. Active rule checks
+            require --execution-backend trusted-local and launch grants; widening
+            policy fields fault with invalid_argument. ISO Schematron runs only in
+            pyxsd_schematron_validate / pyxsd_schematron_validate_documents, never
+            inside this tool.
             """
-            request = ValidateDocumentRequest(
-                workspace_id=workspace_id, document=document, schema_ref=schema_ref, page=page
-            )
-            return await _invoke(services, lambda: services.exploration.validate_document(request))
+
+            async def operation() -> ToolEnvelope:
+                request = _operation_request(
+                    ValidateDocumentRequest,
+                    workspace_id=workspace_id,
+                    document=document,
+                    schema_ref=schema_ref,
+                    page=page,
+                    target=target,
+                    catalog_manifests=catalog_manifests,
+                    operations=operations,
+                    extension_validation=extension_validation,
+                    collections=collections,
+                    operation_ids=operation_ids,
+                    rule_ids=rule_ids,
+                    exclude=exclude,
+                )
+                return await services.exploration.validate_document(request)
+
+            return await _invoke(services, operation)
 
         async def validate_documents(
-            workspace_id: str, documents: tuple[BatchValidationItem, ...]
+            workspace_id: str,
+            documents: tuple[BatchValidationItem, ...],
+            target: CatalogRefId | None = None,
+            catalog_manifests: tuple[FileRef, ...] = (),
+            operations: Literal["off", "auto", "selected"] | None = None,
+            extension_validation: Literal["off", "report", "enforce"] | None = None,
+            collections: Literal["defaults"] | tuple[str, ...] | None = None,
+            operation_ids: tuple[str, ...] | None = None,
+            rule_ids: tuple[str, ...] | None = None,
+            exclude: tuple[str, ...] | None = None,
         ) -> types.CallToolResult:
-            """Validate many XML documents in one call, each against its own schema.
+            """Validate many documents in one captured batch.
 
-            Pass one or more items; every item may carry its own optional schema_ref
-            (omitted falls back to document schema-location hints). The whole batch
-            uses one input capture and one worker request. Results keep request
-            order, including repeated documents. Each result is independent: a valid
-            document reports counts, an invalid document retains a report artifact
-            usable with pyxsd_explain_issue, and a per-document failure (missing
-            file, malformed XML, broken schema) returns a typed fault without
-            affecting other items. Capped by the corpus_max_files budget.
+            Without target or narrowing fields, behavior matches clean XML batch
+            validation: valid documents report counts, invalid documents retain a
+            report artifact, and item faults do not affect other items. An item
+            ``target`` or batch ``target``/narrowing fields selects extended
+            validation: each member adds base_valid, rules_valid, effective_valid,
+            per-member rule ``counts`` and stage statuses under ``extension``, and
+            a ``detail_ref`` route to a retained full findings report usable with
+            pyxsd_explain_issue. Plain clean successes still write no report
+            artifact. Active rules run in trusted-local execution with launch
+            grants. Schematron batch validation stays in
+            pyxsd_schematron_validate_documents.
             """
-            request = ValidateDocumentsRequest(workspace_id=workspace_id, documents=documents)
-            return await _invoke(services, lambda: services.exploration.validate_documents(request))
+
+            async def operation() -> ToolEnvelope:
+                request = _operation_request(
+                    ValidateDocumentsRequest,
+                    workspace_id=workspace_id,
+                    documents=documents,
+                    target=target,
+                    catalog_manifests=catalog_manifests,
+                    operations=operations,
+                    extension_validation=extension_validation,
+                    collections=collections,
+                    operation_ids=operation_ids,
+                    rule_ids=rule_ids,
+                    exclude=exclude,
+                )
+                return await services.exploration.validate_documents(request)
+
+            return await _invoke(services, operation)
 
         async def schematron_validate(
             workspace_id: str,
@@ -582,45 +707,63 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
             document: FileRef,
             schema_ref: SchemaRef,
             xpath: Annotated[
-                str,
+                str | None,
                 Field(description="XPath 1.0 expression; prefixes must be bound in namespaces."),
-            ],
+            ] = None,
             namespaces: dict[str, str] | None = None,
             result: Literal["summary", "subtree"] = "summary",
             page: Page = _PAGE,
+            location: Annotated[
+                OccurrenceLocation | None,
+                Field(description="Exact occurrence address from a retained issue location."),
+            ] = None,
         ) -> types.CallToolResult:
-            """Run XPath over a document's schema-bound projection.
+            """Run XPath over a document's schema-bound projection or by location.
 
-            Repeated nodes are identified by same-name sibling indexes in
-            location.path, with exact line/column locations. result "subtree"
-            returns that occurrence's exact original source bytes: base64 data
-            with its byte span and byte_length, not a serialized or regenerated
-            XML document, so prefixes, attribute layout, comments, and CDATA stay
-            as written. The element's trailing tail text is excluded, and an
-            occurrence whose source cannot be addressed reports a
-            source_unavailable fault instead of regenerated XML. Requires a
-            complete schema closure.
+            Supply exactly one of xpath or location. XPath runs over the bound
+            projection with same-name sibling indexes in location.path; result
+            "subtree" returns that occurrence's exact original source bytes:
+            base64 data with its byte span and byte_length, not a serialized or
+            regenerated XML document, so prefixes, attribute layout, comments,
+            and CDATA stay as written. location
+            takes a retained issue's location address (path of {name, index}
+            steps, optional attribute and source) and resolves that exact
+            occurrence without XPath string construction: a match returns its
+            node summary (plus attribute value for attribute locations), and
+            location_status distinguishes bound/attribute from missing.
+            Requires a complete schema closure.
             """
-            request = QueryDocumentRequest(
-                workspace_id=workspace_id,
-                document=document,
-                schema_ref=schema_ref,
-                xpath=xpath,
-                namespaces=namespaces or {},
-                result=result,
-                page=page,
-            )
-            return await _invoke(services, lambda: services.exploration.query_document(request))
+
+            async def operation() -> ToolEnvelope:
+                request = _operation_request(
+                    QueryDocumentRequest,
+                    workspace_id=workspace_id,
+                    document=document,
+                    schema_ref=schema_ref,
+                    xpath=xpath,
+                    namespaces=namespaces or {},
+                    result=result,
+                    page=page,
+                    location=location,
+                )
+                return _with_discovery(await services.exploration.query_document(request))
+
+            return await _invoke(services, operation)
 
         async def explain_issue(
             code: str, report: ArtifactRef | None = None, issue_index: int | None = None
         ) -> types.CallToolResult:
-            """Explain a validation issue code with curated, actionable guidance.
+            """Explain a validation issue code or retained rule finding.
 
             With report and issue_index the explanation is checked against the
             retained validation report: a code that disagrees with the actual
             issue is rejected. Reports remain readable after workspace inputs
-            are released.
+            are released. For retained extension rule findings (phase
+            'extension'), returns the full finding plus guidance, link (spec
+            URL), rule provenance, both primary and related locations in
+            ``locations``, and a ``query`` location address for
+            pyxsd_query_document — all read from the artifact without
+            reloading suppliers or re-executing rules.
             """
             request = ExplainIssueRequest(code=code, report=report, issue_index=issue_index)
             return await _invoke(services, lambda: services.exploration.explain_issue(request))
@@ -1121,3 +1264,131 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
     from .pipeline_tools import register_pipeline_tools
 
     register_pipeline_tools(server, services)
+    register_operation_tools(server, services)
+
+
+def _operation_request(model: type[WireModel], **kwargs: Any) -> Any:
+    try:
+        return model(**kwargs)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+        raise ToolError("invalid_argument", str(issue["msg"])) from exc
+
+
+def register_operation_tools(server: "MCPServer", services: "Services") -> None:
+    from .contracts import Page, SchemaRef
+    from .services.operations import (
+        CallOperationRequest,
+        DescribeOperationsRequest,
+    )
+
+    if "exploration" not in services.settings.enabled_groups:
+        return
+
+    async def describe_operations(
+        target: CatalogRefId | None = None,
+        schema_ref: SchemaRef | None = None,
+        workspace_id: str | None = None,
+        document: FileRef | None = None,
+        select: str | None = None,
+        pointers: tuple[str, ...] = (),
+        catalog_manifests: tuple[FileRef, ...] = (),
+        catalog_overrides: CatalogOverrides = (),
+        operations: Literal["off", "auto", "selected"] | None = None,
+        extension_validation: Literal["off", "report", "enforce"] | None = None,
+        collections: Literal["defaults"] | tuple[str, ...] | None = None,
+        operation_ids: tuple[str, ...] | None = None,
+        rule_ids: tuple[str, ...] | None = None,
+        exclude: tuple[str, ...] | None = None,
+        page: Page = _PAGE,
+    ) -> types.CallToolResult:
+        """Describe published operations, rules, claims and remediation.
+
+        Accepts a catalog schema/format target (or a workspace schema matched
+        by schema_ref) for static inspection without importing supplier code,
+        or a captured document with select/pointers for the actual winning
+        declarations on the selected occurrences. Request policy fields can
+        narrow launch settings; grants are launch configuration only.
+        """
+
+        async def operation() -> ToolEnvelope:
+            request = _operation_request(
+                DescribeOperationsRequest,
+                target=target,
+                schema_ref=schema_ref,
+                workspace_id=workspace_id,
+                document=document,
+                select=select,
+                pointers=pointers,
+                catalog_manifests=catalog_manifests,
+                catalog_overrides=catalog_overrides,
+                operations=operations,
+                extension_validation=extension_validation,
+                collections=collections,
+                operation_ids=operation_ids,
+                rule_ids=rule_ids,
+                exclude=exclude,
+                page=page,
+            )
+            return await services.operations.describe_operations(request)
+
+        return await _invoke(services, operation)
+
+    async def call_operation(
+        operation_id: str,
+        document: FileRef,
+        workspace_id: str | None = None,
+        target: CatalogRefId | None = None,
+        schema_ref: SchemaRef | None = None,
+        select: str | None = None,
+        pointers: tuple[str, ...] = (),
+        arguments: dict[str, JsonValue] | None = None,
+        many: bool = False,
+        catalog_manifests: tuple[FileRef, ...] = (),
+        catalog_overrides: CatalogOverrides = (),
+        operations: Literal["off", "auto", "selected"] | None = None,
+        extension_validation: Literal["off", "report", "enforce"] | None = None,
+        collections: Literal["defaults"] | tuple[str, ...] | None = None,
+        operation_ids: tuple[str, ...] | None = None,
+        rule_ids: tuple[str, ...] | None = None,
+        exclude: tuple[str, ...] | None = None,
+        page: Page = _PAGE,
+    ) -> types.CallToolResult:
+        """Invoke one published operation on selected occurrences of a document.
+
+        operation_id must come from a prior description. select names XML
+        elements with Clark names; pointers gives ordered native RFC 6901
+        pointers. many must be true to run over zero or multiple matches;
+        otherwise exactly one occurrence is required. Structured arguments
+        are checked against the advertised contract. Results preserve order,
+        exact locations, revisions and item-level failures, with bounded paging.
+        """
+
+        async def operation() -> ToolEnvelope:
+            request = _operation_request(
+                CallOperationRequest,
+                workspace_id=workspace_id,
+                target=target,
+                schema_ref=schema_ref,
+                document=document,
+                select=select,
+                pointers=pointers,
+                operation_id=operation_id,
+                arguments={} if arguments is None else arguments,
+                many=many,
+                catalog_manifests=catalog_manifests,
+                catalog_overrides=catalog_overrides,
+                operations=operations,
+                extension_validation=extension_validation,
+                collections=collections,
+                operation_ids=operation_ids,
+                rule_ids=rule_ids,
+                exclude=exclude,
+                page=page,
+            )
+            return await services.operations.call_operation(request)
+
+        return await _invoke(services, operation)
+
+    _register(server, "pyxsd_describe_operations", describe_operations, read_only=True)
+    _register(server, "pyxsd_call_operation", call_operation, read_only=True)

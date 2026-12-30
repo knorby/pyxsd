@@ -16,17 +16,6 @@
 - [`healthcare/`](healthcare/) — real C-CDA documents with datatype mixins,
   a scoped CDA-to-FHIR R4 XML pipeline, and an MCP diagnostic walkthrough.
   One verified source-fetch command supplies both schema trees.
-- [`citygml/`](citygml/) — CityGML 2.0 buildings as an SVG plan, a
-  Matplotlib 3D plot, and a FastAPI server (`examples.citygml.server:app`).
-- [`bpmn/`](bpmn/) — BPMN 2.0 diagrams drawn from the document's saved DI
-  layout, plus a FastAPI server (`examples.bpmn.server:app`).
-- [`opendrive/`](opendrive/) — ASAM OpenDRIVE lane maps, elevation
-  profiles, and a FastAPI server (`examples.opendrive.server:app`).
-- [`xrechnung/`](xrechnung/) — UBL 2.3 / EN 16931 invoices as standalone
-  HTML and PDF, plus a FastAPI server (`examples.xrechnung.server:app`).
-- [`musicxml/`](musicxml/) — MusicXML 4.0 scores as synthesized WAV, an
-  SVG staff preview, and a FastAPI server (`examples.musicxml.server:app`).
-
 - [`arrow/`](arrow/README.md) — schema-derived nested tables and Parquet,
   with a companion scalar-column purchase-order export.
 - [`pydantic/assess_orders.py`](pydantic/assess_orders.py) — the purchase-order
@@ -55,9 +44,8 @@ uv run pyxsd -i examples/demo/instance.xml -o out.xml -t 'CountElements()'
 
 The CLI searches the instance directory for `CountElements.py`, so the command
 above works from the repository root. These are source-checkout examples;
-installing pyxsd alone does not create the `examples/` directory. Rendering
-families document their own source downloads and optional dependencies; see
-the [rendering guide](../docs/rendering-examples.md) to choose one.
+installing pyxsd alone does not create the `examples/` directory. The [rendering guide](../docs/rendering-examples.md) links to the document
+and diagram applications maintained with their catalog resources.
 
 ## Transform templates
 

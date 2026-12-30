@@ -22,11 +22,21 @@ from typing import Annotated, Any, Literal, cast
 
 import anyio
 
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .captures import InputCapture
 from .catalog_guard import check_workspace_catalog, is_installed_provider_record
-from .contracts import ArtifactRef, FileRef, Nonempty, Page, PageResult, ToolEnvelope, WireModel
+from .contracts import (
+    ArtifactRef,
+    ExtensionNarrowing,
+    ExtensionPolicyConfig,
+    FileRef,
+    Nonempty,
+    Page,
+    PageResult,
+    ToolEnvelope,
+    WireModel,
+)
 from .errors import ToolError
 from .execution import ProviderEnvironmentSlice, TrustedLocalExecution, capture_pipeline_output
 from .inputs import SessionInputs
@@ -37,7 +47,6 @@ from .pipeline_contracts import (
     CatalogRefId,
     FormatCatalogId,
     FormulaCatalogId,
-    ImplementationCatalogId,
     OutputName,
     PipelineConfig,
     PipelineOutputRef,
@@ -56,7 +65,6 @@ __all__ = [
     "CatalogRefId",
     "CatalogVerifyRequest",
     "FormulaCatalogId",
-    "ImplementationCatalogId",
     "PipelineCompileRequest",
     "PipelineInspectRequest",
     "PipelineRoutesRequest",
@@ -86,12 +94,11 @@ CatalogKindValue = Literal[
     "transform",
     "provider",
     "formula",
-    "implementation",
     "requirement",
 ]
 
 
-class _CatalogRequest(WireModel):
+class _CatalogRequest(ExtensionNarrowing):
     workspace_id: Nonempty
     catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=_MAX_MANIFESTS)] = ()
     catalog_overrides: CatalogOverrides = ()
@@ -132,18 +139,24 @@ class CatalogLockRequest(_CatalogRequest):
 
     action: Literal["create", "verify", "update"]
     profile: ProfileCatalogId | None = None
-    # A formula selection; ``implementation`` narrows it to one implementation
-    # and is invalid together with ``profile``.
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
+    transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     refs: Annotated[tuple[CatalogRefId, ...], Field(max_length=_MAX_REFS)] = ()
     # The MCP SDK JSON-parses object-looking string arguments before tool
     # validation, so a lock document may arrive as text or as the parsed
     # JSON object; both forms are canonicalized by _lock_sync.
     lock_json: JsonValue = None
 
+    @model_validator(mode="after")
+    def check_selection(self) -> "CatalogLockRequest":
+        if len(set(self.transform_ids)) != len(self.transform_ids):
+            raise ValueError("transform_ids must not repeat a transform")
+        if self.transform_ids and self.formula is None:
+            raise ValueError("transform_ids require a formula selection")
+        return self
 
-class _PipelineRequest(WireModel):
+
+class _PipelineRequest(ExtensionNarrowing):
     workspace_id: Nonempty
     document: FileRef
     catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=_MAX_MANIFESTS)] = ()
@@ -165,7 +178,6 @@ class PipelineRoutesRequest(_PipelineRequest):
     target_format: FormatCatalogId
     profile: ProfileCatalogId | None = None
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
 
 
 class PipelineCompileRequest(_PipelineRequest):
@@ -180,7 +192,6 @@ class PipelineRunRequest(_PipelineRequest):
     target_format: FormatCatalogId | None = None
     profile: ProfileCatalogId | None = None
     formula: FormulaCatalogId | None = None
-    implementation: ImplementationCatalogId | None = None
     route_id: RouteId | None = None
     transform_ids: Annotated[tuple[TransformCatalogId, ...], Field(max_length=32)] = ()
     outputs: Annotated[tuple[OutputName, ...], Field(min_length=1, max_length=8)]
@@ -254,7 +265,11 @@ class PipelineService:
         outputs: OutputStore,
         execution_backend: str = "disabled",
         provider_env: Mapping[str, Iterable[str]] | None = None,
+        extension_policy: Any = None,
+        extension_grants: Iterable[Any] = (),
     ) -> None:
+        from pyxsd.extension_policy import ExtensionPolicy
+
         self.inputs, self.pool, self.outputs = inputs, pool, outputs
         self.limits = pool.limits
         self.tokens = PageTokens()
@@ -264,6 +279,10 @@ class PipelineService:
         self.provider_env = {
             provider_id: tuple(env_names) for provider_id, env_names in (provider_env or {}).items()
         }
+        self.host_extension_policy = (
+            ExtensionPolicy() if extension_policy is None else extension_policy
+        )
+        self.extension_grants = tuple(extension_grants)
         # Trusted-local is the only path for external providers; the clean
         # worker alone serves built-in-only runs when this stays None.
         self.trusted_execution = (
@@ -330,8 +349,10 @@ class PipelineService:
     def _build_catalog(
         self, capture: InputCapture, manifests: tuple[FileRef, ...], overrides: CatalogOverrides
     ) -> Any:
-        from pyxsd.catalog.registry import Catalog
         from pyxsd.catalog.sources import ManifestOffer
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        from .services.operations import build_catalog_with_grants
 
         offers = []
         with SafeDirectory(capture.root, self.limits) as directory:
@@ -344,7 +365,14 @@ class PipelineService:
                         base_directory=str((capture.root / ref.path).parent),
                     )
                 )
-        catalog = Catalog.discover(sources=[_BytesSource(offers, overrides)])
+        host_floor = (
+            None if self.host_extension_policy == ExtensionPolicy() else self.host_extension_policy
+        )
+        catalog = build_catalog_with_grants(
+            [_BytesSource(offers, overrides)],
+            host_policy=host_floor,
+            grant_specs=self.extension_grants,
+        )
         check_workspace_catalog(catalog, [offer.source_id for offer in offers])
         return catalog
 
@@ -540,19 +568,82 @@ class PipelineService:
         async with self._operation_catalog(capture, config) as (grant, _):
             yield grant
 
+    def _narrowed_policy(self, request: ExtensionNarrowing) -> Any:
+        from .services.operations import narrow_extension_policy
+
+        return narrow_extension_policy(self.host_extension_policy, request)
+
+    def _catalog_methods(
+        self,
+        catalog: Any,
+        record: Any,
+        request: ExtensionNarrowing,
+    ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
+        from pyxsd.operations_cli import _inventory_dict
+
+        from .services.operations import collection_decisions
+
+        explicit = self._narrowed_policy(request)
+        display = explicit if explicit is not None else self.host_extension_policy
+        inventory = catalog.methods_for(record.id, extension_policy=display)
+        decisions = collection_decisions(catalog, record, explicit, display)
+        methods = _inventory_dict(
+            inventory,
+            target=record.id,
+            policy=display,
+            decisions=decisions,
+        )
+        discovery = {
+            "describe_operations": "pyxsd_describe_operations",
+            "call_operation": "pyxsd_call_operation",
+        }
+        return cast(dict[str, JsonValue], methods), cast(dict[str, JsonValue], discovery)
+
+    @staticmethod
+    def _extension_collections(catalog: Any) -> list[JsonValue]:
+        entries: list[JsonValue] = []
+        for collection in sorted(
+            catalog.extension_index.collections.values(), key=lambda item: item.key
+        ):
+            defaults = catalog.extension_index.defaults_for(collection.target)
+            entries.append(
+                cast(
+                    JsonValue,
+                    {
+                        "key": collection.key,
+                        "target": str(collection.target),
+                        "binding": collection.binding,
+                        "supplier": collection.supplier,
+                        "implementation_revision": collection.implementation_revision,
+                        "default": collection.key in defaults,
+                        "requirements": [str(item) for item in collection.requirements],
+                        "source_id": collection.provenance.source_id,
+                    },
+                )
+            )
+        return entries
+
     def _records_sync(
         self, capture: InputCapture, request: CatalogRecordsRequest
     ) -> tuple[dict[str, JsonValue], PageResult | None]:
         try:
+            from pyxsd.catalog.records import FormatRecord, SchemaRecord
             from pyxsd.pipeline_cli import _record_dict
 
             catalog = self._build_catalog(
                 capture, request.catalog_manifests, request.catalog_overrides
             )
+            self._narrowed_policy(request)
             if request.action == "show":
                 if request.ref is None:
                     raise ToolError("invalid_argument", "Showing a record requires ref")
-                return {"record": _record_dict(catalog.resolve(request.ref))}, None
+                record = catalog.resolve(request.ref)
+                data: dict[str, JsonValue] = {"record": _record_dict(record)}
+                if isinstance(record, (SchemaRecord, FormatRecord)):
+                    methods, discovery = self._catalog_methods(catalog, record, request)
+                    data["methods"] = methods
+                    data["discovery"] = discovery
+                return data, None
             records = sorted(catalog.records.values(), key=lambda record: str(record.id))
             if request.kind is not None:
                 records = [record for record in records if record.id.kind.value == request.kind]
@@ -560,32 +651,44 @@ class PipelineService:
             offset, limit = self._position(request.page, result_id)
             total = len(records)
             sliced = records[offset:] if limit is None else records[offset : offset + limit]
-            data: dict[str, JsonValue] = {
+            data = {
                 "records": cast(JsonValue, [_record_dict(item) for item in sliced]),
                 "total": total,
                 "aliases": cast(JsonValue, dict(catalog.aliases)),
                 "sources": cast(JsonValue, list(catalog.sources)),
+                "extensions": cast(JsonValue, self._extension_collections(catalog)),
+                "discovery": cast(
+                    JsonValue,
+                    {
+                        "describe_operations": "pyxsd_describe_operations",
+                        "call_operation": "pyxsd_call_operation",
+                    },
+                ),
             }
             return data, self._page_result(result_id, offset, len(sliced), total)
         except BaseException as exc:
             raise _fault(exc) from exc
+
+    @staticmethod
+    def _provider_registry(catalog: Any) -> Any:
+        from pyxsd.pipeline.xslt import _register_builtin_xslt
+        from pyxsd.providers.registry import ProviderRegistry
+
+        registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
+        _register_builtin_xslt(catalog, registry)
+        return registry
 
     def _providers_sync(
         self, capture: InputCapture, request: ProvidersRequest
     ) -> tuple[dict[str, JsonValue], PageResult | None]:
         try:
             from pyxsd.catalog.records import ProviderRecord
-            from pyxsd.pipeline.xslt import XsltProvider
             from pyxsd.pipeline_cli import _probe_dict, _record_dict
-            from pyxsd.providers.registry import ProviderRegistry
 
             catalog = self._build_catalog(
                 capture, request.catalog_manifests, request.catalog_overrides
             )
-            registry = ProviderRegistry(catalog=catalog, entry_points=lambda: [])
-            for record in catalog.records.values():
-                if isinstance(record, ProviderRecord) and "transform.xslt" in (record.capabilities):
-                    registry.register(record, XsltProvider)
+            registry = self._provider_registry(catalog)
             if request.action == "show":
                 if request.ref is None:
                     raise ToolError("invalid_argument", "Showing a provider requires ref")
@@ -701,6 +804,40 @@ class PipelineService:
             "after": cast(JsonValue, change.after),
         }
 
+    def _lock_transforms(
+        self, catalog: Any, record: Any, selected: tuple[str, ...]
+    ) -> tuple[Any, ...]:
+        from pyxsd.catalog.errors import CatalogError
+        from pyxsd.catalog.formulas import _route_transforms
+        from pyxsd.catalog.preflight import FormulaPreflight
+
+        try:
+            if selected:
+                chosen = [catalog.resolve(text) for text in selected]
+            else:
+                report = FormulaPreflight(
+                    catalog, self._store(), providers=None, policy=None
+                ).describe(record)
+                sequences = {
+                    tuple(step.transform_id for step in route.steps) for route in report.routes
+                }
+                if not sequences:
+                    raise ToolError(
+                        "invalid_argument",
+                        f"no route is discovered for formula {record.id}",
+                    )
+                if len(sequences) > 1:
+                    rendered = " ; ".join(" -> ".join(sequence) for sequence in sorted(sequences))
+                    raise ToolError(
+                        "invalid_argument",
+                        f"formula {record.id} has multiple discovered routes ({rendered}); "
+                        "pass transform_ids for the selected route",
+                    )
+                chosen = [catalog.resolve(ref) for ref in next(iter(sequences))]
+            return _route_transforms(catalog, record, chosen)
+        except (CatalogError, KeyError) as error:
+            raise ToolError("invalid_argument", str(error)) from error
+
     def _lock_sync(
         self, capture: InputCapture, request: CatalogLockRequest
     ) -> tuple[dict[str, JsonValue], str | None]:
@@ -710,6 +847,7 @@ class PipelineService:
             catalog = self._build_catalog(
                 capture, request.catalog_manifests, request.catalog_overrides
             )
+            extension_policy = self._narrowed_policy(request)
             if request.action == "create":
                 formula = request.formula
                 if request.profile is not None and formula is not None:
@@ -722,8 +860,11 @@ class PipelineService:
                         "invalid_argument", "Creating a lock requires a profile or a formula"
                     )
                 record = catalog.resolve(formula if formula is not None else request.profile)
+                transforms: tuple[Any, ...] = ()
+                if formula is not None:
+                    transforms = self._lock_transforms(catalog, record, request.transform_ids)
                 try:
-                    target = select_lock(catalog, record, request.implementation)
+                    target = select_lock(catalog, record)
                 except ValueError as error:
                     raise ToolError("invalid_argument", str(error)) from error
                 views = (
@@ -737,14 +878,30 @@ class PipelineService:
                     for key, target in sorted(catalog.aliases.items())
                     if target == str(record.id) or target in view_ids
                 ]
-                lock = CatalogLock._record_selection(catalog, target, aliases, None, views)
+                selection_options: dict[str, Any] = {}
+                if formula is not None:
+                    selection_options = {
+                        "providers": self._provider_registry(catalog),
+                        "policy": self._catalog_policy(catalog, self._store(), allow_network=False),
+                        "trusted": False,
+                    }
+                lock = CatalogLock._record_selection(
+                    catalog,
+                    target,
+                    aliases,
+                    None,
+                    views,
+                    extension_policy=extension_policy,
+                    transforms=transforms,
+                    **selection_options,
+                )
                 locked = sorted(json.loads(lock.to_json())["resources"])
                 if formula is None:
                     selection: dict[str, JsonValue] = {"profile": str(record.id)}
                 else:
                     selection = {
                         "formula": str(record.id),
-                        "implementation": request.implementation,
+                        "transforms": cast(JsonValue, [str(item.id) for item in transforms]),
                     }
                 data = {
                     "action": "create",
@@ -764,10 +921,9 @@ class PipelineService:
             )
             lock = CatalogLock.from_json(lock_text)
             if request.action == "verify":
-                changes = lock.verify(catalog)
-                if lock.version == 1:
-                    policy = self._catalog_policy(catalog, self._store(), allow_network=False)
-                    lock.resolve(catalog, policy=policy)
+                changes = lock.verify(catalog, extension_policy=extension_policy)
+                policy = self._catalog_policy(catalog, self._store(), allow_network=False)
+                lock.resolve(catalog, policy=policy, extension_policy=extension_policy)
                 return (
                     {
                         "action": "verify",
@@ -775,7 +931,7 @@ class PipelineService:
                     },
                     None,
                 )
-            if lock.version == 1 and not request.refs:
+            if not request.refs and json.loads(lock.to_json())["resources"]:
                 raise ToolError(
                     "invalid_argument", "Updating a lock requires at least one resource ref"
                 )
@@ -784,7 +940,7 @@ class PipelineService:
                 if request.refs
                 else ()
             )
-            updated = lock.update(catalog, resources=views)
+            updated = lock.update(catalog, resources=views, extension_policy=extension_policy)
             return (
                 {
                     "action": "update",
@@ -846,7 +1002,15 @@ class PipelineService:
         return (request.document, *request.catalog_manifests)
 
     def _config(self, capture: InputCapture, request: _PipelineRequest) -> PipelineConfig:
+        from pyxsd.extension_policy import ExtensionPolicy
+
         entries = {item.path: item for item in capture.files}
+        explicit = self._narrowed_policy(request)
+        host_floor = (
+            None
+            if self.host_extension_policy == ExtensionPolicy()
+            else ExtensionPolicyConfig.from_policy(self.host_extension_policy)
+        )
         try:
             return PipelineConfig(
                 document=request.document,
@@ -858,10 +1022,14 @@ class PipelineService:
                 target_format=getattr(request, "target_format", None),
                 profile=getattr(request, "profile", None),
                 formula=getattr(request, "formula", None),
-                implementation=getattr(request, "implementation", None),
                 hints=request.hints,
                 group=request.group,
                 allow_document_catalogs=request.allow_document_catalogs,
+                extension_policy=(
+                    None if explicit is None else ExtensionPolicyConfig.from_policy(explicit)
+                ),
+                host_extension_policy=host_floor,
+                extension_grants=self.extension_grants,
             )
         except ValidationError as exc:
             raise _invalid(exc) from exc
@@ -926,6 +1094,14 @@ class PipelineService:
         return data
 
     async def inspect(self, request: PipelineInspectRequest) -> ToolEnvelope:
+        if self._narrowed_policy(request) is not None and request.hints in (
+            "additive",
+            "document",
+        ):
+            raise ToolError(
+                "invalid_argument",
+                "extension policy options cannot be combined with enabled association hints",
+            )
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
@@ -934,7 +1110,16 @@ class PipelineService:
                     capture, config, "inspect", provenance, catalog_grant=grant
                 )
             return ToolEnvelope(
-                data={"inspection": self._worker_data(result, "inspection")},
+                data={
+                    "inspection": self._worker_data(result, "inspection"),
+                    "discovery": cast(
+                        JsonValue,
+                        {
+                            "describe_operations": "pyxsd_describe_operations",
+                            "call_operation": "pyxsd_call_operation",
+                        },
+                    ),
+                },
                 provenance=provenance,
             )
 
@@ -946,12 +1131,27 @@ class PipelineService:
                 result = await self._worker(
                     capture, config, "routes", provenance, catalog_grant=grant
                 )
-            return ToolEnvelope(
-                data={"routes": self._worker_data(result, "routes")},
-                provenance=provenance,
-            )
+            data: dict[str, JsonValue] = {
+                "routes": self._worker_data(result, "routes"),
+                "discovery": cast(
+                    JsonValue,
+                    {
+                        "describe_operations": "pyxsd_describe_operations",
+                        "call_operation": "pyxsd_call_operation",
+                    },
+                ),
+            }
+            if "setup" in result:
+                data["setup"] = self._worker_data(result, "setup")
+            return ToolEnvelope(data=data, provenance=provenance)
 
     async def compile(self, request: PipelineCompileRequest) -> ToolEnvelope:
+        explicit = self._narrowed_policy(request)
+        if explicit is not None and request.hints in ("additive", "document"):
+            raise ToolError(
+                "invalid_argument",
+                "extension policy options require a catalog profile compiled with --profile",
+            )
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)
@@ -960,7 +1160,16 @@ class PipelineService:
                     capture, config, "compile", provenance, catalog_grant=grant
                 )
             return ToolEnvelope(
-                data={"plan": self._worker_data(result, "plan")},
+                data={
+                    "plan": self._worker_data(result, "plan"),
+                    "discovery": cast(
+                        JsonValue,
+                        {
+                            "describe_operations": "pyxsd_describe_operations",
+                            "call_operation": "pyxsd_call_operation",
+                        },
+                    ),
+                },
                 provenance=provenance,
             )
 
@@ -1019,6 +1228,12 @@ class PipelineService:
         )
 
     async def run(self, request: PipelineRunRequest) -> ToolEnvelope:
+        explicit = self._narrowed_policy(request)
+        if explicit is not None and request.transform_ids:
+            raise ToolError(
+                "invalid_argument",
+                "extension policy options cannot be combined with transform_ids",
+            )
         async with self._capture(request.workspace_id, self._pipeline_refs(request)) as capture:
             provenance = self._pipeline_provenance(capture, request)
             config = self._config(capture, request)

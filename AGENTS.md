@@ -68,6 +68,88 @@
   what its README already says, it is slop: extend the existing page or the
   README instead of writing it.
 
+## Catalog, routes, providers, and provisioning
+
+- Core owns the reusable catalog and execution machinery: record grammars and
+  base models, source discovery, resources/locks/bundles, schema acquisition,
+  the typed route graph, provider contracts and probes, requirement/setup
+  records, preflight, remediation, budgets, artifacts, and generic Python,
+  CLI, and MCP surfaces. `pyxsd-catalog` contributes records, assets, and thin
+  adapters; it must not grow a second catalog, routing, or preflight framework.
+- Graph nodes are format/representation contracts and edges are atomic
+  transforms. There is **no privileged conversion hub**: Pandoc may be a
+  significant installed target, but XHTML, Pandoc AST, and other common formats
+  are ordinary graph nodes. New input edges must fan out to every compatible
+  reachable target without N-by-M workflow records.
+- Route enumeration returns every candidate that satisfies the request and
+  constraints, including direct and indirect paths to the same target. Ranking
+  orders candidates; it does not discard a direct route in favor of an indirect
+  one or vice versa. Do not author full end-to-end transform chains or retain
+  `ImplementationRecord.steps`; formulas describe goals and constraints and the
+  planner discovers chains.
+- `guarantees` are existential: each fact must be established by at least one
+  edge of the route. `preserves` are universal: each property must be declared
+  by every edge. One shared evaluator serves planning, preflight, and locking
+  and names the exact transform that misses a property.
+- Structural eligibility is not local readiness. `Pipeline.routes` returns
+  `RouteCandidate` values whose `eligibility` is `"eligible"` or `"ineligible"`:
+  a route whose declared structure cannot satisfy the formula in any
+  environment is `ineligible` and names why in `structural_remediation`,
+  whatever the local setup, while an eligible route's `status` is `available`
+  or `blocked` by local readiness alone. `FormulaPreflight.describe` returns
+  `SetupRoute` values, which have no `eligibility` field: `SetupRoute.state` is
+  `declared` for a structurally eligible route and `ineligible` for a structural
+  deficit, and `check` reports `available` or `blocked` for an eligible route.
+  Never hide a locally blocked candidate or turn a formula-ineligible one into
+  an exception.
+- Content resources are declared by the records that use them — transform and
+  formula `resources`, schema `closure`, selected bundle members — and never as
+  requirement records. Requirement kinds are runtime prerequisites only
+  (`bundle`, `extra`, `distribution`, `runner`, `executable`, `native-library`,
+  `service`). Preflight reports the relevant closure as `SetupReport.resources`
+  and each route's exact `resource_ids`; `describe` reads no resource, and
+  `check` verifies each resource once through the offline store.
+- Formula enumeration is complete. `FormulaPreflight.describe` and release
+  selection plan with `max_routes=None`; interactive surfaces keep the default
+  cap of 32 and must disclose `omitted_available` and `omitted_blocked`.
+  Search-budget exhaustion means an exhausted expansion budget: only
+  `max_expansions` raises `RoutePlanningError` (`route-search-limit`) rather
+  than returning a partial success. The `max_steps` and `max_cost` budgets prune
+  nonterminal prefixes and report a completed over-budget route as `ineligible`.
+  A consumer such as release selection filters `route.state == "ineligible"` out
+  of `SetupReport.routes` only after core returned every candidate and lets
+  malformed-record, integrity, and lock errors propagate.
+- Core distributes the core-owned `catalog:pyxsd/provider/xslt@1` through its
+  own installed source. Built-in XSLT trust binds only the exact core provider
+  ID with the `pyxsd` distribution, entry point, and installed provenance; a
+  manifest that copies the entry-point string from another distribution gains
+  no trust, while application-local explicit registration stays available.
+- Providers, modules, executables, native libraries, Python extras, runners,
+  services, and credentials are installed and configured explicitly by the
+  operator. `pyxsd` is not a package manager and never runs Homebrew, apt,
+  `uv pip`, `uvx --with`, or another provisioning command as a side effect of
+  discovery, inspection, route planning, preflight, or document execution.
+- Requirement setup text and channel commands are **display-only guidance** for
+  operators and agents, projected through the existing setup/remediation
+  models and `catalog info`/`catalog check` surfaces. They are never evaluated
+  as manifest code. System executable guidance (for example Pandoc) and Python
+  environment guidance (extras, launch interpreters, prepared runners) are
+  different requirement layers; neither is installed by `catalog install`,
+  which handles content resources only.
+- Missing or unconfigured providers block only the routes that need them and
+  return actionable setup notes and observed evidence. Other routes remain
+  visible and usable. No silent provider fallback, installation, global
+  registration, or network acquisition is allowed.
+- Keep core independent of `pyxsd-catalog` and concrete provider tools. Test
+  these behaviors with synthetic formats, routes, requirements, and providers
+  in core; real provider and vocabulary records belong in their contributing
+  distributions.
+- The public contracts above live in `docs/catalog.md` (records, resources,
+  preflight, locks) and `docs/pipelines.md` (routes, eligibility, omissions,
+  and execution); a contributing catalog documents its copyable walkthroughs
+  in its own `CONTRIBUTING.md` and keeps a generated route matrix current with
+  a `--check` that reads installed public declarations only.
+
 ## Test in development stages
 
 - While editing, run the narrowest relevant file or node, for example

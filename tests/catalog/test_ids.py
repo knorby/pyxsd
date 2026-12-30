@@ -28,16 +28,15 @@ def test_kind_members_and_manifest_table_names():
         ("TRANSFORM", "transform", "transforms"),
         ("PROVIDER", "provider", "providers"),
         ("FORMULA", "formula", "formulas"),
-        ("IMPLEMENTATION", "implementation", "implementations"),
         ("REQUIREMENT", "requirement", "requirements"),
     ]
 
 
 def test_canonical_id_round_trip():
-    spelling = "catalog:pyxsd.official/schema/UBL-invoice_2@2.3"
+    spelling = "catalog:pyxsd-catalog/schema/UBL-invoice_2@2.3"
     identity = CatalogId.parse(Text(spelling))
     assert (identity.namespace, identity.kind, identity.name, identity.revision) == (
-        "pyxsd.official",
+        "pyxsd-catalog",
         CatalogKind.SCHEMA,
         "UBL-invoice_2",
         "2.3",
@@ -224,6 +223,19 @@ def test_direct_construction_validates_fields(identity_type, field, value, error
     identity = identity_type("x", CatalogKind.SCHEMA, "n", "1")
     with pytest.raises(error, match=field):
         replace(identity, **{field: value})
+
+
+@pytest.mark.parametrize("kind", ["formula", "requirement"])
+def test_every_record_kind_parses_in_version_1_identities(kind):
+    spelling = f"catalog:demo/{kind}/bar-to-foo@1"
+    assert str(CatalogId.parse(spelling)) == spelling
+    assert str(CatalogRef.parse(spelling)) == spelling
+    relative = CatalogRef.parse(f"{kind}/bar-to-foo@1", default_namespace="demo")
+    assert relative.kind is CatalogKind(kind) and relative.relative is True
+    assert str(relative) == f"{kind}/bar-to-foo@1"
+    assert relative.to_id() == CatalogId.parse(spelling)
+    alias = CatalogRef.parse(f"{kind}/bar-to-foo", default_namespace="demo")
+    assert alias.revision is None and alias.relative is True
 
 
 def test_direct_id_requires_revision():

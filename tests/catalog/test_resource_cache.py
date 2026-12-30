@@ -45,11 +45,21 @@ def record(**changes):
 
 
 def evidence(source_id="file:catalog.toml", **changes):
-    return ManifestProvenance(source_id, sha256=DIGEST, manifest_revision="1", **changes)
+    return ManifestProvenance(
+        source_id,
+        sha256=DIGEST,
+        manifest_revision="1",
+        manifest_id="demo/cache",
+        **changes,
+    )
 
 
 def allow(record, origins):
     assert origins and all(origin.chain[0] == record.url for origin in origins)
+
+
+def forbidden(*args, **kwargs):
+    pytest.fail("a host file was opened")
 
 
 @pytest.fixture
@@ -116,15 +126,63 @@ def test_absolute_file_source_has_no_local_anchors(tmp_path, store):
     target = tmp_path / "schema.xsd"
     target.write_bytes(CONTENT)
     absolute = record(url=None, path=str(target))
-    package = PackageLocator("_pyxsd_absolute_anchor", "data")
-    for provenance in (
-        evidence(base_directory=str(tmp_path)),
-        evidence(package=package),
-    ):
-        view = store.read_local(absolute, provenance=provenance)
-        assert view.source == str(target)
-        assert view.base_directory is None
-        assert view.package is None
+    view = store.read_local(absolute, provenance=evidence(base_directory=str(tmp_path)))
+    assert view.source == str(target)
+    assert view.base_directory is None
+    assert view.package is None
+
+
+PACKAGE = PackageLocator("_pyxsd_absolute_anchor", "data")
+
+# Every absolute spelling a host could resolve: POSIX, Windows drive, UNC,
+# drive-relative, and rooted without a drive.
+ABSOLUTE_PATHS = (
+    str(Path("/outside") / "schema.xsd"),
+    "C:\\outside\\schema.xsd",
+    "\\\\server\\share\\schema.xsd",
+    "C:drive-relative.xsd",
+    "\\rooted-without-drive.xsd",
+)
+
+
+@pytest.mark.parametrize("path", ABSOLUTE_PATHS)
+def test_package_backed_provenance_never_anchors_a_host_path(tmp_path, store, monkeypatch, path):
+    # The record itself refuses an absolute path under package-backed evidence ...
+    with pytest.raises(CatalogDefinitionError, match="package-relative") as caught:
+        record(url=None, path=path, provenance=evidence(package=PACKAGE))
+    assert caught.value.path == ("path",)
+    assert record(
+        url=None, path="assets/schema.xsd", provenance=evidence(package=PACKAGE)
+    ).path == ("assets/schema.xsd")
+    # ... and the store refuses to resolve one even when a caller supplies that
+    # evidence for a record that was built without any, before opening a file.
+    host = record(url=None, path=path)
+    package_evidence = evidence(package=PACKAGE)
+    monkeypatch.setattr(Path, "open", forbidden)
+    with pytest.raises(CatalogDefinitionError, match="package-relative") as caught:
+        store.read_local(host, provenance=package_evidence)
+    assert caught.value.path == ("path",)
+    with pytest.raises(CatalogDefinitionError, match="package-relative"):
+        store.local_path(host, provenance=package_evidence)
+    with pytest.raises(CatalogDefinitionError, match="package-relative"):
+        store.read_local(host, provenance=package_evidence, content=CONTENT)
+
+
+def test_package_backed_relative_path_stays_inside_the_package(tmp_path, store, monkeypatch):
+    anchor = PACKAGE.anchor
+    package = tmp_path / anchor
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "data").mkdir()
+    (package / "data" / "schema.xsd").write_bytes(CONTENT)
+    (tmp_path / "schema.xsd").write_bytes(b"host decoy")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    local = record(url=None, path="schema.xsd", provenance=evidence(package=PACKAGE))
+    view = store.read_local(local, provenance=local.provenance)
+    assert view.source == f"package:{anchor}:data/schema.xsd"
+    assert view.package == PACKAGE
+    # Package reads go through importlib.resources, never a host path.
+    assert view.read_bytes() == CONTENT
 
 
 def test_package_source_identity_uses_the_locator(tmp_path, store, monkeypatch):

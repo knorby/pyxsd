@@ -21,6 +21,7 @@ from typing import IO, TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 
 from pyxsd.exceptions import PyXSDError, ValidationError
+from pyxsd.extension_validation import _ValidationOwner
 from pyxsd.locations import IssueLocation, NodeLookup, ParseProvenance
 from pyxsd.tree import iter_tree
 from pyxsd.validation import ValidationReport
@@ -29,6 +30,8 @@ from pyxsd.writers.xml_tree_writer import XmlTreeWriter
 if TYPE_CHECKING:
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
     from pyxsd.dtd_declarations import DocumentDeclarations
+    from pyxsd.extension_views import XmlView
+    from pyxsd.operations import ExtensionInventory
     from pyxsd.schema import Schema
     from pyxsd.xdm.nodes import XdmDocument
 
@@ -54,7 +57,7 @@ def write_tree(root: Any, output: str | Path | os.PathLike[str] | IO[str]) -> No
     logger.debug("Data sent to the writer...")
 
 
-class Document:
+class Document(_ValidationOwner):
     """A schema-bound instance document: the interaction hub.
 
     ``schema`` is ``None`` for a schemaless document. Schema-dependent
@@ -82,6 +85,7 @@ class Document:
         provenance: ParseProvenance | None = None,
         declarations: DocumentDeclarations | None = None,
         xdm_capture: Any = None,
+        _xml_extensions: Any = None,
     ) -> None:
         self.schema = schema
         self.root = root
@@ -90,6 +94,9 @@ class Document:
         self._provenance = provenance
         self._declarations = declarations
         self._xdm_capture = xdm_capture
+        self._xml_extensions = _xml_extensions
+        if _xml_extensions is not None:
+            _xml_extensions.validate_required(self)
 
     def locate(self, location: IssueLocation) -> NodeLookup:
         """Resolve a source occurrence in this parse, not by value or local name.
@@ -102,10 +109,66 @@ class Document:
             return NodeLookup(location, None, "missing")
         return self._provenance.locate(location)
 
+    def view_at(self, address: str) -> XmlView:
+        """Return a read-only view of one element in the current bound tree.
+
+        Use an absolute path of expanded names, with one-based indices
+        counted among siblings of the same name. If any index is supplied,
+        omitted indices mean one. Otherwise the full path must match exactly
+        one element. The view is available even without registered mixins.
+
+        :raises KeyError: If no element matches.
+        :raises ValueError: If the address is ambiguous, malformed or names an attribute.
+        """
+        from pyxsd.extension_views import _view_at
+
+        return _view_at(self, address)
+
+    def methods_at(self, address: str) -> ExtensionInventory:
+        """Describe the winning registered members and operations at *address*.
+
+        Direct and view members resolve independently and retain their
+        receiver kind. Inspection does not read descriptors or invoke the
+        members. Address rules and errors are the same as :meth:`view_at`.
+        """
+        from pyxsd.extension_views import _methods_at
+
+        return _methods_at(self, address)
+
     @property
     def report(self) -> ValidationReport:
         """The merged report: schema-phase issues, then instance-phase."""
         return self._report
+
+    def _extension_base_report(self) -> ValidationReport | None:
+        return self.report if self.schema is not None else None
+
+    def _location_token(self) -> object:
+        if self._provenance is not None:
+            return self._provenance._location_owner
+        from pyxsd._lexical.tree import LexicalElement
+
+        if isinstance(self.root, LexicalElement):
+            source = self.root.source_location
+            if source is not None and source._owner is not None:
+                return source._owner
+        return super()._location_token()
+
+    def _extension_freshness(self) -> Callable[[], bool]:
+        from pyxsd.xdm.document import _bound_snapshot, _InvalidBoundTree
+
+        baseline, nodes = _bound_snapshot(self.root)
+
+        def current() -> bool:
+            try:
+                signature, live_nodes = _bound_snapshot(self.root)
+            except _InvalidBoundTree:
+                return False
+            return signature == baseline and all(
+                original is live for original, live in zip(nodes, live_nodes, strict=True)
+            )
+
+        return current
 
     @property
     def is_valid(self) -> bool:
@@ -303,13 +366,15 @@ class Document:
         from pyxsd.schema_base import SchemaBase
 
         if isinstance(root, SchemaBase):
-            return Document(
+            transformed = Document(
                 schema=self.schema,
                 root=root,
                 source=self.source,
                 report=self._report,
                 declarations=self._declarations,
             )
+            transformed._inherit_stale_validation(self)
+            return transformed
         return root
 
     def revalidate(self) -> Document:

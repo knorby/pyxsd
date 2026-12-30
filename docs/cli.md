@@ -31,9 +31,7 @@ If the local manifest defines the same record as an installed catalog, select
 the local definition with its full, versioned ID:
 
 ```bash
-pyxsd catalog show catalog:demo/format/invoice@1 \
-  --catalog ./project/catalog.toml --installed-catalogs \
-  --catalog-override catalog:demo/format/invoice@1
+pyxsd catalog show catalog:demo/format/invoice@1 --catalog ./project/catalog.toml --installed-catalogs --catalog-override catalog:demo/format/invoice@1
 ```
 
 Repeat `--catalog-override` for distinct IDs. Each ID must have exactly one
@@ -61,18 +59,69 @@ a lock.
 | `--mode` | | XSD binding mode: `strict` (default) reports invalid values and drops them; `lax` retains best-effort values (raw strings, generic subtrees), subject to fidelity limits. See {doc}`binding`. |
 | `--namespaces` | | XSD namespace handling: `strict` (default) resolves QNames and matches by expanded name; `legacy` matches by local name and ignores namespace URIs for compatibility. See {doc}`binding`. |
 | `--xsd-version VERSION` | | XSD version to process: `1.1` (default) or `1.0`. In `1.0` mode the XSD 1.1-only vocabulary is rejected (`xsd11-construct`) and the 1.0/1.1 semantic differences are applied. With `--schema-language relax-ng` only the default `1.1` is accepted. See {doc}`supported`. |
-| `--emit-stubs [PATH]` | | Compile the schema selected by `--schema-language` and write a `.pyi` type stub for its generated classes to `PATH` — or to **stdout** when `PATH` is omitted — then exit without reading any XML input. Requires `-s`. See {doc}`api`. |
+| `--emit-stubs [PATH]` | | Compile the schema selected by `--schema-language` and write a `.pyi` type stub for its generated classes to `PATH` — or to **stdout** when `PATH` is omitted — then exit without reading any XML input. Requires `-s`; a catalog schema named by `--target REF` can be used instead. See {doc}`api` and {doc}`stubs`. |
 | `--stubs-compact` | | Emit the compact, agent-oriented stub description instead of the full `.pyi` document. Requires `--emit-stubs`. |
 | `-v` | `--verbose` | Verbose logging (DEBUG). |
 | `-q` | `--quiet` | Quiet logging (CRITICAL). Validation issues are still printed. `-v` and `-q` are mutually exclusive. |
-| `--strict` | | Exit with status 1 if the validation report contains errors. |
+| `--strict` | | Exit with status 1 if the validation report contains errors. With a catalog target, applies the selected effective verdict. |
+
+## Catalog-aware validation and operations
+
+Pass `--target REF` to validate through a catalog schema or native format
+instead of a local `-s` schema. `pyxsd validate INPUT --target REF` is the
+equivalent command-tree entry point. Native JSON, YAML, and TOML data use
+their own readers and catalog validation route; JSON Schema verdicts stay in
+the base report and additive rule findings stay separate.
+
+```bash
+pyxsd validate drawing.xml --target catalog:svg/schema/tiny@1 --installed-catalogs
+pyxsd validate drawing.xml --target catalog:svg/schema/tiny@1 --strict --extension-validation enforce --trust-extension svg:tiny@1=svg.bindings:registrations
+```
+
+`pyxsd operations describe` lists advertised operations and checks from
+metadata without importing a supplier or fetching resources. With an input
+document and `--select PATH` (XML) or repeated `--pointer POINTER` (native),
+it resolves concrete receivers. XML selectors use Clark names and optional
+one-based sibling indices, such as `/{http://www.w3.org/2000/svg}svg/{http://www.w3.org/2000/svg}rect[2]`;
+prefix syntax such as `svg:rect` is rejected. `pyxsd operations call INPUT
+--target REF --operation ID` invokes one operation; choose exactly one
+occurrence or add `--many`. Named inputs use `--arg NAME=VALUE` according to
+the advertised operation contract. Every call returns per-item values or
+attributed failures with exact locations and revisions.
+
+```bash
+pyxsd operations describe --target catalog:svg/schema/tiny@1 --installed-catalogs
+pyxsd operations call drawing.xml --target catalog:svg/schema/tiny@1 --select '/{http://www.w3.org/2000/svg}svg/{http://www.w3.org/2000/svg}rect' --many --operation 'svg:tiny@1#operation:direct:contains_point' --arg x=35 --arg y=80 --installed-catalogs --trust-extension svg:tiny@1=svg.bindings:registrations
+```
+
+Extension controls are independent of parse mode and schema language:
+`--operations off|auto|selected`, `--extension-validation off|report|enforce`,
+repeatable `--collection`, `--include-operation`, `--include-rule`,
+`--exclude-rule`, and host-only `--trust-extension COLLECTION=MODULE:FACTORY`.
+Only the explicit trust flag authorizes an installed `pyxsd.bindings` entry;
+project manifests and documents never grant suppliers. With
+`--extension-validation report`, rule findings are shown without changing a
+valid grammar verdict; `enforce` includes them in `--strict`, while an
+unavailable required rule is a setup failure (exit 3). Metadata inspection
+lists advertised descriptions without `--trust-extension` and loads no
+supplier. `--json` returns structured inventories, batches, verdicts, and
+errors in the same modes.
+
+`pyxsd --emit-stubs --target REF` compiles a catalog schema with the selected
+policy and emits extension member signatures without requiring an instance. The
+declarative schema record supplies its binding preset and engine settings;
+nondefault `--mode`, `--namespaces`, and `--xsd-version` overrides are rejected
+for catalog targets so the compiled stub matches the record. Plain `-s`
+validation and its `--strict` base verdict are unchanged.
 
 ## Exit codes
 
 - `0` — run completed (validation issues are non-fatal).
 - `1` — `--strict` and the report contains errors, or a fatal error occurred
   (missing schema, unreadable input, malformed schema).
-- `2` — command-line usage error (argparse).
+- `2` — command-line usage error (argparse) or conflicting catalog options.
+- `3` — catalog-aware setup failure, such as an unavailable required rule or
+  an uncached resource in offline mode.
 
 ## Schema language
 
@@ -274,10 +323,12 @@ pyxsd --emit-stubs inventory.pyi -s inventory.rng --schema-language relax-ng
 This schema-only mode compiles the selected language and reads no instance,
 printing no report. It writes full `.pyi` text, or a compact description with
 `--stubs-compact`; omitting the output path writes to stdout. XSD compilation
-options (`--mode`, `--namespaces`, `--xsd-version`, and `-c`) apply normally.
-`-s` is required, and `--stubs-compact` requires `--emit-stubs`; either misuse
-exits `2`. RELAX NG stub emission rejects nondefault XSD-only options just like
-the validation workflow.
+options (`--mode`, `--namespaces`, `--xsd-version`, and `-c`) apply normally
+with `-s`; a catalog `--target REF` uses the schema record's binding and engine
+settings and rejects nondefault overrides of those options. `-s` is required,
+and `--stubs-compact` requires `--emit-stubs`; either misuse exits `2`. RELAX NG
+stub emission rejects nondefault XSD-only options just like the validation
+workflow.
 
 Unreadable schemas, failed compilation, and unwritable output exit `1`.
 Recoverable schema findings do not prevent emission, and `--strict` has no

@@ -183,6 +183,34 @@ There is no unrestricted attribute lookup that could hide method, namespace,
 or mixed-content ambiguity. See {doc}`extensions` for the established mixin
 precedence discipline.
 
+### Extension selectors and occurrence views on data formats
+
+All seven data entry points (`parse_xml`, `from_json`, `from_data`, `from_toml`,
+`from_toml_data`, `from_yaml`, `from_yaml_stream`) accept `extensions=` (a
+`pyxsd.Extensions` builder) and `extension_policy=` (an `ExtensionPolicy` or
+`"off"`). `parse_xml` combines a `node_mapping=` snapshot first, then lexical
+registrations from `for_node(path=...)`/`for_node(predicate=...)` and
+`for_element(...)`; `NodeMapping` descriptor pins and legacy conflict checks
+still apply. Views never attach to data copied by `to_data()`/projection or a
+transform result.
+
+Schemaless XML supports direct `for_node`/`for_element` mixins on lexical
+elements and `for_occurrence(path)` mixins on read-only `XmlView` receivers.
+Native JSON, TOML and YAML support view-only `for_pointer(pointer)` mixins
+(`""` selects the root) and, on JSON with JSON Schema guidance,
+`for_schema(resource, schema_pointer)` mixins matched from proven schema
+applications. `for_pointer` binds to the exact pointer: two pointers holding
+equal values or two YAML aliases have separate methods and addresses.
+
+`doc.methods_at(pointer_or_address)` returns the winning `ExtensionInventory`
+for that occurrence with `member.selector.receiver` (`"view"`, or `"direct"`
+for XML direct nodes); it never calls members or evaluates descriptors. Native
+views obtained with `doc.view_at(pointer)` expose `.value()`, `.pointer`,
+`.location.document_index` (YAML stream member index) and `.applied_schemas`
+(for JSON). `from_yaml_stream` freezes one snapshot and applies it independently
+to each member. These documents have no `.pyi` stubs; `methods_at` is the typing
+and discovery inspection surface.
+
 ## Native JSON
 
 `from_json()` decodes strict JSON text, bytes, or a stream.

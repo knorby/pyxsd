@@ -79,13 +79,19 @@ PUBLIC_EXPORTS = frozenset(
         "CatalogResourcePolicy",
         "CatalogSettings",
         "CatalogSource",
+        "CollectionDefault",
+        "CollectionSelection",
+        "ExtensionClaim",
+        "ExtensionCollection",
+        "ExtensionDecision",
+        "ExtensionGrant",
+        "ExtensionIndex",
+        "ExtensionScope",
         "FetchMode",
         "FileCatalogSource",
         "FormatRecord",
         "FormulaPreflight",
         "FormulaRecord",
-        "ImplementationMode",
-        "ImplementationRecord",
         "LayeredSettings",
         "LockChange",
         "LockUpdate",
@@ -110,6 +116,7 @@ PUBLIC_EXPORTS = frozenset(
         "ReplaceAction",
         "RequirementRecord",
         "ResolvedArchive",
+        "ResolvedExtensions",
         "ResolvedFormula",
         "ResolvedProfile",
         "ResolvedResource",
@@ -120,20 +127,30 @@ PUBLIC_EXPORTS = frozenset(
         "ResourceRecord",
         "ResourceUnavailable",
         "ResourceVerificationError",
+        "SchemaAcquisition",
+        "SchemaBinding",
         "SchemaRecord",
+        "SchemaResolver",
+        "SchemaSource",
         "SettingsOverride",
         "SetupCandidate",
         "SetupInstruction",
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupResource",
+        "SetupRoute",
+        "SetupRouteStep",
+        "TransformMode",
         "TransformRecord",
         "UnsupportedCatalogEntry",
+        "VerifiedGrammar",
         "VerifiedResourceStore",
         "XmlCatalog",
         "XmlCatalogLimits",
         "XmlCatalogResolver",
         "build_bundle",
+        "core_catalog_source",
         "import_bundle",
         "install_bundle",
         "load_release_index",
@@ -263,7 +280,10 @@ ALIAS = "catalog:demo/schema/legacy"
 SCHEMA = "catalog:demo/schema/direct@1"
 RESOURCE = "catalog:demo/resource/direct@1"
 XSD = b'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>\n'
-HEADER = b'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+HEADER = (
+    b'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    b'namespace = "demo"\nmanifest_revision = "1"\n'
+)
 MANIFEST = (
     HEADER
     + f"""
@@ -562,7 +582,7 @@ def test_bare_imports_have_no_implicit_side_effects(monkeypatch):
 
 def test_facades_publish_no_execution_or_route_stubs():
     names = set(catalog.__all__) | set(providers.__all__)
-    allowed = {"ResourceFetcher", "CatalogResolution"}
+    allowed = {"ResourceFetcher", "CatalogResolution", "SetupRoute", "SetupRouteStep"}
     assert not {
         name
         for name in names

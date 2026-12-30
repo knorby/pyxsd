@@ -19,14 +19,25 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from .captures import InputCapture
 from .config import Limits, validate_provider_env_entry
-from .contracts import FileRef, Nonempty, SchemaRef, WireModel
+from .contracts import (
+    ExtensionGrantSpec,
+    ExtensionPolicyConfig,
+    FileRef,
+    Nonempty,
+    SchemaRef,
+    ToolFault,
+    WireModel,
+)
 from .errors import ToolError
 from .pipeline_contracts import (
+    CatalogOverrides,
+    CatalogRefId,
     OutputName,
     PipelineConfig,
     PipelineOutputRef,
     RouteId,
     TransformCatalogId,
+    validate_document_path,
     validate_output_directory,
     validate_output_name,
 )
@@ -119,6 +130,203 @@ class PipelineExecutionRequest(WireModel):
             raise ValueError("pipeline run requires exactly one of route_id or transform_ids")
         if self.route_id is not None and self.config.target_format is None:
             raise ValueError("pipeline run by route requires a target format")
+        return self
+
+
+class ExtensionOperationRequest(WireModel):
+    """One validated trusted-local operation description or invocation frame.
+
+    The frame carries canonical captured inputs, catalog policy selection and
+    launch-owned grant identities only. It never carries Python source,
+    arbitrary environment variables, caller filesystem paths as imports, or
+    live factory objects. The execution process rebuilds the catalog, grants
+    and document binding from these canonical values before invoking T15.
+    """
+
+    kind: Literal["extension-operation"] = "extension-operation"
+    request_id: str
+    capture: CaptureMessage
+    limits: Limits
+    action: Literal["describe", "call"]
+    target: CatalogRefId
+    document: FileRef
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+    catalog_overrides: CatalogOverrides = ()
+    catalog_grant: CatalogCacheGrant | None = None
+    extension_grants: Annotated[tuple[ExtensionGrantSpec, ...], Field(max_length=64)] = ()
+    extension_policy: ExtensionPolicyConfig | None = None
+    host_extension_policy: ExtensionPolicyConfig | None = None
+    select: Annotated[Nonempty, Field(max_length=4096)] | None = None
+    pointers: Annotated[tuple[str, ...], Field(max_length=1024)] = ()
+    operation_id: Nonempty | None = None
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    many: bool = False
+
+    @model_validator(mode="after")
+    def operation_shape(self) -> "ExtensionOperationRequest":
+        validate_document_path(self.document.path)
+        for ref in self.catalog_manifests:
+            validate_document_path(ref.path)
+        if len({item.collection for item in self.extension_grants}) != len(self.extension_grants):
+            raise ValueError("extension_grants must not repeat a collection")
+        if self.select is not None and self.pointers:
+            raise ValueError("select and pointers are mutually exclusive")
+        if self.action == "describe":
+            if self.operation_id is not None or self.arguments or self.many:
+                raise ValueError("describe accepts no operation_id, arguments, or many")
+        else:
+            if self.operation_id is None:
+                raise ValueError("call requires operation_id")
+            if self.select is None and not self.pointers:
+                raise ValueError("call requires select or at least one pointer")
+        return self
+
+
+class ExtensionValidationItem(WireModel):
+    """One resolved catalog target and captured input in a validation frame."""
+
+    document: FileRef
+    target: CatalogRefId
+    schema_ref: SchemaRef | None = None
+    extension_policy: ExtensionPolicyConfig
+
+    @model_validator(mode="after")
+    def item_paths(self) -> "ExtensionValidationItem":
+        validate_document_path(self.document.path)
+        if self.schema_ref is not None:
+            validate_document_path(self.schema_ref.source.path)
+            for ref in self.schema_ref.options.namespace_schemas.values():
+                validate_document_path(ref.path)
+        return self
+
+
+class ExtensionValidationRequest(WireModel):
+    """Trusted-local additive validation frame over one immutable capture.
+
+    Carries only capture identity, resolved catalog target IDs, verified policy
+    data and launch grant identities. It never carries Python code, factory
+    objects or caller environment.
+    """
+
+    kind: Literal["extension-validation"] = "extension-validation"
+    request_id: str
+    capture: CaptureMessage
+    limits: Limits
+    workspace_id: Nonempty
+    generation: Annotated[int, Field(ge=0)]
+    items: Annotated[tuple[ExtensionValidationItem, ...], Field(min_length=1, max_length=1024)]
+    catalog_manifests: Annotated[tuple[FileRef, ...], Field(max_length=32)] = ()
+    catalog_overrides: CatalogOverrides = ()
+    catalog_grant: CatalogCacheGrant | None = None
+    extension_grants: Annotated[tuple[ExtensionGrantSpec, ...], Field(max_length=64)] = ()
+    host_extension_policy: ExtensionPolicyConfig | None = None
+
+    @model_validator(mode="after")
+    def frame_shape(self) -> "ExtensionValidationRequest":
+        for ref in self.catalog_manifests:
+            validate_document_path(ref.path)
+        if len({item.collection for item in self.extension_grants}) != len(self.extension_grants):
+            raise ValueError("extension_grants must not repeat a collection")
+        return self
+
+
+class ExtensionValidationItemResult(WireModel):
+    """One per-target trusted validation outcome or typed fault."""
+
+    target: Nonempty
+    document: dict[str, JsonValue]
+    provenance: dict[str, JsonValue] = Field(default_factory=dict)
+    base_valid: bool | None = None
+    rules_valid: bool | None = None
+    effective_valid: bool | None = None
+    status: Literal["disabled", "complete", "incomplete", "stale"] | None = None
+    complete: bool = False
+    required_incomplete: bool = False
+    violation_count: Annotated[int, Field(ge=0)] = 0
+    matched_count: Annotated[int, Field(ge=0)] = 0
+    evaluated_count: Annotated[int, Field(ge=0)] = 0
+    policy: dict[str, JsonValue] = Field(default_factory=dict)
+    claims: list[dict[str, JsonValue]] = Field(default_factory=list)
+    base_report: dict[str, JsonValue] | None = None
+    report: dict[str, JsonValue] | None = None
+    fault: ToolFault | None = None
+
+    @model_validator(mode="after")
+    def result_shape(self) -> "ExtensionValidationItemResult":
+        if self.fault is None:
+            if self.status is None or self.report is None:
+                raise ValueError("completed item validation needs status and rule report")
+        elif (
+            self.report is not None
+            or self.base_report is not None
+            or self.base_valid is not None
+            or self.rules_valid is not None
+            or self.effective_valid is not None
+            or self.status is not None
+        ):
+            raise ValueError("faulted item validation carries only fault and identity")
+        return self
+
+
+class ExtensionValidationResult(WireModel):
+    """Trusted validation reply preserving request item order."""
+
+    items: Annotated[tuple[ExtensionValidationItemResult, ...], Field(strict=False)]
+
+
+class OperationFailureMessage(WireModel):
+    code: Nonempty
+    message: str
+
+
+class OperationItemMessage(WireModel):
+    location: dict[str, JsonValue]
+    revision: Nonempty
+    value: JsonValue = None
+    error: OperationFailureMessage | None = None
+
+    @model_validator(mode="after")
+    def outcome_shape(self) -> "OperationItemMessage":
+        if self.error is not None and self.value is not None:
+            raise ValueError("an operation item cannot have both a value and an error")
+        return self
+
+
+class OperationBatchMessage(WireModel):
+    operation_id: Nonempty
+    items: Annotated[tuple[OperationItemMessage, ...], Field(strict=False)] = ()
+    total: Annotated[int, Field(ge=0)]
+    complete: bool
+
+    @model_validator(mode="after")
+    def total_matches_items(self) -> "OperationBatchMessage":
+        if len(self.items) != self.total:
+            raise ValueError("operation batch total must equal its full item count")
+        return self
+
+
+class OperationDescriptionMessage(WireModel):
+    target: Nonempty
+    policy: dict[str, JsonValue]
+    operations: list[dict[str, JsonValue]] = Field(default_factory=list)
+    rules: list[dict[str, JsonValue]] = Field(default_factory=list)
+    members: list[dict[str, JsonValue]] = Field(default_factory=list)
+    prerequisites: list[str] = Field(default_factory=list)
+    claims: list[dict[str, JsonValue]] = Field(default_factory=list)
+
+
+class OperationExecutionResult(WireModel):
+    action: Literal["describe", "call"]
+    description: OperationDescriptionMessage | None = None
+    batch: OperationBatchMessage | None = None
+
+    @model_validator(mode="after")
+    def result_shape(self) -> "OperationExecutionResult":
+        if self.action == "describe":
+            if self.description is None or self.batch is not None:
+                raise ValueError("a describe result requires only description")
+        elif self.batch is None or self.description is not None:
+            raise ValueError("a call result requires only batch")
         return self
 
 
@@ -318,6 +526,74 @@ class TrustedLocalExecution:
                     os.killpg(process.pid, signal.SIGKILL)
                 await process.aclose()
         return bytes(output), process.returncode
+
+    async def run_operation(
+        self,
+        request: ExtensionOperationRequest,
+        *,
+        deadline: float | None,
+    ) -> dict[str, JsonValue]:
+        """Run one validated operation frame in a disposable trusted process."""
+        wire = request.model_copy(
+            update={
+                "capture": request.capture.model_copy(
+                    update={"root": str(Path(request.capture.root).resolve())}
+                )
+            }
+        )
+        with tempfile.TemporaryDirectory(prefix="operation-execution-", dir=self.root) as directory:
+            frame = encode_frame(wire, max_bytes=self.limits.request_bytes)
+            output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)
+            reply = self._decode_reply(output)
+            if reply is None or returncode != 0:
+                raise ToolError("ipc_protocol", "Execution ended without a complete result")
+            if not isinstance(reply.result, dict):
+                raise ToolError("ipc_protocol", "Execution returned malformed operation data")
+            try:
+                result = OperationExecutionResult.model_validate(reply.result)
+            except ValidationError as exc:
+                raise ToolError(
+                    "ipc_protocol", "Execution returned malformed operation data"
+                ) from exc
+            return result.model_dump(mode="json")
+
+    async def run_validation(
+        self,
+        request: ExtensionValidationRequest,
+        *,
+        deadline: float | None,
+    ) -> dict[str, JsonValue]:
+        """Run one validated extension validation frame in a trusted process.
+
+        :raises ToolError: When the process fails, returns a fault or replies
+            with malformed or protocol-inconsistent validation data.
+        """
+        wire = request.model_copy(
+            update={
+                "capture": request.capture.model_copy(
+                    update={"root": str(Path(request.capture.root).resolve())}
+                )
+            }
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="validation-execution-", dir=self.root
+        ) as directory:
+            frame = encode_frame(wire, max_bytes=self.limits.request_bytes)
+            output, returncode = await self._spawn(frame, deadline=deadline, cwd=directory)
+            reply = self._decode_reply(output)
+            if reply is None or returncode != 0:
+                raise ToolError(
+                    "ipc_protocol", "Execution ended without a complete validation result"
+                )
+            if not isinstance(reply.result, dict):
+                raise ToolError("ipc_protocol", "Execution returned malformed validation data")
+            try:
+                result = ExtensionValidationResult.model_validate(reply.result)
+            except ValidationError as exc:
+                raise ToolError(
+                    "ipc_protocol", "Execution returned malformed validation data"
+                ) from exc
+            return result.model_dump(mode="json")
 
     def _decode_reply(self, output: bytes) -> WorkerReply | None:
         if not output:

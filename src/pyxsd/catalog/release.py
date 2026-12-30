@@ -223,7 +223,7 @@ def load_release_index(formula: FormulaRecord) -> ReleaseIndex | None:
         raw = _package_resource_bytes(anchor, "release.json", _RELEASE_LIMIT)
     except ImportError as exc:
         raise BundleError(f"release index package {anchor!r} is not importable: {exc}") from exc
-    except OSError as exc:
+    except (CatalogDefinitionError, OSError) as exc:
         raise BundleError(f"release index in package {anchor!r} cannot be read: {exc}") from exc
     except ValueError as exc:
         raise BundleError(str(exc)) from exc

@@ -1,5 +1,6 @@
 """Catalog indexes: explicit and installed sources, overrides, and aliases."""
 
+import importlib
 import importlib.metadata
 import io
 import sys
@@ -28,6 +29,8 @@ from pyxsd.catalog import (
     ManifestStream,
     PackageCatalogSource,
     PackageLocator,
+    ResourceCache,
+    VerifiedResourceStore,
 )
 from pyxsd.catalog.registry import _index, _new_catalog
 from pyxsd.schemaless.errors import TomlLimitError, TomlParseError
@@ -37,15 +40,20 @@ ROOT = "catalog:demo/schema/root@1"
 OTHER = "catalog:demo/schema/other@1"
 RESOURCE = "catalog:demo/resource/base@1"
 ALIAS = "catalog:demo/schema/root"
-HEADER = 'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "r1"\n'
+HEADER = (
+    'catalog_version = 1\nmanifest_id = "demo/manifest"\n'
+    'namespace = "demo"\nmanifest_revision = "r1"\n'
+)
 DIGEST = "0" * 64
 _DEFAULT_DATA = HEADER.encode("utf-8")
 _DEFAULT_PACKAGE = PackageLocator("demo_pkg")
 
 
 def write(directory, name, body="", *, extra="", namespace="demo", revision="r1"):
+    manifest_id = f"{namespace}/{name.removesuffix('.toml')}"
     header = (
-        f"catalog_version = 1\nnamespace = {namespace!r}\nmanifest_revision = {revision!r}\n{extra}"
+        f"catalog_version = 1\nmanifest_id = {manifest_id!r}\n"
+        f"namespace = {namespace!r}\nmanifest_revision = {revision!r}\n{extra}"
     )
     path = directory / name
     path.write_text(header + body, encoding="utf-8")
@@ -93,12 +101,14 @@ def factory_module(name, factory):
     return module
 
 
-def install_package(root, name, body):
+def install_package(root, name, body, *, filename="core.toml", manifest_header=HEADER):
     package = root / name
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
-    (package / "core.toml").write_text(HEADER + body, encoding="utf-8")
-    return package
+    path = package / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(manifest_header + body, encoding="utf-8")
+    return path
 
 
 class StreamSource:
@@ -303,7 +313,40 @@ def test_an_installed_source_cannot_override():
         del sys.modules[module.__name__]
     message = str(caught.value)
     assert ROOT in message and "installed" in message
-    assert "installed:demo-dist:official:core.toml" in message
+    assert "installed:demo-dist:official:demo/manifest" in message
+
+
+def test_an_installed_package_rejects_absolute_resource_paths_before_any_host_read(
+    tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside.xml"
+    outside.write_bytes(b"host file")
+    body = (
+        f'[resources.base]\nrevision = "1"\npath = "{outside}"\n'
+        f'sha256 = "{DIGEST}"\nmedia_type = "text/plain"\n'
+    )
+    install_package(tmp_path, "fake_absolute_package", body)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    opened = []
+    real_open = Path.open
+
+    def spy(self, *args, **kwargs):
+        opened.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    try:
+        with pytest.raises(CatalogDefinitionError, match="package-relative") as caught:
+            Catalog.discover(
+                entry_points=lambda: [
+                    entry_point("fake_absolute_package", dist=("demo-dist", "3.0"))
+                ]
+            )
+    finally:
+        sys.modules.pop("fake_absolute_package", None)
+    assert caught.value.pointer == "/resources/base/path"
+    assert caught.value.path == ("path",)
+    assert opened and outside not in opened
 
 
 def test_an_override_must_define_its_id(tmp_path):
@@ -408,8 +451,8 @@ def test_two_installed_override_violations_are_aggregated_in_a_stable_order(tmp_
         del sys.modules[alpha.__name__]
         del sys.modules[beta.__name__]
     assert messages[0] == messages[1]
-    assert "installed:alpha:make:core.toml" in messages[0]
-    assert "installed:beta:make:core.toml" in messages[0]
+    assert "installed:alpha:make:demo/manifest" in messages[0]
+    assert "installed:beta:make:demo/manifest" in messages[0]
     assert messages[0].index("installed:alpha") < messages[0].index("installed:beta")
 
 
@@ -478,7 +521,7 @@ def test_discover_reads_explicit_sources_then_installed_sources(tmp_path, monkey
         sys.modules.pop("fake_discover_package", None)
     assert catalog.sources == (
         str(explicit),
-        "installed:demo-dist:official:core.toml",
+        "installed:demo-dist:official:demo/manifest",
     )
     assert catalog.get("catalog:demo/schema/explicit@1")
     assert catalog.get("catalog:demo/schema/installed@1")
@@ -497,7 +540,7 @@ def test_discover_reads_a_module_entry_point_as_installed_package(tmp_path, monk
         )
     finally:
         sys.modules.pop("fake_catalog_resources", None)
-    assert catalog.sources == ("installed:demo-dist:official:core.toml",)
+    assert catalog.sources == ("installed:demo-dist:official:demo/manifest",)
     record = catalog.get(ROOT)
     assert record.provenance.package == PackageLocator("fake_catalog_resources")
     assert record.provenance.manifest_path == "core.toml"
@@ -533,7 +576,7 @@ def test_a_factory_discovered_package_keeps_its_identity_across_host_roots(tmp_p
         sys.modules.pop("hosted_catalog", None)
     provenance = [catalog.get(ROOT).provenance for catalog in catalogs]
     assert provenance[0].source_id == provenance[1].source_id
-    assert provenance[0].source_id == "installed:demo-dist:official:core.toml"
+    assert provenance[0].source_id == "installed:demo-dist:official:demo/manifest"
     for record in provenance:
         assert (record.distribution, record.entry_point) == ("demo-dist", "official")
         assert record.package == PackageLocator("hosted_catalog")
@@ -574,7 +617,7 @@ def test_discover_default_uses_the_metadata_enumerator(tmp_path, monkeypatch):
         del sys.modules[module.__name__]
         sys.modules.pop("fake_default_package", None)
     assert calls == [{"group": "pyxsd.catalog"}]
-    assert catalog.sources == ("installed:demo-dist:official:core.toml",)
+    assert catalog.sources == ("installed:demo-dist:official:demo/manifest",)
 
 
 def test_explicit_manifest_errors_take_precedence_over_broken_entry_points(tmp_path):
@@ -595,6 +638,188 @@ def test_installed_arguments_are_validated_before_any_io(tmp_path):
         Catalog.discover([FileCatalogSource(missing)], installed=False, entry_points=["no"])
     with pytest.raises(TypeError, match="entry_points"):
         Catalog.discover([FileCatalogSource(missing)], entry_points=["no"])
+
+
+# -- logical manifest identity in installed sources -------------------------
+
+
+def test_installed_source_identity_uses_manifest_id_not_physical_path(tmp_path, monkeypatch):
+    package = tmp_path / "moved_alpha"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    first_manifest = package / "alpha" / "manifests" / "one.toml"
+    first_manifest.parent.mkdir(parents=True)
+    first_manifest.write_text(HEADER + resource() + schema(), encoding="utf-8")
+
+    other = tmp_path / "moved_beta"
+    other.mkdir()
+    (other / "__init__.py").write_text("", encoding="utf-8")
+    second_manifest = other / "beta" / "manifests" / "two.toml"
+    second_manifest.parent.mkdir(parents=True)
+    second_manifest.write_text(HEADER + resource() + schema(), encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    catalogs = []
+    modules = []
+    try:
+        for anchor in ("moved_alpha", "moved_beta"):
+            module = factory_module(
+                f"factory_{anchor}",
+                lambda anchor=anchor: PackageCatalogSource(anchor, recursive=True),
+            )
+            modules.append(module.__name__)
+            catalogs.append(
+                Catalog.discover(
+                    entry_points=lambda module=module: [entry_point(f"{module.__name__}:make")]
+                )
+            )
+    finally:
+        for name in modules:
+            sys.modules.pop(name, None)
+        for name in ("moved_alpha", "moved_beta"):
+            sys.modules.pop(name, None)
+        for name in (
+            "moved_alpha.alpha",
+            "moved_alpha.alpha.manifests",
+            "moved_beta.beta",
+            "moved_beta.beta.manifests",
+        ):
+            sys.modules.pop(name, None)
+    first, second = (catalog.get(ROOT) for catalog in catalogs)
+    assert first.provenance is not None and second.provenance is not None
+    assert first.provenance.source_id == second.provenance.source_id
+    assert first.provenance.source_id == "installed:demo-dist:official:demo/manifest"
+    assert first.provenance.manifest_path == "alpha/manifests/one.toml"
+    assert second.provenance.manifest_path == "beta/manifests/two.toml"
+    assert first.provenance.package == PackageLocator("moved_alpha")
+    assert second.provenance.package == PackageLocator("moved_beta")
+    assert (
+        catalogs[0].sources
+        == catalogs[1].sources
+        == ("installed:demo-dist:official:demo/manifest",)
+    )
+
+
+def test_direct_installed_package_source_uses_logical_identity(tmp_path, monkeypatch):
+    package = tmp_path / "direct_installed_package"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "core.toml").write_text(HEADER + resource() + schema(), encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        catalog = Catalog.load(
+            [
+                PackageCatalogSource(
+                    "direct_installed_package",
+                    distribution="demo-dist",
+                    entry_point="official",
+                )
+            ]
+        )
+    finally:
+        sys.modules.pop("direct_installed_package", None)
+    provenance = catalog.get(ROOT).provenance
+    assert provenance is not None
+    assert provenance.source_id == "installed:demo-dist:official:demo/manifest"
+    assert provenance.manifest_path == "core.toml"
+    assert catalog.sources == ("installed:demo-dist:official:demo/manifest",)
+
+
+def test_duplicate_logical_manifest_ids_in_one_factory_fail_in_any_order(tmp_path, monkeypatch):
+    first = install_package(tmp_path, "dup_first", resource("first"), filename="first.toml")
+    second = install_package(tmp_path, "dup_second", resource("second"), filename="second.toml")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    sources = [PackageCatalogSource("dup_first"), PackageCatalogSource("dup_second")]
+    messages = []
+    try:
+        for order in permutations((0, 1)):
+            module = factory_module(
+                "fake_logical_duplicate_factory",
+                lambda order=order: [sources[index] for index in order],
+            )
+            try:
+                with pytest.raises(CatalogConflict) as caught:
+                    Catalog.discover(
+                        entry_points=lambda module=module: [entry_point(f"{module.__name__}:make")]
+                    )
+            finally:
+                del sys.modules[module.__name__]
+            messages.append(str(caught.value))
+    finally:
+        sys.modules.pop("dup_first", None)
+        sys.modules.pop("dup_second", None)
+    assert messages[0] == messages[1]
+    message = messages[0]
+    assert "demo/manifest" in message
+    assert "installed:demo-dist:official:demo/manifest" in message
+    assert "dup_first:first.toml" in message and "dup_second:second.toml" in message
+    assert message.index("dup_first") < message.index("dup_second")
+    assert first is not None and second is not None
+
+
+def test_recursive_package_rejects_duplicate_logical_manifest_ids(tmp_path, monkeypatch):
+    package = tmp_path / "recursive_duplicate_package"
+    manifests = package / "foo" / "manifests"
+    manifests.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (manifests / "a.toml").write_text(HEADER + resource("first"), encoding="utf-8")
+    (manifests / "b.toml").write_text(HEADER + resource("second"), encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    module = factory_module(
+        "fake_recursive_duplicate_factory",
+        lambda: PackageCatalogSource("recursive_duplicate_package", recursive=True),
+    )
+    try:
+        with pytest.raises(CatalogConflict) as caught:
+            Catalog.discover(entry_points=lambda: [entry_point(f"{module.__name__}:make")])
+    finally:
+        del sys.modules[module.__name__]
+        for name in (
+            "recursive_duplicate_package",
+            "recursive_duplicate_package.foo",
+            "recursive_duplicate_package.foo.manifests",
+        ):
+            sys.modules.pop(name, None)
+    message = str(caught.value)
+    assert "demo/manifest" in message
+    assert "foo/manifests/a.toml" in message and "foo/manifests/b.toml" in message
+
+
+def test_recursive_package_resource_path_resolves_from_physical_package_root(tmp_path, monkeypatch):
+    anchor = "recursive_resource_package"
+    package = tmp_path / anchor
+    manifests = package / "foo" / "manifests"
+    assets = package / "foo" / "assets"
+    manifests.mkdir(parents=True)
+    assets.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    content = b"package asset bytes\n"
+    (assets / "data.txt").write_bytes(content)
+    manifest = (
+        'catalog_version = 1\nmanifest_id = "foo/schema"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n'
+        '[resources.base]\nrevision = "1"\npath = "foo/assets/data.txt"\n'
+        f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "text/plain"\n'
+    )
+    (manifests / "schema.toml").write_text(manifest, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        catalog = Catalog.load([PackageCatalogSource(anchor, recursive=True)])
+    finally:
+        for name in (anchor, f"{anchor}.foo", f"{anchor}.foo.manifests", f"{anchor}.foo.assets"):
+            sys.modules.pop(name, None)
+    record = catalog.resolve(RESOURCE)
+    assert record.provenance is not None
+    assert record.provenance.source_id == f"package:{anchor}:foo/manifests/schema.toml"
+    assert record.provenance.manifest_id == "foo/schema"
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    view = store.read_local(record, provenance=record.provenance)
+    assert view.read_bytes() == content
+    assert view.source == f"package:{anchor}:foo/assets/data.txt"
 
 
 # -- settings, extensions, and limits ----------------------------------------
@@ -658,7 +883,7 @@ def test_an_oversized_package_manifest_matches_the_bytes_message(tmp_path, monke
     with pytest.raises(TomlLimitError) as direct:
         ManifestReader.read(
             payload,
-            source_id="installed:demo-dist:official:core.toml",
+            source_id="package:fake_large_catalog:core.toml",
             limits=TomlLimits(max_bytes=64),
         )
     assert str(discovered.value) == str(direct.value)
@@ -1193,7 +1418,7 @@ def test_a_local_override_wins_over_an_installed_factory_record(tmp_path, monkey
     assert record.description == "local"
     assert catalog.sources == (
         str(local),
-        "installed:demo-dist:official:core.toml",
+        "installed:demo-dist:official:demo/manifest",
     )
     assert catalog.get(RESOURCE).provenance.entry_point == "official"
 

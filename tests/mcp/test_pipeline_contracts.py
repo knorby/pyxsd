@@ -57,6 +57,58 @@ def frame_of(value):
     return json.dumps(value.model_dump(mode="json"), separators=(",", ":")).encode() + b"\n"
 
 
+def test_implementation_selectors_and_identities_are_absent():
+    from pyxsd.mcp import pipeline_contracts, pipeline_service
+
+    implementation = "catalog:demo/implementation/legacy@1"
+    assert not hasattr(pipeline_contracts, "ImplementationCatalogId")
+    assert not hasattr(pipeline_service, "ImplementationCatalogId")
+    assert "implementation" not in PipelineConfig.model_fields
+    with pytest.raises(ValidationError):
+        config(implementation=implementation)
+    with pytest.raises(ValidationError):
+        operation(config=config(implementation=implementation))
+
+    document = FileRef(path="invoice.xml")
+    with pytest.raises(ValidationError):
+        pipeline_service.PipelineRoutesRequest(
+            workspace_id="ws",
+            document=document,
+            target_format=XHTML_ID,
+            implementation=implementation,
+        )
+    with pytest.raises(ValidationError):
+        pipeline_service.PipelineRunRequest(
+            workspace_id="ws",
+            document=document,
+            source_format=FORMAT_ID,
+            transform_ids=(TRANSFORM_ID,),
+            outputs=("result.xml",),
+            implementation=implementation,
+        )
+    with pytest.raises(ValidationError):
+        pipeline_service.CatalogLockRequest(
+            workspace_id="ws",
+            action="verify",
+            lock_json="{}",
+            implementation=implementation,
+        )
+    with pytest.raises(ValidationError):
+        pipeline_service.PipelineRoutesRequest(
+            workspace_id="ws",
+            document=document,
+            target_format=XHTML_ID,
+            implementation_id=implementation,
+        )
+    with pytest.raises(ValidationError):
+        pipeline_service.PipelineRoutesRequest(
+            workspace_id="ws",
+            document=document,
+            target_format=XHTML_ID,
+            transform_ids=(TRANSFORM_ID,),
+        )
+
+
 def test_config_serializes_exact_catalog_overrides():
     ids = (*(f"catalog:demo/format/name-{index}@1" for index in range(31)), TRANSFORM_ID)
     original = operation(config=config(catalog_overrides=ids))
@@ -64,6 +116,23 @@ def test_config_serializes_exact_catalog_overrides():
     assert isinstance(decoded, PipelineOperation)
     assert decoded.config.catalog_overrides == ids
     assert config().catalog_overrides == ()
+
+    formula_route = "formula-route-" + "c" * 64
+    decoded_route = decode_operation(
+        frame_of(
+            operation(
+                action="run",
+                route_id=formula_route,
+                config=config(target_format=XHTML_ID),
+                outputs=("result.xml",),
+                output_directory="/scoped",
+            )
+        ),
+        max_bytes=None,
+        role="clean",
+    )
+    assert isinstance(decoded_route, PipelineOperation)
+    assert decoded_route.route_id == formula_route
 
 
 @pytest.mark.parametrize(

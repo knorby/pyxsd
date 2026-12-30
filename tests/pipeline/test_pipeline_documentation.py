@@ -167,6 +167,8 @@ def _documented_commands(*docs: str) -> list[list[str]]:
                 stripped.startswith("pyxsd pipeline ")
                 or stripped.startswith("pyxsd catalog ")
                 or stripped.startswith("pyxsd providers ")
+                or stripped.startswith("pyxsd operations ")
+                or stripped.startswith("pyxsd validate ")
             ):
                 commands.append(stripped.removeprefix("pyxsd ").split())
     return commands
@@ -245,7 +247,11 @@ def test_public_api_modules_pin_only_supported_pipeline_roots():
 
 def test_documented_cli_commands_match_parser_and_cover_every_leaf():
     documented = _documented_commands(
-        "docs/pipelines.md", "docs/catalog.md", "docs/providers.md", "docs/mcp.md"
+        "docs/pipelines.md",
+        "docs/catalog.md",
+        "docs/providers.md",
+        "docs/mcp.md",
+        "docs/cli.md",
     )
     assert documented, "expected documented pipeline CLI commands"
     parser = _build_parser()
@@ -253,12 +259,21 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
         # Executing the documented command words against the real parser
         # proves every documented command and option exists.
         parser.parse_args(argv)
+        if argv[:2] == ["operations", "call"]:
+            assert any(flag in argv for flag in ("--select", "--pointer"))
+            assert "--operation" in argv
+        if "--select" in argv:
+            from pyxsd.schemaless.tree import _XmlPath
+
+            _XmlPath.parse(argv[argv.index("--select") + 1].strip("'\""))
     # Normalize: pipeline/providers/catalog leaves are (root, leaf) except
     # catalog lock and bundle leaves are (catalog, group, leaf).
     normalized = set()
     for argv in documented:
         if argv[:2] in (["catalog", "lock"], ["catalog", "bundle"]):
             normalized.add(tuple(argv[:3]))
+        elif argv[0] == "validate":
+            normalized.add(("validate",))
         else:
             normalized.add(tuple(argv[:2]))
     leaves = _parser_leaf_commands(parser)
@@ -268,7 +283,7 @@ def test_documented_cli_commands_match_parser_and_cover_every_leaf():
 
 def test_documented_pipeline_inspect_command_executes(tmp_path, capsys):
     (tmp_path / "catalog.toml").write_text(
-        'catalog_version = 1\nnamespace = "example"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "pipeline/test_pipeline_documentation/1"\nnamespace = "example"\nmanifest_revision = "1"\n\n'
         "[formats.invoice]\n"
         'revision = "1"\nrepresentation = "xdm-document"\n'
         'media_type = "application/xml"\nroot_local_names = ["invoice"]\n',
@@ -413,6 +428,38 @@ def test_cli_exit_codes_and_route_selection_are_documented():
         assert topic in normalized, topic
 
 
+def test_mcp_docs_document_the_explicit_catalog_fetch_network_boundary():
+    deployment = _normalized(_read("docs/mcp-deployment.md"))
+    for token in (
+        "offline",
+        "pyxsd_catalog_fetch",
+        "allow_network=true",
+        "remoteresourcepolicy",
+        "fetchmode.on_demand",
+        "httpclienttransport",
+        "schemalocation",
+        "include",
+        "import",
+        "no inspection, schema resolution, or route execution fetches implicitly",
+    ):
+        assert token in deployment, token
+    assert "offline by construction" not in deployment
+    assert "never selects `remoteresourcepolicy`" not in deployment
+    guide = _normalized(_read("docs/mcp.md"))
+    for token in (
+        "network transports:** none",
+        "pyxsd_catalog_fetch",
+        "allow_network=true",
+        "remoteresourcepolicy",
+        "fetchmode.on_demand",
+        "httpclienttransport",
+        "cache miss fails with fetch remediation",
+    ):
+        assert token in guide, token
+    assert "the server is wholly offline" not in guide
+    assert "no network loader" not in guide
+
+
 def test_mcp_pipeline_guidance_covers_artifacts_and_trust():
     normalized = _normalized(_read("docs/mcp.md"))
     for topic in (
@@ -426,6 +473,29 @@ def test_mcp_pipeline_guidance_covers_artifacts_and_trust():
     ):
         assert topic in normalized, topic
     assert "does not expose coordinated processing plans" not in normalized
+
+
+def test_pipelines_document_discovered_routes_without_implementation_selector():
+    pipelines = _normalized(_read("docs/pipelines.md"))
+    for token in (
+        "atomic transform",
+        "direct and indirect",
+        "step_transports",
+        "transform_id",
+        "formula_id",
+        "discovered",
+        "no implementation selector exists",
+        "never falls back",
+    ):
+        assert token in pipelines, token
+    mcp = _normalized(_read("docs/mcp.md"))
+    assert "no implementation selector" in mcp
+    assert "implementation` to consider" not in mcp
+    for page in ("docs/pipelines.md", "docs/catalog.md", "docs/mcp.md", "docs/cli.md"):
+        text = _read(page)
+        assert "--implementation" not in text, page
+        assert "implementation=" not in text, page
+        assert "implementation_id" not in text, page
 
 
 def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
@@ -450,17 +520,17 @@ def test_provider_guidance_has_no_automatic_install_or_version_lock_example():
 def test_catalog_lock_records_formula_selection_without_provider_releases():
     normalized = _normalized(_read("docs/catalog.md"))
     assert "resource-only" not in normalized
-    assert "lock version `2`" in normalized
-    assert "lock version `1`" in normalized
-    assert "resource_refs" in normalized and "steps" in normalized
-    assert "implementation" in normalized and "formula" in normalized
+    assert "lock_version = 1" in normalized
+    assert "lock_version = 2" not in normalized and "lock version `2`" not in normalized
+    assert "resource_refs" in normalized and "transforms" in normalized
+    assert "implementation field" in normalized and "formula" in normalized
     assert "provider release" in normalized
     assert "never" in normalized and "lock" in normalized
 
 
 def test_rendering_examples_link_the_invoice_family_by_data_source():
     rendering_examples = _read("docs/rendering-examples.md")
-    assert "examples/xrechnung" in rendering_examples
+    assert "github.com/knorby/pyxsd-catalog/" in rendering_examples
     assert "UBL" in rendering_examples
 
 
@@ -543,7 +613,7 @@ def test_documented_lock_examples_execute_with_typed_refs(tmp_path, capsys, doc)
     (tmp_path / "invoice.xsd").write_bytes(xsd)
     digest = hashlib.sha256(xsd).hexdigest()
     (tmp_path / "catalog.toml").write_text(
-        'catalog_version = 1\nnamespace = "example"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "pipeline/test_pipeline_documentation/2"\nnamespace = "example"\nmanifest_revision = "1"\n\n'
         "[formats.invoice]\n"
         'revision = "1"\nrepresentation = "xdm-document"\n'
         'media_type = "application/xml"\nroot_local_names = ["invoice"]\n\n'

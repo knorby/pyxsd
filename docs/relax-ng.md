@@ -465,6 +465,22 @@ compact agent view; component IDs filter routes and unknown IDs raise
 `KeyError`. Stub emission never calls `require_valid()`; a schema with
 compilation errors emits an explanatory comment instead.
 
+When compiled with `extensions=...`, stable route classes in both full and
+compact stubs also list their winning direct mixin methods and properties
+(including ordinary undecorated Python methods), and non-callable mixin
+attributes as field annotations. View-only members — `for_occurrence` mixins
+and `for_element(..., fallback="view")` on generic `RelaxNGElement` occurrences
+— are listed separately in conditional-view guidance comments, never as
+universal class members. A `fallback="view"` mixin that directly matched a
+stable route is on that route class and its stub block. Signatures never
+evaluate annotations or invoke properties/descriptors, and operation policy
+does not remove Python methods from typing. `schema.extension_snapshot`
+returns the frozen selection and `schema.unmatched_extensions` lists optional
+direct registrations that matched no stable route. On a parsed document,
+`doc.methods_at(address)` reports concrete direct and view winners, relabelling
+`fallback="view"` members to `selector.receiver == "view"` on generic
+occurrences. See {doc}`extensions` for selectors, rules and policies.
+
 Introspection lives in `pyxsd.relaxng.introspection`:
 
 - `describe_schema(schema)` returns starts, components, and dependencies.

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeAlias, overload
 
+import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
 from pyxsd.locations import PathStep
 from pyxsd.pipeline.values import (
@@ -23,6 +24,7 @@ __all__ = ["Occurrence", "OccurrenceSet", "PipelineDocument", "ValidatedXdmView"
 _TREE_REQUIRED = "exactly one XDM document or node"
 # Keep Python 3.15's dataclass inspection from triggering the lazy import.
 _OptionalResourceBag: TypeAlias = "_pipeline.ResourceBag | None"
+_OptionalCheckedDocument: TypeAlias = "_pyxsd.Document | None"
 
 
 @dataclass(frozen=True, slots=True, init=False, eq=False)
@@ -119,8 +121,10 @@ class ValidatedXdmView:
 
     The view holds one :class:`XdmDocument` or :class:`XdmNode` by identity and
     tuples the supplied section mappings in order. The source and section
-    mappings must have the exact declared pipeline value types. Invalid field
-    types raise :exc:`TypeError`; an empty action ID raises :exc:`ValueError`.
+    mappings must have the exact declared pipeline value types.
+    ``checked_document`` optionally retains the bound native document produced
+    by this validation. Invalid field types raise :exc:`TypeError`; an empty
+    action ID raises :exc:`ValueError`.
     """
 
     action_id: str
@@ -128,6 +132,9 @@ class ValidatedXdmView:
     source: DocumentProvenance
     schema_pool: object | None = None
     sections: tuple[SectionProvenance, ...] = ()
+    checked_document: _OptionalCheckedDocument = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.xdm, XdmNode):
@@ -138,6 +145,11 @@ class ValidatedXdmView:
                 raise TypeError("sections must contain SectionProvenance values")
         if type(self.source) is not DocumentProvenance:
             raise TypeError("source must be a DocumentProvenance")
+        if self.checked_document is not None:
+            from pyxsd.document import Document
+
+            if not isinstance(self.checked_document, Document):
+                raise TypeError("checked_document must be a Document or None")
         object.__setattr__(self, "sections", sections)
         object.__setattr__(self, "action_id", _nonempty_string(self.action_id, "action_id"))
 

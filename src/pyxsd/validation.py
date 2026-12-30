@@ -105,6 +105,8 @@ class ValidationIssue:
     constraint: ConstraintInfo | None = field(default=None, kw_only=True)
     details: dict[str, object] | None = field(default=None, kw_only=True)
     location_precision: LocationPrecision = field(default="unknown", kw_only=True)
+    #: Other exact source occurrences involved in this finding.
+    related_locations: tuple[IssueLocation, ...] = field(default=(), kw_only=True)
 
     def format(self) -> str:
         """Render the issue as one line, as shown by the CLI.
@@ -281,6 +283,14 @@ class ValidationReport:
                 issue if message == issue.message else replace(issue, message=message)
             )
 
+    def _add_issue(self, issue: ValidationIssue) -> None:
+        """Record a normalized issue with its complete occurrence evidence."""
+        if issue.severity is IssueSeverity.ERROR:
+            self._error_count += 1
+        else:
+            self._warning_count += 1
+        self._retain(issue)
+
     def _tighten_issue_retention(self, maximum: int | None) -> None:
         """Lower the retained-issue budget without replacing an existing bound.
 
@@ -383,6 +393,11 @@ class ValidationReport:
                     "constraint": _diagnostic_value(issue.constraint),
                     "details": _diagnostic_value(issue.details),
                     "location_precision": issue.location_precision,
+                    **(
+                        {"related_locations": _diagnostic_value(issue.related_locations)}
+                        if issue.related_locations
+                        else {}
+                    ),
                 }
                 for issue in self._issues
             ],
@@ -484,6 +499,8 @@ def _diagnostic_value(value: object) -> object:
         }
         if value.span is not None:
             data_encoded["span"] = _diagnostic_value(value.span)
+        if hasattr(value, "document_index") and value.document_index is not None:
+            data_encoded["document_index"] = value.document_index
         return data_encoded
     if isinstance(value, IssueLocation):
         encoded: dict[str, object] = {

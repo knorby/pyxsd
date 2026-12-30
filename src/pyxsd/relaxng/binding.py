@@ -25,8 +25,15 @@ from types import MappingProxyType
 from typing import Any, cast, overload
 from unicodedata import normalize
 
+from pyxsd._extension_selection import (
+    ExtensionRegistration,
+    ExtensionSnapshot,
+    _diagnostic,
+    _winning_mixins,
+)
 from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import local_name, namespace_of
+from pyxsd.operations import _class_dict, _merged_mro, _mro
 from pyxsd.relaxng.contracts import ScalarContract
 from pyxsd.relaxng.datatypes import DatatypeContext
 from pyxsd.relaxng.errors import AmbiguousValueError, StaleInterpretationError
@@ -453,6 +460,113 @@ def _class_base_name(route: RouteContract) -> str:
     return _safe_class_name(_sanitize_identifier(local))
 
 
+#: Class metadata that a layout-neutral mixin may declare; not API members.
+_MIXIN_METADATA = frozenset(
+    {
+        "__annotations__",
+        "__doc__",
+        "__firstlineno__",
+        "__module__",
+        "__qualname__",
+        "__slots__",
+        "__static_attributes__",
+        "__type_params__",
+    }
+)
+
+#: Instance allocation and lifecycle hooks that cannot coexist with a
+#: generated projection class or a read-only occurrence view.
+_MIXIN_LIFECYCLE = frozenset(
+    {
+        "__class__",
+        "__deepcopy__",
+        "__del__",
+        "__delattr__",
+        "__dict__",
+        "__getattribute__",
+        "__getstate__",
+        "__init__",
+        "__init_subclass__",
+        "__new__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__set_name__",
+        "__setattr__",
+        "__setstate__",
+        "__subclasshook__",
+        "__weakref__",
+    }
+)
+
+#: Names created in every generated projection class namespace.
+_GENERATED_INTERNAL_NAMES = frozenset(
+    {
+        "__getitem__",
+        "_relaxng_assignable_fields_",
+        "_relaxng_encoding_patterns_",
+        "_relaxng_fields_",
+        "_relaxng_plan_fingerprint_",
+        "_relaxng_route_",
+        "_relaxng_route_id_",
+        "_relaxng_scalar_descriptor_",
+        "_relaxng_scalar_field_",
+        "_relaxng_wildcards_",
+    }
+)
+
+
+def _route_generated_names(route: RouteContract) -> frozenset[str]:
+    """Return every member name the generated class for *route* publishes."""
+    aliases = {contract.alias for contract in route.attributes.values()}
+    aliases.update(contract.alias for contract in route.children.values())
+    names = set(aliases) | set(_GENERATED_INTERNAL_NAMES)
+    if route.content.scalar_contracts:
+        names.add(_scalar_field_name(aliases))
+    return frozenset(names)
+
+
+def _reserved_mixin_names(route: RouteContract) -> frozenset[str]:
+    """Return generated, lexical-tree and metadata names mixins must not define."""
+    names = set(_route_generated_names(route))
+    for owner in _mro(RelaxNGElement):
+        if owner is not object:
+            names.update(_class_dict(owner))
+    names.update(_MIXIN_METADATA)
+    return frozenset(names)
+
+
+def _mixin_layout_error(
+    mixin: type,
+    reserved: frozenset[str],
+    route_id: str,
+    labels: str,
+) -> PyXSDError | None:
+    """Return the first layout, lifecycle or reserved-name violation."""
+    if RelaxNGElement in _mro(mixin):
+        reason = "direct projection mixins cannot inherit RelaxNGElement"
+        return PyXSDError(_diagnostic("rng", "compile", labels, f"route {route_id!r}: {reason}"))
+    for owner in _mro(mixin)[:-1]:
+        if _class_dict(owner).get("__slots__") not in ((), []):
+            reason = f"mixin {owner.__qualname__} requires __slots__ = () throughout"
+            return PyXSDError(
+                _diagnostic("rng", "compile", labels, f"route {route_id!r}: {reason}")
+            )
+        for name in _class_dict(owner):
+            if name in _MIXIN_METADATA:
+                continue
+            if name in _MIXIN_LIFECYCLE:
+                reason = f"mixin {owner.__qualname__} defines lifecycle member {name!r}"
+                return PyXSDError(
+                    _diagnostic("rng", "compile", labels, f"route {route_id!r}: {reason}")
+                )
+            if name in reserved:
+                reason = f"mixin {owner.__qualname__} defines reserved member {name!r}"
+                return PyXSDError(
+                    _diagnostic("rng", "compile", labels, f"route {route_id!r}: {reason}")
+                )
+    return None
+
+
 def _module_name(plan: ProjectionPlan) -> str:
     """Return a deterministic module identity carrying the plan fingerprint."""
     token = plan.grammar_fingerprint.rsplit(":", 1)[-1]
@@ -485,6 +599,262 @@ def _scalar_field_name(used: set[str]) -> str:
     return name
 
 
+class _RelaxNGSelection:
+    """One frozen RELAX NG selection owned by a compiled schema.
+
+    The selection resolves direct selectors to stable exact-name routes and
+    ``for_route`` IDs, validates route classes before any lexical node changes
+    class, and supplies occurrence-view classes.  Its class matches retain
+    the concrete generated classes, never transient ids.
+    """
+
+    __slots__ = (
+        "_class_matches",
+        "_fallback_selectors",
+        "_occurrence_paths",
+        "_route_cache",
+        "_unmatched",
+        "_view_classes",
+        "_view_lock",
+        "snapshot",
+    )
+
+    def __init__(self, snapshot: ExtensionSnapshot) -> None:
+        from pyxsd.schemaless.tree import _XmlPath
+
+        self.snapshot = snapshot
+        registrations = snapshot.registrations
+        self._occurrence_paths = tuple(
+            (index, _XmlPath.parse(cast(str, selector.arguments[0])))
+            for index, entry in enumerate(registrations)
+            if (selector := entry.selector).kind == "for_occurrence"
+        )
+        self._fallback_selectors = tuple(
+            (index, cast(str, selector.arguments[0]))
+            for index, entry in enumerate(registrations)
+            if (selector := entry.selector).kind == "for_element"
+            and selector.arguments[1] == "view"
+        )
+        self._class_matches: dict[type, tuple[int, ...]] = {}
+        self._route_cache: dict[str, tuple[int, ...]] = {}
+        self._view_classes: dict[tuple[int, ...], type[Any]] = {}
+        self._view_lock = threading.Lock()
+        self._unmatched: tuple[ExtensionRegistration, ...] = ()
+
+    def route_indices(self, route: RouteContract) -> tuple[int, ...]:
+        """Return registration indices that directly match one stable route."""
+        cached = self._route_cache.get(route.route_id)
+        if cached is not None:
+            return cached
+        indices = []
+        if route.generic_reason is None:
+            for index, entry in enumerate(self.snapshot.registrations):
+                selector = entry.selector
+                matched = (
+                    selector.kind == "for_element" and route.expanded_name == selector.arguments[0]
+                ) or (selector.kind == "for_route" and route.route_id == selector.arguments[0])
+                if matched:
+                    indices.append(index)
+        result = tuple(indices)
+        self._route_cache[route.route_id] = result
+        return result
+
+    def selector_labels(self, indices: tuple[int, ...]) -> str:
+        """Return the diagnostic selector labels for registration *indices*."""
+        return ", ".join(self.snapshot.registrations[index].selector._label() for index in indices)
+
+    def validate_route(self, route: RouteContract, indices: tuple[int, ...]) -> None:
+        """Check every directly added base before a route class is built."""
+        entries = self.snapshot.registrations
+        labels = self.selector_labels(indices)
+        reserved = _reserved_mixin_names(route)
+        mixins = _winning_mixins(entries[index] for index in reversed(indices))
+        for mixin in mixins:
+            error = _mixin_layout_error(mixin, reserved, route.route_id, labels)
+            if error is not None:
+                raise error
+        try:
+            _merged_mro((*mixins, RelaxNGElement))
+        except TypeError as exc:
+            reason = " ".join(str(exc).split())
+            raise PyXSDError(
+                _diagnostic("rng", "compile", labels, f"route {route.route_id!r}: {reason}")
+            ) from exc
+
+    def route_mixins(self, route: RouteContract) -> tuple[type, ...]:
+        """Return the winning direct mixins for *route* in MRO order."""
+        entries = self.snapshot.registrations
+        return _winning_mixins(entries[index] for index in reversed(self.route_indices(route)))
+
+    def validate_plan(self, plan: ProjectionPlan) -> None:
+        """Validate selectors, required matches and every selected route class."""
+        from pyxsd.extension_views import _check_xml_view_mixin
+
+        registrations = self.snapshot.registrations
+        for entry in registrations:
+            selector = entry.selector
+            if selector.kind == "for_route":
+                route_id = cast(str, selector.arguments[0])
+                if route_id not in plan.routes:
+                    raise PyXSDError(
+                        _diagnostic(
+                            "rng",
+                            "compile",
+                            selector._label(),
+                            f"unknown route ID {route_id!r}",
+                        )
+                    )
+            if selector.kind == "for_element" and selector.arguments[1] == "view":
+                _check_xml_view_mixin(entry.mixin, "rng", selector._label())
+        matched_direct: set[int] = set()
+        for route in plan.routes.values():
+            indices = self.route_indices(route)
+            if not indices:
+                continue
+            self.validate_route(route, indices)
+            matched_direct.update(indices)
+        unmatched: list[ExtensionRegistration] = []
+        for index, entry in enumerate(registrations):
+            selector = entry.selector
+            if selector.kind not in ("for_element", "for_route"):
+                continue
+            if index in matched_direct:
+                continue
+            if selector.required:
+                raise PyXSDError(
+                    _diagnostic("rng", "compile", selector._label(), "no required route matched")
+                )
+            unmatched.append(entry)
+        self._unmatched = tuple(unmatched)
+
+    @property
+    def unmatched(self) -> tuple[ExtensionRegistration, ...]:
+        """Optional direct declarations that matched no stable route."""
+        return self._unmatched
+
+    def class_created(self, cls: type, indices: tuple[int, ...]) -> None:
+        """Record the concrete selectors that produced generated class *cls*."""
+        if indices:
+            self._class_matches[cls] = indices
+
+    def direct_matches(self, cls: type) -> tuple[int, ...]:
+        """Return registration indices for generated direct class *cls*."""
+        if not self._class_matches:
+            return ()
+        indices: set[int] = set()
+        for owner in _mro(cls):
+            found = self._class_matches.get(owner)
+            if found is not None:
+                indices.update(found)
+        return tuple(sorted(indices))
+
+    def view_class(self, indices: tuple[int, ...]) -> type[Any]:
+        """Return the cached XmlView subclass for occurrence registrations."""
+        from pyxsd.extension_views import XmlView
+
+        if not indices:
+            return XmlView
+        entries = self.snapshot.registrations
+        mixins = _winning_mixins(entries[index] for index in sorted(indices, reverse=True))
+        key = tuple(map(id, mixins))
+        with self._view_lock:
+            cached = self._view_classes.get(key)
+            if cached is not None:
+                return cached
+            try:
+                cls = type("XmlOccurrenceView", (*mixins, XmlView), {"__slots__": ()})
+            except TypeError as exc:
+                labels = ", ".join(entries[index].selector._label() for index in indices)
+                reason = " ".join(str(exc).split())
+                raise PyXSDError(_diagnostic("rng", "load", labels, reason)) from exc
+            self._view_classes[key] = cls
+            return cls
+
+    def document_view(self, document: Any) -> _RelaxNGXmlSelection:
+        """Bind this frozen selection to one document's occurrence lookups."""
+        return _RelaxNGXmlSelection(self, document)
+
+
+class _RelaxNGXmlSelection:
+    """Per-document view lookup over one frozen RELAX NG selection."""
+
+    __slots__ = ("_document", "_selection")
+
+    def __init__(self, selection: _RelaxNGSelection, document: Any) -> None:
+        self._selection = selection
+        self._document = document
+
+    @property
+    def snapshot(self) -> ExtensionSnapshot:
+        """The frozen extension registrations for this document."""
+        return self._selection.snapshot
+
+    def direct_matches(self, cls: type) -> tuple[int, ...]:
+        """Return direct registration indices for the generated node class."""
+        return self._selection.direct_matches(cls)
+
+    def validate_required(self, document: Any) -> None:
+        """Check required occurrence selectors against the current tree."""
+        self._document = document
+        root = document.root
+        for index, path in self._selection._occurrence_paths:
+            selector = self.snapshot.registrations[index].selector
+            if not selector.required:
+                continue
+            found = next(
+                path.elements(
+                    root,
+                    lambda node: node._name_,
+                    lambda node: node._children_,
+                ),
+                None,
+            )
+            if found is None:
+                raise PyXSDError(
+                    _diagnostic(
+                        "rng",
+                        "load",
+                        selector._label(),
+                        "no required occurrence matched",
+                    )
+                )
+
+    def _node_at(self, path: Any) -> Any:
+        # Paths are exact current-tree addresses built by view lookup.
+        node = self._document.root
+        for step in path[1:]:
+            matches = [child for child in node._children_ if child._name_ == step.name]
+            node = matches[step.index - 1]
+        return node
+
+    def _generic_typed_occurrence(self, path: Any) -> bool:
+        if getattr(self._document, "binding_evidence", None) is None:
+            return False
+        node = self._node_at(path)
+        return type(node) is RelaxNGElement
+
+    def matches(self, path: Any) -> tuple[int, ...]:
+        """Return occurrence and generic-fallback registration indices."""
+        selected = self._selection
+        indices = [
+            index
+            for index, selector_path in selected._occurrence_paths
+            if selector_path.matches(path, None)
+        ]
+        if selected._fallback_selectors and self._generic_typed_occurrence(path):
+            name = path[-1].name
+            indices.extend(
+                index
+                for index, fallback_name in selected._fallback_selectors
+                if fallback_name == name
+            )
+        return tuple(sorted(indices))
+
+    def class_for(self, path: Any) -> type[Any]:
+        """Return the XmlView class for the selectors matching *path*."""
+        return self._selection.view_class(self.matches(path))
+
+
 class ProjectionClassFactory:
     """Build and cache one generated class per stable route in a plan.
 
@@ -494,19 +864,25 @@ class ProjectionClassFactory:
     qualified name because their projection fingerprint is the same; distinct
     plans append different fingerprint tokens.  Consumers must cache class
     objects, never FQN strings.  Generic routes resolve to the generic lexical
-    class.
+    class.  A factory owns at most one frozen extension selection; classes
+    from different selections are never shared.
     """
 
-    __slots__ = ("__weakref__", "_classes", "_lock", "_module", "_names", "_plan")
+    __slots__ = ("__weakref__", "_classes", "_lock", "_module", "_names", "_plan", "_selection")
 
-    def __init__(self, plan: ProjectionPlan) -> None:
+    def __init__(
+        self, plan: ProjectionPlan, *, _selection: _RelaxNGSelection | None = None
+    ) -> None:
         if not isinstance(plan, ProjectionPlan):
             raise TypeError("ProjectionClassFactory requires a ProjectionPlan")
+        if _selection is not None and not isinstance(_selection, _RelaxNGSelection):
+            raise TypeError("ProjectionClassFactory selection must be a RELAX NG selection")
         self._plan = plan
         self._classes: dict[str, type[RelaxNGElement]] = {}
         self._lock = threading.Lock()
         self._module = _module_name(plan)
         self._names = _class_names(plan)
+        self._selection = _selection
 
     @property
     def plan(self) -> ProjectionPlan:
@@ -539,6 +915,14 @@ class ProjectionClassFactory:
             return generated
 
     def _build(self, route: RouteContract, name: str) -> type[RelaxNGElement]:
+        selection = self._selection
+        indices: tuple[int, ...] = ()
+        mixins: tuple[type, ...] = ()
+        if selection is not None:
+            indices = selection.route_indices(route)
+            if indices:
+                selection.validate_route(route, indices)
+                mixins = selection.route_mixins(route)
         wildcards = tuple(contract for contract in route.wildcards if contract.role == "child")
 
         def lookup(instance: RelaxNGElement, key: str | object) -> ChildSequence | WildcardChildren:
@@ -589,26 +973,51 @@ class ProjectionClassFactory:
         namespace["_relaxng_scalar_descriptor_"] = (
             None if scalar_field is None else namespace[scalar_field]
         )
-        return type(name, (RelaxNGElement,), namespace)
+        if mixins:
+            try:
+                generated = type(name, (*mixins, RelaxNGElement), namespace)
+            except TypeError as exc:
+                reason = " ".join(str(exc).split())
+                raise PyXSDError(
+                    _diagnostic(
+                        "rng",
+                        "compile",
+                        cast(_RelaxNGSelection, selection).selector_labels(indices),
+                        f"route {route.route_id!r}: {reason}",
+                    )
+                ) from exc
+        else:
+            generated = type(name, (RelaxNGElement,), namespace)
+        if selection is not None:
+            selection.class_created(generated, indices)
+        return generated
 
 
 _LOCK = threading.Lock()
 _FACTORY_ATTRIBUTE = "_relaxng_projection_factory"
 
 
-def projection_class_factory(plan: ProjectionPlan) -> ProjectionClassFactory:
+def projection_class_factory(
+    plan: ProjectionPlan, selection: _RelaxNGSelection | None = None
+) -> ProjectionClassFactory:
     """Return the one factory attached to *plan*.
 
     The plan retains its factory, so any live plan object preserves class
     identity even when no caller holds the factory directly.  Equivalent
     separately compiled plans remain separate factories, preserving
-    per-schema class identity.
+    per-schema class identity.  Callers that pass a frozen extension
+    *selection* get a factory owned by that selection; a plan never reuses a
+    factory created for another selection.
     """
     with _LOCK:
         factory = getattr(plan, _FACTORY_ATTRIBUTE, None)
         if factory is None:
-            factory = ProjectionClassFactory(plan)
+            factory = ProjectionClassFactory(plan, _selection=selection)
             object.__setattr__(plan, _FACTORY_ATTRIBUTE, factory)
+        elif selection is not None and factory._selection is not selection:
+            raise ValueError(
+                "the projection class factory belongs to a different extension selection"
+            )
         return factory
 
 
@@ -684,18 +1093,21 @@ def bind_projection(
         raise ValueError("the projection class factory belongs to a different plan")
     _require_owned_evidence(root, plan, evidence)
     stack: list[tuple[RelaxNGElement, str | None]] = [(root, _root_route(plan, root._name_))]
+    prepared: list[tuple[RelaxNGElement, type[RelaxNGElement]]] = []
     while stack:
         node, route_id = stack.pop()
         route = plan.routes[route_id] if route_id is not None else None
         target = RelaxNGElement if route_id is None else factory.class_for(route_id)
-        if node.__class__ is not target:
-            node.__class__ = target
+        prepared.append((node, target))
         if route is None:
             for child in node._children_:
                 stack.append((child, None))
             continue
         for child in node._children_:
             stack.append((child, _child_route(plan, route, child._name_)))
+    for node, target in prepared:
+        if node.__class__ is not target:
+            node.__class__ = target
     return root
 
 

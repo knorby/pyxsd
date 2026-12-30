@@ -28,6 +28,7 @@ from pyxsd.remote import RemoteResourcePolicy
 
 MANIFEST = """
 catalog_version = 1
+manifest_id = "nvdl/test_extension_compiler/1"
 namespace = "demo"
 manifest_revision = "1"
 

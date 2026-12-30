@@ -16,6 +16,7 @@ from .services.comparison import ComparisonService
 from .services.conversion import ConversionService
 from .services.exploration import ExplorationService
 from .services.models import ModelService
+from .services.operations import OperationsService
 from .services.records import RecordService
 from .skill_extension import SkillsExtension
 from .storage import Storage
@@ -43,8 +44,22 @@ class Services:
                 excluded_source_root=settings.state_dir if settings.persist else None,
             )
             audit = AuditLogger()
+            self.pipeline = PipelineService(
+                self.inputs,
+                self.pool,
+                outputs=self.outputs,
+                execution_backend=settings.execution_backend,
+                provider_env=settings.provider_env,
+                extension_policy=settings.extension_policy(),
+                extension_grants=settings.extension_grant_specs(),
+            )
             self.exploration = ExplorationService(
-                self.inputs, self.pool, outputs=self.outputs, audit=audit
+                self.inputs,
+                self.pool,
+                outputs=self.outputs,
+                audit=audit,
+                settings=settings,
+                pipeline=self.pipeline,
             )
             self.models = ModelService(self.inputs, self.pool, outputs=self.outputs)
             self.conversion = ConversionService(self.inputs, self.pool, outputs=self.outputs)
@@ -61,12 +76,13 @@ class Services:
                 self.outputs,
                 backend=settings.execution_backend,
             )
-            self.pipeline = PipelineService(
+            self.operations = OperationsService(
                 self.inputs,
                 self.pool,
                 outputs=self.outputs,
-                execution_backend=settings.execution_backend,
-                provider_env=settings.provider_env,
+                pipeline=self.pipeline,
+                settings=settings,
+                audit=audit,
             )
         except BaseException:
             self.storage.close()

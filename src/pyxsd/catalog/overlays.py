@@ -28,6 +28,7 @@ from pyxsd.schemaless.toml_values import NativeTomlValue, encode_toml
 
 __all__ = [
     "AddAction",
+    "ExtensionScope",
     "OverlayOperation",
     "ProfileOverlay",
     "RemoveAction",
@@ -286,6 +287,19 @@ def _toml_action(action: ActionSpec) -> NativeTomlValue:
     while pending:
         pending.pop()()
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionScope:
+    """Identify one validation action in a profile invocation.
+
+    ``profile`` is the canonical profile ID or an overlay applied to that
+    profile. ``action`` names a validate action, a bind action, or a unique
+    binding port. A bind resolves back to its validate action.
+    """
+
+    profile: CatalogId | ResolvedProfile
+    action: str
 
 
 @dataclass(frozen=True, slots=True, init=False)

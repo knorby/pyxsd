@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.sources import ManifestOffer, ManifestStream
+    from pyxsd.extension_validation import ExtensionValidation
     from pyxsd.formats.xhtml import XhtmlInspection
     from pyxsd.namespaces import NamespaceContext
     from pyxsd.pipeline.documents import PipelineDocument
@@ -644,13 +645,11 @@ def _build_scene(
     from pyxsd.catalog.cache import ResourceCache
     from pyxsd.catalog.policy import CatalogResourcePolicy
     from pyxsd.catalog.records import ProviderRecord
-    from pyxsd.catalog.registry import Catalog
     from pyxsd.catalog.resources import VerifiedResourceStore
     from pyxsd.catalog.settings import FetchMode
     from pyxsd.catalog.sources import ManifestOffer
-    from pyxsd.pipeline._formula_setup import _FORMULA_ROUTE_PREFIX
     from pyxsd.pipeline.facade import Pipeline
-    from pyxsd.pipeline.xslt import XsltProvider
+    from pyxsd.pipeline.xslt import _register_builtin_xslt
     from pyxsd.providers.registry import ProviderRegistry
 
     capture = capture_from_wire(operation.capture)
@@ -695,7 +694,18 @@ def _build_scene(
                     base_directory=str((capture.root / ref.path).parent),
                 )
             )
-    catalog = Catalog.discover(sources=[_BytesSource(offers, config.catalog_overrides)])
+    from .services.operations import build_catalog_with_grants
+
+    host_policy: Any = (
+        config.host_extension_policy.to_policy()
+        if config.host_extension_policy is not None
+        else None
+    )
+    catalog = build_catalog_with_grants(
+        [_BytesSource(offers, config.catalog_overrides)],
+        host_policy=host_policy,
+        grant_specs=config.extension_grants,
+    )
     check_workspace_catalog(catalog, [offer.source_id for offer in offers])
     cache = object.__new__(ResourceCache)
     grant = operation.catalog_grant
@@ -740,16 +750,7 @@ def _build_scene(
         entry_points=None if trusted else lambda: [],
         environment=environment_slices,
     )
-    formula_route = config.formula is not None or (
-        operation.route_id is not None and operation.route_id.startswith(_FORMULA_ROUTE_PREFIX)
-    )
-    for record in catalog.records.values():
-        if (
-            isinstance(record, ProviderRecord)
-            and "transform.xslt" in record.capabilities
-            and (not formula_route or record.entry_point == "pyxsd.pipeline.xslt:XsltProvider")
-        ):
-            registry.register(record, XsltProvider)
+    _register_builtin_xslt(catalog, registry)
     pipeline = Pipeline(
         catalog=catalog,
         providers=registry,
@@ -1006,6 +1007,131 @@ def _write_output(
     )
 
 
+def _format_label(value: Any) -> str:
+    return value.catalog_id or value.media_type
+
+
+def _align_setup_routes(report: Any, routes: Any) -> Any:
+    """Project the core setup report onto the document's discovered route IDs."""
+    from pyxsd.catalog.preflight import SetupInstruction, SetupRoute, SetupRouteStep
+
+    by_chain = {tuple(step.transform_id for step in route.steps): route for route in report.routes}
+    aligned = []
+    for candidate in (*routes.available, *routes.blocked):
+        chain = tuple(str(step.transform_id) for step in candidate.steps)
+        base = by_chain.get(chain)
+        steps = tuple(
+            SetupRouteStep(str(step.transform_id), transport, step.requirement_ids)
+            for step, transport in zip(candidate.steps, candidate.step_transports, strict=True)
+        )
+        formats = (
+            (
+                _format_label(candidate.steps[0].input_format),
+                *(_format_label(step.output_format) for step in candidate.steps),
+            )
+            if candidate.steps
+            else ()
+        )
+        if candidate.eligibility == "ineligible":
+            # No local setup or trusted rerun can make the route selectable, so
+            # only its structural reasons are reported and no retry is offered.
+            state: Any = "ineligible"
+            instructions = tuple(
+                SetupInstruction(None, item.summary) for item in candidate.structural_remediation
+            )
+        else:
+            state = "available" if candidate.status == "available" else "blocked"
+            if state == "blocked":
+                base_instructions = base.instructions if base is not None else ()
+                candidate_instructions = tuple(
+                    SetupInstruction(None, item.summary) for item in candidate.remediation
+                )
+                instructions = tuple(dict.fromkeys((*base_instructions, *candidate_instructions)))
+            else:
+                instructions = ()
+        aligned.append(
+            SetupRoute(
+                candidate.id,
+                state,
+                steps,
+                formats,
+                instructions,
+                base.resource_ids if base is not None else (),
+            )
+        )
+    return replace(report, routes=tuple(aligned))
+
+
+def _setup_preflight(scene: _Scene) -> Any:
+    from pyxsd.catalog.preflight import FormulaPreflight
+
+    return FormulaPreflight(
+        scene.catalog,
+        scene.store,
+        providers=getattr(scene.pipeline, "_providers", None),
+        settings=scene.catalog.settings,
+        policy=scene.catalog_policy,
+    )
+
+
+def _formula_setup_payload(
+    scene: _Scene, formula: str, routes: Any, *, trusted: bool = True
+) -> dict[str, JsonValue]:
+    report = _setup_preflight(scene).check(
+        formula,
+        extension_policy=_extension_policy_input(scene.operation.config),
+        trusted=trusted,
+    )
+    report = _align_setup_routes(report, routes)
+    return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+
+
+def _candidate_setup_payload(
+    scene: _Scene,
+    candidate: Any,
+    remediation: Sequence[Any],
+    *,
+    trusted: bool = False,
+) -> dict[str, JsonValue]:
+    from pyxsd.catalog.records import TransformRecord
+
+    preflight = _setup_preflight(scene)
+    records: list[TransformRecord] = []
+    for step in candidate.steps:
+        record = scene.catalog.records.get(step.transform_id)
+        if not isinstance(record, TransformRecord):
+            report = preflight.check_route_steps(
+                candidate.id,
+                candidate.steps,
+                transports=candidate.step_transports,
+                remediation=remediation,
+            )
+            return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+        records.append(record)
+    report = preflight.check_chain(
+        tuple(records),
+        route_id=candidate.id,
+        trusted=trusted,
+        remediation=remediation,
+    )
+    return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+
+
+def _chain_setup_payload(
+    scene: _Scene,
+    operation: PipelineOperation,
+    *,
+    trusted: bool = False,
+    remediation: Sequence[Any] = (),
+) -> dict[str, JsonValue]:
+    report = _setup_preflight(scene).check_chain(
+        tuple(operation.transform_ids),
+        trusted=trusted,
+        remediation=remediation,
+    )
+    return cast(dict[str, JsonValue], _jsonable(asdict(report)))
+
+
 def _precheck_chain_output(scene: _Scene, operation: PipelineOperation) -> None:
     from pyxsd.catalog.ids import CatalogRef
     from pyxsd.catalog.records import TransformRecord
@@ -1034,7 +1160,59 @@ def _precheck_chain_output(scene: _Scene, operation: PipelineOperation) -> None:
         )
 
 
-def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
+def _extension_policy_input(config: PipelineConfig) -> Any:
+    return config.extension_policy.to_policy() if config.extension_policy is not None else None
+
+
+def _profile_extension_rows(scene: _Scene, config: PipelineConfig) -> tuple[Any, ...]:
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.catalog.formulas import _profile_extensions
+
+    if config.profile is None:
+        return ()
+    resolved = _resolved_profile(scene.catalog, config.profile)
+    try:
+        return _profile_extensions(scene.catalog, resolved, _extension_policy_input(config))
+    except CatalogDefinitionError as exc:
+        raise ToolError("invalid_argument", str(exc)) from exc
+
+
+def _extension_remediation() -> Any:
+    from pyxsd.pipeline.errors import Remediation
+
+    return Remediation(
+        "Extension behavior requires trusted-local execution; enable that backend and rerun."
+    )
+
+
+def _candidate_has_extensions(scene: _Scene, candidate: Any, profile_rows: tuple[Any, ...]) -> bool:
+    context = scene.pipeline._contexts.get(candidate.id)
+    if context is not None and context.formula is not None:
+        from pyxsd.catalog.formulas import _formula_extensions
+
+        return bool(
+            _formula_extensions(
+                scene.catalog,
+                context.formula,
+                _extension_policy_input(scene.operation.config),
+                profile=context.profile,
+            )
+        )
+    return bool(profile_rows)
+
+
+def _clean_extension_fault() -> Any:
+    from pyxsd.pipeline.routes import RoutePlanningError
+
+    return RoutePlanningError(
+        "route-blocked",
+        "extension behavior requires trusted-local execution",
+        remediation=_extension_remediation(),
+        _requires_trusted=True,
+    )
+
+
+def _run(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[str, JsonValue]:
     from pyxsd.pipeline.presentation import present_result
     from pyxsd.pipeline.routes import RoutePlanningError
 
@@ -1046,41 +1224,124 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
     source = _select_source(scene)
     settings = _settings(config, "off")
     profile = _profile_arg(config)
+    policy_input = _extension_policy_input(config)
+    profile_rows = _profile_extension_rows(scene, config)
     assert operation.output_directory is not None
     with _ScopedDirectory(operation.output_directory) as directory:
-        if operation.route_id is not None:
-            assert config.target_format is not None
-            target = _format_ref(scene.catalog, config.target_format)
-            candidate = scene.pipeline._select_route(
-                operation.route_id,
-                scene.document,
-                target,
-                source=source,
-                profile=profile,
-                association_settings=settings,
-                formula=config.formula,
-                implementation=config.implementation,
-            )
-            result = scene.pipeline.run_route(candidate, scene.document)
-        else:
-            if config.formula is not None:
-                raise RoutePlanningError(
-                    "formula-selection-invalid", "formula filters require a route ID"
+        candidate = None
+        try:
+            if operation.route_id is not None:
+                assert config.target_format is not None
+                target = _format_ref(scene.catalog, config.target_format)
+                candidate = scene.pipeline._select_route(
+                    operation.route_id,
+                    scene.document,
+                    target,
+                    source=source,
+                    profile=profile,
+                    association_settings=settings,
+                    formula=config.formula,
+                    extension_policy=policy_input,
                 )
-            _precheck_chain_output(scene, operation)
-            result = scene.pipeline.run_transforms(
-                scene.document,
-                list(operation.transform_ids),
-                source=source,
-                profile=profile,
-                association_settings=settings,
+                if not trusted and _candidate_has_extensions(scene, candidate, profile_rows):
+                    candidate = replace(
+                        candidate,
+                        status="blocked",
+                        remediation=(*candidate.remediation, _extension_remediation()),
+                    )
+                    raise _clean_extension_fault()
+                result = scene.pipeline.run_route(
+                    candidate, scene.document, extension_policy=policy_input
+                )
+            else:
+                if config.formula is not None:
+                    raise RoutePlanningError(
+                        "formula-selection-invalid", "formula filters require a route ID"
+                    )
+                if profile_rows:
+                    if not trusted:
+                        raise _clean_extension_fault()
+                    raise ToolError(
+                        "invalid_argument",
+                        "extension policy selections cannot be combined with transform_ids",
+                    )
+                _precheck_chain_output(scene, operation)
+                result = scene.pipeline.run_transforms(
+                    scene.document,
+                    list(operation.transform_ids),
+                    source=source,
+                    profile=profile,
+                    association_settings=settings,
+                )
+        except RoutePlanningError as error:
+            if error.code != "route-blocked":
+                raise
+            fault = _to_fault(error, scene.limits)
+            formula = (
+                config.formula
+                if config.formula is not None
+                else (candidate.formula_id if candidate is not None else None)
             )
+            error_remediation = (
+                (error.remediation,) if getattr(error, "remediation", None) is not None else ()
+            )
+            remediation = tuple(
+                dict.fromkeys(
+                    (*(candidate.remediation if candidate is not None else ()), *error_remediation)
+                )
+            )
+            try:
+                if formula is not None:
+                    from pyxsd.pipeline.routes import RouteSet
+
+                    assert candidate is not None
+                    blocked_candidate = replace(
+                        candidate,
+                        status="blocked",
+                        remediation=remediation,
+                    )
+                    routes = RouteSet((), (blocked_candidate,), 0, 0)
+                    setup = _formula_setup_payload(scene, formula, routes, trusted=trusted)
+                elif candidate is not None:
+                    setup = _candidate_setup_payload(scene, candidate, remediation, trusted=trusted)
+                else:
+                    setup = _chain_setup_payload(
+                        scene,
+                        operation,
+                        trusted=trusted,
+                        remediation=remediation,
+                    )
+            except Exception:
+                fallback_id = (
+                    candidate.id
+                    if candidate is not None
+                    else "transform-chain:" + ",".join(operation.transform_ids)
+                )
+                report = _setup_preflight(scene).check_route_steps(
+                    fallback_id,
+                    candidate.steps if candidate is not None else (),
+                    transports=candidate.step_transports if candidate is not None else None,
+                    remediation=remediation,
+                )
+                setup = cast(dict[str, JsonValue], _jsonable(asdict(report)))
+            details = {**fault.fault.details, "setup": setup}
+            raise ToolError(
+                fault.fault.code,
+                fault.fault.message,
+                retryable=fault.fault.retryable,
+                details=details,
+            ) from error
         dto = present_result(result, _surface_limits(scene.limits))
         payload: dict[str, JsonValue] = {
             "action": "run",
             "result": _jsonable(asdict(dto)),
             "outputs": [],
         }
+        result_payload = cast(dict[str, Any], payload["result"])
+        actions_payload = cast(list[dict[str, Any]], result_payload["actions"])
+        for action_item in actions_payload:
+            action_obj = result.actions[action_item["node_id"]]
+            action_item["validations"] = stage_slot_summaries(action_obj.validations)
         if dto.validity == "invalid":
             return payload
         outputs = [
@@ -1091,7 +1352,35 @@ def _run(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
         return payload
 
 
-def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue]:
+def _rule_stage_summary(validation: ExtensionValidation) -> dict[str, JsonValue]:
+    """Project one additive stage's verdict and completion for pipeline wire results."""
+    report = validation.report
+    return {
+        "status": validation.status,
+        "complete": validation.complete,
+        "base_valid": validation.base_valid,
+        "rules_valid": validation.rules_valid,
+        "effective_valid": validation.effective_valid,
+        "required_incomplete": validation.required_incomplete,
+        "policy_mode": validation.policy.extension_validation,
+        "violation_count": validation.violation_count,
+        "matched_count": validation.matched_count,
+        "evaluated_count": validation.evaluated_count,
+        "error_count": report.error_count,
+        "warning_count": report.warning_count,
+        "suppressed_count": report.suppressed_count,
+        "diagnostics_complete": report.diagnostics_complete,
+    }
+
+
+def stage_slot_summaries(
+    validations: Iterable[ExtensionValidation | None],
+) -> list[dict[str, JsonValue] | None]:
+    """Return slot-aligned rule stage summaries for ``ActionResult.validations``."""
+    return [None if item is None else _rule_stage_summary(item) for item in validations]
+
+
+def _compile(scene: _Scene, operation: PipelineOperation, *, trusted: bool) -> dict[str, JsonValue]:
     from pyxsd.associations.compiler import AssociationCompiler
     from pyxsd.pipeline.presentation import present_plan
 
@@ -1108,11 +1397,15 @@ def _compile(scene: _Scene, operation: PipelineOperation) -> dict[str, JsonValue
         plan = scene.pipeline.compile(program, document=scene.document)
     else:
         assert config.profile is not None
-        # Validate the profile with the typed error, then match the CLI's
-        # plain-profile compile exactly: the catalog reference itself, not
-        # an overlay-applied profile, so construction is identical.
         _resolved_profile(scene.catalog, config.profile)
-        plan = scene.pipeline.compile(_profile_arg(config), document=scene.document)
+        rows = _profile_extension_rows(scene, config)
+        if not trusted and rows:
+            raise _clean_extension_fault()
+        plan = scene.pipeline.compile(
+            _profile_arg(config),
+            document=scene.document,
+            extension_policy=_extension_policy_input(config),
+        )
     return {
         "action": "compile",
         "plan": _jsonable(asdict(present_plan(plan, _surface_limits(scene.limits)))),
@@ -1172,15 +1465,47 @@ def execute_pipeline(
                 profile=_profile_arg(config),
                 association_settings=_settings(config, "off"),
                 formula=config.formula,
-                implementation=config.implementation,
+                extension_policy=_extension_policy_input(config),
             )
-            return {
+            if not trusted:
+                from pyxsd.pipeline.routes import RouteSet
+
+                try:
+                    profile_rows = _profile_extension_rows(scene, config)
+                except ToolError:
+                    profile_rows = ()
+                available = []
+                newly_blocked = []
+                for candidate in routes.available:
+                    if _candidate_has_extensions(scene, candidate, profile_rows):
+                        newly_blocked.append(
+                            replace(
+                                candidate,
+                                status="blocked",
+                                remediation=(*candidate.remediation, _extension_remediation()),
+                            )
+                        )
+                    else:
+                        available.append(candidate)
+                if newly_blocked:
+                    routes = RouteSet(
+                        tuple(available),
+                        (*routes.blocked, *newly_blocked),
+                        routes.omitted_available,
+                        routes.omitted_blocked,
+                    )
+            payload: dict[str, JsonValue] = {
                 "action": "routes",
                 "routes": _jsonable(asdict(present_routes(routes, _surface_limits(limits)))),
             }
+            if config.formula is not None:
+                payload["setup"] = _formula_setup_payload(
+                    scene, config.formula, routes, trusted=trusted
+                )
+            return payload
         if operation.action == "compile":
-            return _compile(scene, operation)
-        return _run(scene, operation)
+            return _compile(scene, operation, trusted=trusted)
+        return _run(scene, operation, trusted=trusted)
     except ToolError:
         raise
     except Exception as exc:

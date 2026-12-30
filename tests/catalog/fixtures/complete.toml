@@ -1,4 +1,5 @@
 catalog_version = 1
+manifest_id = "example/demo"
 namespace = "example.demo"
 manifest_revision = "2026-12-06"
 required_extensions = ["vendor.required"]

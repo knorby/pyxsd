@@ -4,16 +4,89 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+import pyxsd
 from pyxsd.catalog.errors import CatalogDefinitionError, CatalogIdentityError
+from pyxsd.catalog.extensions import ExtensionCollection
 from pyxsd.catalog.ids import CatalogRef
-from pyxsd.catalog.records import _nonblank_text
+from pyxsd.catalog.records import CatalogRecord, _nonblank_text
+from pyxsd.extension_policy import ExtensionPolicy
 
-__all__ = ["CatalogLayer", "CatalogSettings", "FetchMode", "LayeredSettings", "SettingsOverride"]
+if TYPE_CHECKING:
+    from pyxsd.catalog.registry import Catalog
+
+__all__ = [
+    "CatalogLayer",
+    "CatalogSettings",
+    "ExtensionGrant",
+    "FetchMode",
+    "LayeredSettings",
+    "SettingsOverride",
+]
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ExtensionGrant:
+    """Approve one exact collection and its effective target from a reviewed catalog.
+
+    Supply either an explicitly trusted zero-argument *factory* or the
+    exact installed binding *entry_point_value* approved by the host. The
+    installed form requires the manifest's supplying distribution and build
+    to match the entry in the ``pyxsd.bindings`` group. Construction reads
+    catalog metadata only. A grant is authorization to run Python in the
+    host process; it is not a sandbox. Never create grants from requests.
+
+    :raises KeyError: *collection* is absent from *catalog*.
+    :raises TypeError: The specified factory or entry value has an invalid type.
+    :raises ValueError: Neither or both factory sources were specified.
+    """
+
+    collection: ExtensionCollection
+    target: CatalogRecord
+    resource: CatalogRecord | None
+    factory: Callable[[], pyxsd.Extensions] | None = field(repr=False)
+    entry_point_value: str | None
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        collection: str,
+        *,
+        factory: Callable[[], pyxsd.Extensions] | None = None,
+        entry_point_value: str | None = None,
+    ) -> None:
+        if (factory is None) == (entry_point_value is None):
+            raise ValueError("approve exactly one factory or installed entry_point_value")
+        if factory is not None and not callable(factory):
+            raise TypeError("extension factory must be callable")
+        if entry_point_value is not None and not isinstance(entry_point_value, str):
+            raise TypeError("entry_point_value must be a string")
+        if entry_point_value == "":
+            raise ValueError("entry_point_value must not be empty")
+        approved = catalog.extension_index.collections[collection]
+        target, resource = catalog._extension_target(approved.target)
+        object.__setattr__(self, "collection", approved)
+        object.__setattr__(self, "target", target)
+        object.__setattr__(self, "resource", resource)
+        object.__setattr__(self, "factory", factory)
+        object.__setattr__(self, "entry_point_value", entry_point_value)
+
+
+def _extension_grants(grants: Iterable[ExtensionGrant]) -> Mapping[str, ExtensionGrant]:
+    by_key: dict[str, ExtensionGrant] = {}
+    for grant in grants:
+        if not isinstance(grant, ExtensionGrant):
+            raise TypeError("extension_grants members must be ExtensionGrant values")
+        key = grant.collection.key
+        if key in by_key:
+            raise ValueError(f"duplicate extension grant for {key}")
+        by_key[key] = grant
+    return MappingProxyType(by_key)
 
 
 class FetchMode(Enum):
@@ -216,6 +289,9 @@ class CatalogSettings:
     strings. ``cache_root`` is an optional nonblank path, and ``fetch_mode`` is
     an exact :class:`FetchMode`.
 
+    ``extension_policy`` is an optional host restriction for enabled extension
+    selections. It is not populated by layered workspace or project settings.
+
     Every mapping is copied and frozen, with keys stored in sorted order.
     A text value that breaks a rule raises :exc:`CatalogDefinitionError` with
     the offending ``path``; a value of an unsupported Python type raises
@@ -227,6 +303,7 @@ class CatalogSettings:
     provider_paths: tuple[str, ...] = ()
     cache_root: str | None = None
     fetch_mode: FetchMode = FetchMode.OFFLINE
+    extension_policy: ExtensionPolicy | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "aliases", _aliases(self.aliases))
@@ -235,6 +312,10 @@ class CatalogSettings:
         if self.cache_root is not None:
             object.__setattr__(self, "cache_root", _cache_root(self.cache_root))
         _check_fetch_mode(self.fetch_mode)
+        if self.extension_policy is not None and not isinstance(
+            self.extension_policy, ExtensionPolicy
+        ):
+            raise TypeError("settings extension_policy must be an ExtensionPolicy or None")
 
     @property
     def provider_cache_token(self) -> str:

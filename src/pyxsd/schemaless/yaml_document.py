@@ -21,8 +21,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import IO, Any, overload
+from typing import IO, TYPE_CHECKING, Any, overload
 
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
+from pyxsd.extension_views import (
+    _attach_native_extensions,
+    _native_methods_at,
+    _native_view_at,
+    _snapshot_native_extensions,
+)
+from pyxsd.schemaless.data_pointers import _pointer_message, pointer_syntax, resolve_pointer
 from pyxsd.schemaless.json_document import JsonDocument
 from pyxsd.schemaless.json_values import _copy_alias_data
 from pyxsd.schemaless.yaml_projection import YamlJsonProjection, _project_json
@@ -35,6 +44,11 @@ from pyxsd.schemaless.yaml_values import (
 from pyxsd.schemaless.yaml_xdm import yaml_to_xdm
 from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.values import XdmSequence
+
+if TYPE_CHECKING:
+    from pyxsd.extension_views import NativeView, _NativeViewSelection
+    from pyxsd.extensions import Extensions
+    from pyxsd.operations import ExtensionInventory
 
 _YamlSource = str | bytes | bytearray | memoryview | IO[str] | IO[bytes]
 
@@ -75,7 +89,7 @@ class _YamlPointerError(TypeError, ValueError):
         self.code = code
 
 
-class YamlDocument:
+class YamlDocument(_ValidationOwner):
     """One owned safe native YAML value with source and data views.
 
     ``source`` is the recorded input name (``"<memory>"`` for anonymous text,
@@ -84,10 +98,18 @@ class YamlDocument:
     :class:`YamlDocumentReport`.
     """
 
-    __slots__ = ("_max_projection_values", "_report", "_value", "index", "source")
+    __slots__ = (
+        "_max_projection_values",
+        "_native_extensions",
+        "_report",
+        "_value",
+        "index",
+        "source",
+    )
 
     _value: NativeYamlValue
     _max_projection_values: int | None
+    _native_extensions: _NativeViewSelection | None
     source: str
     index: int
     _report: YamlDocumentReport
@@ -101,6 +123,8 @@ class YamlDocument:
         index: int,
         report: YamlDocumentReport,
         max_projection_values: int | None = None,
+        selection: _NativeViewSelection | None = None,
+        extension_policy: ExtensionPolicy = _OFF,
     ) -> YamlDocument:
         document = cls.__new__(cls)
         document._value = value
@@ -108,6 +132,10 @@ class YamlDocument:
         document.source = source
         document.index = index
         document._report = report
+        _attach_native_extensions(document, selection)
+        _attach_validation(
+            document, None if selection is None else selection.snapshot, extension_policy
+        )
         return document
 
     @property
@@ -147,19 +175,36 @@ class YamlDocument:
             (``invalid-yaml-pointer``) or addresses no present value
             (``unknown-yaml-pointer``).
         """
-        from pyxsd.schemaless.data_pointers import pointer_syntax, resolve_pointer
+        selected = self._select(pointer)
+        if isinstance(selected, (dict, list)):
+            return _copy_alias_data(selected)
+        return selected
 
+    def view_at(self, pointer: str) -> NativeView:
+        """Return the read-only view for an exact pointer within this stream member.
+
+        Invalid or unresolved pointers raise the same errors as :meth:`value_at`.
+        """
+        return _native_view_at(self, pointer, document_index=self.report.index)
+
+    def methods_at(self, pointer: str) -> ExtensionInventory:
+        """Describe winning view members and operations without executing them.
+
+        Pointer lookup and errors are the same as for :meth:`view_at`.
+        """
+        return _native_methods_at(self, pointer)
+
+    def _select(self, pointer: str) -> NativeYamlValue:
+        """Resolve an exact pointer without copying or expanding aliases."""
         try:
-            selected = resolve_pointer(self._value, pointer)
+            selected: NativeYamlValue = resolve_pointer(self._value, pointer)
         except TypeError as exc:
             raise _YamlPointerError(
-                _yaml_pointer_message(exc, pointer), code="invalid-yaml-pointer"
+                _pointer_message(exc, pointer, "YAML"), code="invalid-yaml-pointer"
             ) from exc
         except ValueError as exc:
             code = "invalid-yaml-pointer" if pointer_syntax(pointer) else "unknown-yaml-pointer"
-            raise _YamlPointerError(_yaml_pointer_message(exc, pointer), code=code) from exc
-        if isinstance(selected, (dict, list)):
-            return _copy_alias_data(selected)
+            raise _YamlPointerError(_pointer_message(exc, pointer, "YAML"), code=code) from exc
         return selected
 
     def to_xdm(self) -> XdmSequence:
@@ -232,14 +277,6 @@ class YamlDocument:
         )
 
 
-def _yaml_pointer_message(error: Exception, pointer: str) -> str:
-    """Re-word one shared pointer failure as a YAML diagnostic."""
-    message = str(error)
-    if message.startswith(("the JSON Pointer ", "a JSON Pointer ")):
-        return message.replace("JSON Pointer", "YAML pointer", 1)
-    return f"the YAML pointer {pointer!r}: {message}"
-
-
 @dataclass(frozen=True, slots=True)
 class YamlStream(Sequence[YamlDocument]):
     """An immutable sequence of YAML documents with reports and source indexes.
@@ -271,7 +308,13 @@ class YamlStream(Sequence[YamlDocument]):
         return self.documents[index]
 
 
-def from_yaml(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlDocument:
+def from_yaml(
+    source: _YamlSource,
+    *,
+    limits: YamlLimits | None = None,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
+) -> YamlDocument:
     """Decode exactly one YAML document from text, bytes, or a stream.
 
     *source* is the YAML input itself and is never treated as a path: text is
@@ -290,6 +333,12 @@ def from_yaml(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlD
     :class:`~pyxsd.schemaless.errors.YamlParseError` or
     :class:`~pyxsd.schemaless.errors.YamlLimitError`.
 
+    *extensions* freezes the YAML selection before reading input and binds
+    mixins to exact pointers on :meth:`YamlDocument.view_at`. An absent required
+    pointer raises :class:`~pyxsd.PyXSDError` at load.
+    *extension_policy* applies independently to published operations and
+    additive rules. The YAML source report remains unchanged.
+
     :raises YamlParseError: The input is malformed, has zero or more than one
         document, or contains a duplicate key, unsupported tag, complex key,
         recursive alias, or invalid scalar value.
@@ -297,6 +346,8 @@ def from_yaml(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlD
         scalar-byte budget is exceeded, or the host parser runs out of
         recursion depth.
     """
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=True)
     only = decoded[0]
     report = YamlDocumentReport(index=0, source=source_name, line=only.line, column=only.column)
@@ -307,10 +358,18 @@ def from_yaml(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlD
         index=0,
         report=report,
         max_projection_values=max_projection_values,
+        selection=selection,
+        extension_policy=policy,
     )
 
 
-def from_yaml_stream(source: _YamlSource, *, limits: YamlLimits | None = None) -> YamlStream:
+def from_yaml_stream(
+    source: _YamlSource,
+    *,
+    limits: YamlLimits | None = None,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
+) -> YamlStream:
     """Decode every document in a YAML stream from text, bytes, or a stream.
 
     The input may contain zero or more documents separated by YAML document
@@ -325,12 +384,18 @@ def from_yaml_stream(source: _YamlSource, *, limits: YamlLimits | None = None) -
     ``max_documents`` bounds the number of documents; structural budgets are
     shared across the whole input.
 
+    *extensions* is frozen once before reading input and applied separately
+    to each member. Required pointers must exist in every member.
+    *extension_policy* is shared by the stream's independent rule evaluations.
+
     :raises YamlParseError: The input is malformed or contains a duplicate
         key, unsupported tag, complex key, recursive alias, or invalid scalar.
     :raises YamlLimitError: A byte, document, alias, depth, node,
         mapping-entry, or scalar-byte budget is exceeded, or the host parser
         runs out of recursion depth.
     """
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "yaml")
     source_name, decoded = _decode_yaml_documents(source, limits=limits, single=False)
     documents: list[YamlDocument] = []
     reports: list[YamlDocumentReport] = []
@@ -347,6 +412,8 @@ def from_yaml_stream(source: _YamlSource, *, limits: YamlLimits | None = None) -
                 index=index,
                 report=report,
                 max_projection_values=max_projection_values,
+                selection=selection,
+                extension_policy=policy,
             )
         )
         reports.append(report)

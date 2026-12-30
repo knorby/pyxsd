@@ -144,8 +144,13 @@ See {doc}`schematron` for the executed 2025 support matrix, schema/library compo
 ## Coordinated processing pipelines
 
 {doc}`pyxsd.pipeline <autoapi/pyxsd/pipeline/index>` documents the plan builder,
-native adapters, result types, and explicit sinks. See {doc}`pipelines` for
-executable Python examples that combine validators and gate transforms.
+native adapters, result types, and explicit sinks. `ActionResult.validations`
+and `PipelineResult.validations` keep the independent additive rule results per
+validation action (slot-aligned with `None` where an outcome has none), while
+`present_result` projects rule findings with their `details` and
+`location_precision` and MCP `pyxsd_pipeline_run` also exposes per-action
+`validations` stage summaries. See {doc}`pipelines` for executable Python
+examples that combine validators and gate transforms.
 
 ## Strict NVDL validation
 
@@ -346,7 +351,8 @@ XML metadata.
 
 `pyxsd.schemaless` exports `parse_xml`, `from_json`, `from_data`, `from_toml`,
 `from_toml_data`, `from_yaml`, `from_yaml_stream`, `SchemalessDocument`,
-`JsonDocument`, `TomlDocument`, `YamlDocument`, `YamlStream`, `TypePolicy`,
+`JsonDocument`, `TomlDocument`, `YamlDocument`, `YamlStream`, `NativeView`,
+`NativeLocation`, `TypePolicy`,
 `TomlLimits`, `TomlJsonProjection`, `YamlLimits`, `YamlJsonProjection`,
 `XmlMapping`, `MappingRule`, `NodeMapping`, the `attribute`/`text`/`child`/
 `children` descriptors, profile records, scalar adapters, and the family's
@@ -528,7 +534,17 @@ descriptors read as `None` after parsing even when the node exists in
 
 .. autoclass:: pyxsd.nodes.XMLNode
    :members:
+
+.. autofunction:: pyxsd.nodes.expanded_name
+
+.. autofunction:: pyxsd.nodes.index_by_id
 ```
+
+`pyxsd.nodes.expanded_name(node)` returns an element node's Clark-notation
+name, using the bound descriptor when legacy local-name binding stored only
+the local part. `pyxsd.nodes.index_by_id(root, *, attribute="id")` groups
+matching nodes in document order, preserving duplicates and ignoring blank
+values. These helpers do not implement XML ID typing, XLink, or XInclude.
 
 ## Errors
 
@@ -583,11 +599,16 @@ See {doc}`integrations` for the optional adapter entry points and
 ## Type stubs for generated classes
 
 `Schema.stub(*, compact=False, component_ids=None, depth=None) -> str`
-renders the live class table. It does not call `require_valid()`.
-See {doc}`stubs` for consumption, annotations, filtering, and limitations.
+and `RelaxNGSchema.stub(...)` render the live generated classes, including
+effective direct extension mixin methods when the schema was compiled with
+`extensions=`. They do not call `require_valid()`. View-only methods are
+listed separately as conditional-view guidance comments. See {doc}`stubs`
+for consumption, annotations, filtering, and limitations.
 
 ```{eval-rst}
 .. autofunction:: pyxsd.stubs.emit_stub
+
+.. autofunction:: pyxsd.relaxng.stubs.emit_relaxng_stub
 ```
 
 ### Native schema exploration and filtered views
@@ -623,13 +644,81 @@ These descriptions cover shapes the optional data adapters cannot project.
 (example-compact-mode)=
 The stub tutorial previously on this page is in {doc}`stubs`.
 
-## Mixin extensions
+## Mixin extensions, operations, views and additive checks
 
-See {doc}`extensions` for selectors, precedence, and validation hooks.
+See {doc}`extensions` for selectors, precedence, legacy hook behavior, view and
+`methods_at` semantics, and policy rules. Metadata records and inventories are
+data-only; inspecting them or rendering stubs never invokes properties,
+descriptors or supplier functions. The decorators `pyxsd.operation` and
+`pyxsd.validation_rule` and the rule record `ExtensionRule` are documented in
+{doc}`pyxsd.operations <autoapi/pyxsd/operations/index>` (including
+`ExtensionInventory`, `ExtensionMember`, `OperationSpec`, `OperationParameter`
+and `OperationType`) and
+{doc}`pyxsd.extension_validation <autoapi/pyxsd/extension_validation/index>`
+(including `ExtensionRule`). Published operations are described and invoked
+through `pyxsd.operation_service` (`describe_operations` and `call_operation`)
+on compiled schemas or bound documents, and additive validation policies use
+`pyxsd.ExtensionPolicy` with `pyxsd.extension_policy` as their public module.
+
+Rule evidence keeps its native `ValidationIssue.details`, `location_precision`,
+and `related_locations` through pipeline presentation:
+`pyxsd.pipeline.adapters.project_rule_diagnostics` projects the rule stage
+without modifying either native report, and `present_result` emits those
+diagnostics with `details` and `location_precision` (not only `native_present`)
+even on valid report-mode runs. `ActionResult.validations` and
+`PipelineResult.validations` on {doc}`pyxsd.pipeline.results <autoapi/pyxsd/pipeline/results/index>`
+retain the native `ExtensionValidation` slots. MCP `pyxsd_validate_document`,
+`pyxsd_validate_documents`, `pyxsd_query_document`, and `pyxsd_explain_issue`
+expose the same separation and retained rule findings over the wire (see
+{doc}`mcp`); standalone Schematron stays on its own API and tools.
 
 ```{eval-rst}
 .. autoclass:: pyxsd.extensions.Extensions
    :members:
+
+.. autoclass:: pyxsd.extension_policy.ExtensionPolicy
+   :members:
+
+.. autoclass:: pyxsd.operations.ExtensionMember
+
+.. autoclass:: pyxsd.operations.OperationSpec
+   :members:
+
+.. autoclass:: pyxsd.operations.OperationParameter
+   :members:
+
+.. autoclass:: pyxsd.operations.OperationType
+
+.. autoclass:: pyxsd.extension_validation.ExtensionValidation
+   :members:
+
+.. autoexception:: pyxsd.extension_validation.ExtensionValidationIncompleteError
+
+.. autofunction:: pyxsd.operation_service.describe_operations
+
+.. autofunction:: pyxsd.operation_service.call_operation
+
+.. autoclass:: pyxsd.operation_service.OperationBatch
+
+.. autoclass:: pyxsd.operation_service.OperationItem
+
+.. autofunction:: pyxsd.pipeline.adapters.project_rule_diagnostics
+
+.. autoclass:: pyxsd.pipeline.results.ActionResult
+
+.. autoclass:: pyxsd.pipeline.results.PipelineResult
+
+.. autoclass:: pyxsd.extension_views.XmlView
+   :members:
+
+.. autoclass:: pyxsd.extension_views.NativeView
+   :members:
+
+.. autoclass:: pyxsd.extension_views.NativeLocation
+
+.. autoclass:: pyxsd.extension_views.AppliedSchema
+
+.. autofunction:: pyxsd.extension_views.lexical_attribute
 ```
 
 ## Parser and resource policies

@@ -1,13 +1,26 @@
 """Explicit startup settings and positive, operator-controlled budgets."""
 
+from __future__ import annotations
+
 import re
 from pathlib import Path
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pyxsd.relaxng.limits import RelaxNGLimits
 
-from .contracts import PositiveBudget, WireModel
+from .contracts import (
+    CollectionKey,
+    EntryPointValue,
+    ExtensionCollections,
+    ExtensionGrantSpec,
+    ExtensionIds,
+    PositiveBudget,
+    WireModel,
+)
+
+if TYPE_CHECKING:
+    from pyxsd.extension_policy import ExtensionPolicy
 
 ResourceBudget = PositiveBudget | None
 
@@ -143,6 +156,13 @@ class Settings(WireModel):
     pydantic: bool = True
     arrow: Literal["auto", "enabled", "disabled"] = "auto"
     provider_env: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    operations: Literal["off", "auto", "selected"] = "auto"
+    extension_validation: Literal["off", "report", "enforce"] = "report"
+    collections: ExtensionCollections = "defaults"
+    operation_ids: ExtensionIds = ()
+    rule_ids: ExtensionIds = ()
+    exclude: ExtensionIds = ()
+    extension_grants: dict[CollectionKey, EntryPointValue] = Field(default_factory=dict)
 
     @field_validator("provider_env")
     @classmethod
@@ -156,6 +176,7 @@ class Settings(WireModel):
 
     @model_validator(mode="after")
     def resolve_scope(self) -> Self:
+        self.extension_policy()
         project = self.project_root.absolute()
         if not project.is_dir():
             raise ValueError("project_root must be an existing directory")
@@ -171,3 +192,23 @@ class Settings(WireModel):
         object.__setattr__(self, "state_dir", state)
         object.__setattr__(self, "source_root", source)
         return self
+
+    def extension_policy(self) -> ExtensionPolicy:
+        """Return the immutable launch-configured extension policy floor."""
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        return ExtensionPolicy(
+            self.operations,
+            self.extension_validation,
+            self.collections,
+            operation_ids=self.operation_ids,
+            rule_ids=self.rule_ids,
+            exclude=self.exclude,
+        )
+
+    def extension_grant_specs(self) -> tuple[ExtensionGrantSpec, ...]:
+        """Return launch grants as validated data, never factory objects."""
+        return tuple(
+            ExtensionGrantSpec(collection=collection, entry_point=entry_point)
+            for collection, entry_point in sorted(self.extension_grants.items())
+        )

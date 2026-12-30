@@ -116,6 +116,33 @@ rebind a grant, and tool requests have no environment field. A variable absent
 from the server environment is not forwarded. See {doc}`providers` for provider
 configuration semantics.
 
+Published operation discovery and calls have a separate policy and grant
+surface. Launch flags `--operations`, `--extension-validation`, `--collection`,
+`--include-operation`, `--include-rule`, and `--exclude-rule` set the host
+extension policy floor. Tool request fields `operations`,
+`extension_validation`, `collections`, `operation_ids`, `rule_ids`, and
+`exclude` may narrow that floor but never widen it or relax a required rule.
+The repeatable `--trust-extension COLLECTION=MODULE:FACTORY` flag approves one
+exact collection key and its installed `pyxsd.bindings` entry point at launch;
+tool requests never accept grants or supplier import paths. Static
+`pyxsd_describe_operations` runs with execution disabled and imports no
+supplier. Calls and document-occurrence binding require `--execution-backend
+trusted-local` and a matching launch grant; clean workers report extension
+behavior in route metadata and remediation without executing it.
+
+The same launch policy floor and grants govern additive validation through
+`pyxsd_validate_document` and `pyxsd_validate_documents`. Their request fields
+`operations`, `extension_validation`, `collections`, `operation_ids`,
+`rule_ids`, and `exclude` narrow the host floor and never widen it or relax a
+required rule or enforcement. Passing `target` (a catalog schema or native
+format/JSON Schema record ID) or any narrowing field selects an extended run;
+`catalog_manifests` names captured workspace manifest files. `target` and
+`schema_ref` are mutually exclusive. An extended run with
+`extension_validation: "off"` runs no rules and does not import a supplier.
+Active rule checks (`report` or `enforce`) require `--execution-backend
+trusted-local` and a matching `--trust-extension` grant; clean workers never
+import suppliers or execute rules.
+
 Resource limits are separate from execution and are **disabled by default**:
 file sizes, XML depth and element counts, corpus sizes, IPC/result sizes,
 paging, cache, worker count/queue, and operation deadlines are unlimited unless
@@ -365,15 +392,17 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_put_files` | Atomically adds or replaces supplied paths in the session input set, retaining omitted files, and returns its generation and file manifest. |
 | `pyxsd_inspect_schema` | Returns an overview, compact/full stubs, constraint-rich descriptions, or a diagnostics report with measured namespace evidence. |
 | `pyxsd_find_schema_components` | Searches literal text, kind, name and namespace filters, or traverses `uses` / `used_by` relationships. |
-| `pyxsd_validate_document` | Returns verdicts, exact issue locations, aggregate counts, paged issues, and fingerprints; retains a report artifact only for invalid documents. |
-| `pyxsd_validate_documents` | Validates a batch with per-document schemas and outcomes in one capture and worker call; retains reports only for invalid documents. |
+| `pyxsd_validate_document` | Clean XML grammar validation by default (`report: null` and no artifact on valid XML); with catalog `target` or policy narrowing returns separate base, rule and effective verdicts, paged rule findings, and a retained full findings report on nonempty findings, including native JSON/YAML/TOML catalog targets. |
+| `pyxsd_validate_documents` | Batch validation in one capture; clean default or extended per-item `target`/batch policy narrowing with per-member verdicts, rule counts/statuses and `detail_ref` to a retained full findings report. |
 | `pyxsd_schematron_validate` | Validates one document against a standalone ISO Schematron schema and retains SVRL plus an optional native JSON report. |
 | `pyxsd_schematron_validate_documents` | Validates independent documents against one Schematron schema with per-item outcomes and faults. |
-| `pyxsd_query_document` | Runs XPath over the bound projection and returns scalars, node summaries, exact locations, or exact source subtrees. |
+| `pyxsd_query_document` | Runs XPath over the bound projection or resolves one exact retained `location` (path/attribute/source) to its node summary, attribute value, or exact source subtree. |
+| `pyxsd_describe_operations` | Describes catalog-claimed or selected-occurrence operations, rules, claims, policy, and remediation without calling methods. |
+| `pyxsd_call_operation` | Calls one published operation ID with structured arguments and explicit cardinality over selected XML paths or native pointers in trusted-local execution. |
 | `pyxsd_export_data` | Exports a validated document under `pyxsd`, `pyxsd-json`, Parker, BadgerFish, or JsonML with explicit fidelity. |
 | `pyxsd_import_data` | Imports JSON-compatible data under one of the five formats, validates it, and returns the document report. |
 | `pyxsd_document_json_schema` | Generates the Draft 2020-12 structural contract for a selected data format and root. |
-| `pyxsd_explain_issue` | Gives curated issue-code guidance and can read an exact issue from a retained report. |
+| `pyxsd_explain_issue` | Gives curated issue-code guidance and reads exact retained issues, including extension rule findings with guidance, spec link, primary and related locations after workspace release without reloading suppliers. |
 | `pyxsd_inspect_model` | Projects JSON Schema for a selected declaration (optional Pydantic integration). |
 | `pyxsd_validate_data` | Checks JSON data against a projected contract (optional Pydantic integration). |
 | `pyxsd_preview_records` | Projects document rows through Arrow with a 20-row preview cap and optional contextual columns. |
@@ -410,8 +439,10 @@ paths; absolute record paths in a workspace manifest are rejected. A
 source format must be selected explicitly (`--format`-equivalent refs are
 catalog IDs or explicit format values in the request), and a run selects
 exactly one of `route_id` or the ordered `transform_ids` list — the same
-explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list routes
-for one catalog contract, or add `implementation` to consider only that chain.
+explicit choices as the CLI in {doc}`pipelines`. Set `formula` to list
+every discovered route for one catalog goal, including direct and indirect
+candidates with their discovered transform IDs and per-step transports; there
+is no implementation selector.
 
 To list records from both sources, upload `catalog.toml` to the workspace and
 call `pyxsd_catalog_records` with:
@@ -563,12 +594,16 @@ Missing-child diagnostics identify a container rather than a nonexistent child;
 check `location_precision` before treating an issue as an exact occurrence.
 
 Reports distinguish aggregate counts from collection suppression and detail
-pagination. `pyxsd_validate_document` returns `report: null` and writes no report
-artifact or issue page for a valid document. For an invalid document each page
-retains that page's issues with aggregate counts, so `pyxsd_explain_issue` can
-inspect an issue after session inputs are released. Pass that page's report
-artifact and a page-local issue index; a same-code issue on a different page
-cannot be distinguished by the code check alone.
+pagination. For a plain clean request (no `target` or narrowing field),
+`pyxsd_validate_document` returns `report: null` and writes no report artifact
+or issue page for a valid document. For an invalid document each page retains
+that page's issues with aggregate counts, so `pyxsd_explain_issue` can inspect
+an issue after session inputs are released. For a legacy clean report artifact,
+pass that page's report artifact and a page-local issue index; a same-code
+issue on a different page cannot be distinguished by the code check alone. The
+full findings report stored by an extended run keeps every retained rule issue,
+so its `issue_index` is the global index across pages (`extension.offset` plus
+the item's position in `extension.issues`).
 Invalid XML is a successful validation with `data.valid=false`;
 malformed XML is an `invalid_xml` fault.
 
@@ -582,6 +617,230 @@ complete schemas; schema inspection remains available to diagnose missing pieces
 Curated guidance covers both `occurrence-min` and `occurrence-max`.
 `compose-cycle` guidance concerns the schema dependency chain, not instance
 repair. Unrecognized issue codes return `known: false` and no curated actions.
+
+### Extension-aware validation and retained rule findings
+
+An extended run is selected when `pyxsd_validate_document` (or a batch item)
+passes a catalog `target` or any policy-narrowing field (`extension_validation`,
+`collections`, `rule_ids`, etc.), or `catalog_manifests`. `pyxsd_capabilities`
+reports this surface under `data.extensions.validation`, including the
+outcome vocabulary, `narrowing_fields`, whether trusted-local execution is
+`available`, and `schematron_inside: false`. These tools never run ISO
+Schematron: standalone Schematron uses `pyxsd_schematron_validate` and
+`pyxsd_schematron_validate_documents` (see {doc}`schematron`).
+
+Catalog targets select the grammar or native format through the installed or
+captured-manifest catalog:
+
+- XML schema targets (`xsd`, `rng`/`rnc` records) validate captured XML. When a
+  workspace `schema_ref` is given, or the catalog grammar bytes are captured in
+  the workspace, base validation still runs in the existing clean worker and
+  rules run in a separate trusted-local worker on the same capture. The server
+  combines them only after checking workspace ID, generation, captured document
+  path/digest/size, grammar SHA-256, schema fingerprint, and base verdict; any
+  mismatch faults with `stale_evidence` and writes no combined result. When an
+  XML catalog `target` grammar is not in the workspace, the verified trusted
+  parse supplies both its base report and rule report. Native JSON/YAML/TOML
+  targets (a `json-schema` schema record or native `format` record) validate in
+  trusted-local execution because clean workers only parse XML.
+- Narrowing fields without `target` match `schema_ref` to exactly one catalog
+  schema by verified captured digest (or explicit `target` alone). Zero or
+  multiple matches fault with `invalid_argument`.
+- Policy narrowing is constrained with the same `_constrain` rules as Python and
+  CLI: a request cannot enable checks when the host floor has
+  `extension_validation="off"`, relax host `enforce` to `report`, or select
+  collections outside a restricted host floor. Violations of that floor fault
+  with `invalid_argument` (or `extension_blocked` when a selected collection is
+  blocked).
+
+Base grammar validity and additive rules remain separate in `data`:
+
+- `data.valid` and `data.base_valid` are the grammar verdict (`base_valid` is
+  `null` for a native format target with no base schema). `valid` is never a
+  semantic verdict from rules alone. `data.rules_valid` is `true`, `false` (an
+  error-severity rule violation), or `null` (disabled, incomplete without a
+  proven violation, or stale). `data.effective_valid` combines them under the
+  effective policy.
+- `data.report` is the base grammar report, or `null` whenever `base_valid` is
+  true. On an extended run with `base_valid: false`, `data.report` and its stored
+  base `kind: "report"` artifact contain the complete unsliced base report (all
+  retained base issues with matching `counts`), never a slice at the rule page
+  cursor, so `pyxsd_explain_issue` resolves every retained base `issue_index`.
+  Plain clean successes keep `report: null`, no artifact, and `page: null`.
+  Even on `base_valid: true` and `effective_valid: true`, nonempty rule findings
+  are exposed under `data.extension` and retained in a `kind: "report"` JSON
+  artifact referenced by `data.extension.report` (also listed in
+  `envelope.artifacts`). Base-invalid extended runs retain the base report
+  artifact in `envelope.artifacts` in addition to any rule findings artifact.
+
+`data.extension` fields:
+
+| Field | Meaning |
+| --- | --- |
+| `status`, `complete` | Rule-stage completion: `disabled`, `complete`, `incomplete`, or `stale`. |
+| `outcome` | Coarse classification: `disabled`, `unavailable` (required check unavailable / no proven occurrence), `incomplete` (blocked or errored check), `no-matches` (zero matched occurrences), `no-violations` (all matched checks passed), `warnings` (findings without error violations), or `violations`. |
+| `base_valid`, `rules_valid`, `effective_valid` | Separate grammar, rule and combined verdicts. |
+| `required_incomplete`, `operational_gate_failure` | Mandatory rule evaluation failed or is unavailable; gate failure is also true for `stale`. `effective_valid` is `null` on `required_incomplete` in either mode. |
+| `violation_count`, `matched_count`, `evaluated_count` | Error-level rule violations, matched rule/occurrence pairs, and completed rule evaluations. |
+| `finding_count`, `counts`, `suppressed_count`, `truncated`, `diagnostics_complete` | Retained issue count, error/warning counts (including suppressed counts), suppressed count, truncation indicator (`suppressed_count > 0` or `diagnostics_complete: false`), and native completeness flag. |
+| `policy` | Effective extension policy (host floor plus narrowing). |
+| `reason`, `remediation` | Plain-language explanation of the outcome and the next action. |
+| `offset`, `issues` | Offset of this page in the retained findings list and this page's full native issue dicts (`details`, `location`, `location_precision`, `related_locations`, `constraint`, `severity`). |
+| `report`, `discovery` | Retained full rule-report `ArtifactRef` (or `null` when findings are empty or no output store is attached) and tool links for describe/call/explain/batch. |
+
+`data.claims` carries per-collection claim status, `reason` and `remediation`
+from the shared catalog projection. Retained findings reports contain all
+retained rule issues (bounded natively by the rule report's retention budget;
+suppression is reported in `suppressed_count`/`truncated`), not just one page's
+slice, so `pyxsd_explain_issue` works for any retained global `issue_index` after
+workspace release.
+
+#### Outcomes distinguished by `extension`
+
+| Situation | `status` | `outcome` | `rules_valid` | `effective_valid` (report / enforce) |
+| --- | --- | --- | --- | --- |
+| `extension_validation: "off"` | `disabled` | `disabled` | `null` | `base_valid` / `base_valid` |
+| Required rule unavailable or unproven (`rule_ids`) | `incomplete` | `unavailable` | `null` | `null` / `null` |
+| Optional rule error/blocked or required rule error (not unavailable) | `incomplete` | `incomplete` | `null` (or `false` if a separate violation also occurred) | base verdict in report unless `required_incomplete` or base failed; `null` when mandatory incomplete |
+| Selected rules matched zero occurrences and completed | `complete` | `no-matches` | `true` | `base_valid` (report) or `true` if base true (enforce) |
+| Rules matched and passed with zero findings | `complete` | `no-violations` | `true` | base verdict / `base_valid` |
+| Warning-only rule findings on valid base | `complete` | `warnings` | `true` | `true` / `true` |
+| Error-level rule violations on valid base | `complete` | `violations` | `false` | `base_valid` (`true`) in report / `false` in enforce |
+
+Rule-stage truncation (`extension.truncated: true`, `suppressed_count > 0`) is
+orthogonal to the outcome: retained findings keep their full `details`
+(including `guidance` and `link` when supplied by the rule), locations, and
+`related_locations`. When the outer envelope exceeds the MCP response budget,
+`render_result` spills it into a `kind: "result"` artifact and keeps
+`envelope.artifacts`, so the rule report reference in `extension.report` /
+`artifacts` remains directly explainable.
+
+#### Explaining a retained rule finding and querying its occurrence
+
+`pyxsd_explain_issue(code, report=extension.report, issue_index=N)` reads the
+digest-verified retained report from the output store — never a worker and never
+the supplier — and checks `code` against the stored issue (`invalid_argument`
+with `details.supplied`/`details.actual` on mismatch; `not_found` for missing
+artifact or out-of-range index). For an issue with `phase: "extension"` it adds
+to the usual `code`/`summary`/`actions`/`uncertainty` envelope:
+
+- `issue`: the complete retained issue (`details` with `rule`, `collection`,
+  `revision`, `policy`, `status` and any rule-supplied `guidance`, `link`,
+  `expected`, `observed`, or custom evidence, plus `location_precision`,
+  `constraint`, `location`, and `related_locations`);
+- `guidance`, `link`, `remediation`: extracted rule remediation text, spec URL,
+  and explicit remediation field (or `null` when the rule supplied none);
+- `locations` and `related_locations`: primary location followed by all related
+  locations, and the related list alone — both precise cycle-edge locations are
+  recoverable directly;
+- `rule`: `local_id`, `collection`, `revision`, `policy`, and stage `status`;
+- `query`: `{ "tool": "pyxsd_query_document", "location": ... }` for XML path
+  findings, or `{ "pointer": ... }` for native `DataLocation` pointers, plus
+  `issue_index` and `explanation_source: "retained-rule"` and `known: true`.
+
+To find the original XML occurrence, call `pyxsd_query_document` with exactly
+one of `xpath` or `location`. Pass `location` from `issue.location` (its extra
+`span` keys are ignored; `path` steps carry Clark `name` and one-based `index`,
+plus optional `attribute` and `source`). `location` lookup resolves the
+parse-revision address without XPath string escaping problems (Clark names
+containing `/` stay exact). A matching element returns one node summary and
+`location_status` `bound` (or `unbound` for an unbound lexical node); an
+`attribute` address returns `location_status` `attribute` and a result with
+`attribute: { "name", "value" }` (the lexical attribute value) and `location`.
+A missing path, attribute, or non-matching `source` returns `results: []`,
+`page.total: 0`, and `location_status: "missing"`. `result: "subtree"` on an
+element location returns exact original source bytes as usual; `location`
+requires a complete schema and a bound document root (`unbindable` otherwise).
+For native pointers use native selection through `pyxsd_describe_operations`
+or `pyxsd_call_operation` rather than XML XPath.
+
+#### Pipeline results with additive findings
+
+`pyxsd_pipeline_run` results already keep `details` and `location_precision`
+in projected rule issues (not only `native_present`): rule diagnostics appear
+in `result.report.issues` and `actions[].report.issues` with `severity`,
+`related_locations`, `constraint`, and `details`, even when a report-policy
+finding does not block the pipeline (`validity` stays `"valid"`). Each action
+entry in `actions[]` also carries `validations`: one slot per fan-out outcome
+from `ActionResult.validations` (`null` where no stage exists, otherwise an
+object with `status`, `complete`, `base_valid`, `rules_valid`, `effective_valid`,
+`required_incomplete`, `policy_mode`, `violation_count`, `matched_count`,
+`evaluated_count`, `error_count`, `warning_count`, `suppressed_count`, and
+`diagnostics_complete`). Python callers get the native `ExtensionValidation`
+objects on `PipelineResult.validations` / `ActionResult.validations` and the
+same projected diagnostics via `present_result` and
+`pyxsd.pipeline.adapters.project_rule_diagnostics`.
+
+#### Worked sequence: discovery → call → validation → explanation
+
+Substitute the concrete target, collection and operation IDs reported by your
+installed catalog for the illustrative IDs below.
+
+1. **Capabilities and static description (no supplier import):** call
+   `pyxsd_capabilities` and inspect `data.extensions.policy`,
+   `data.extensions.validation`, and `data.extensions.calls_available`. Call
+   `pyxsd_describe_operations` with `target` (or `schema_ref`) and the same policy
+   narrowing you intend to use. It returns advertised `operations` (with
+   `operation_id`, signature and documentation), `rules` (`qualified_id` and
+   selectors), `claims` and `remediation` without loading supplier code or
+   acquiring resources.
+2. **Call an operation on a document:** create a workspace with
+   `pyxsd_manage_workspace` (`action: "create"`), upload the document with
+   `pyxsd_put_files`, and call `pyxsd_call_operation`:
+
+   ```json
+   {
+     "workspace_id": "<workspace>",
+     "document": {"path": "drawing.svg"},
+     "target": "catalog:example/schema/drawing@1",
+     "select": "{http://www.w3.org/2000/svg}rect[1]",
+     "operation_id": "<operation_id from pyxsd_describe_operations>",
+     "arguments": {"x": 35, "y": 80}
+   }
+   ```
+
+   Calls require `trusted-local` and a host `--trust-extension` grant. Use
+   `many: true` for zero-or-more matches and `pointers` (native RFC 6901
+   pointers) instead of `select` for native targets. Cursor pages bind the
+   capture generation, policy, target, selection, and arguments.
+3. **Validate with additive checks in report mode:** call
+   `pyxsd_validate_document` with `target` (for XML `schema_ref` also works) and
+   `"extension_validation": "report"` plus `"page": {"limit": 10}`. A grammar-valid
+   document with rule violations returns `base_valid: true`, `rules_valid: false`,
+   `effective_valid: true`, `report: null`, and paged `extension.issues` with a
+   retained `extension.report`. Follow `page.next_cursor` for later pages; cursors
+   are rejected (`invalid_cursor`) if `target`, policy fields, or input generation
+   change. Follow-up pages re-evaluate the bounded checks in trusted execution on
+   the same verified capture.
+4. **Release inputs and explain:** call `pyxsd_manage_workspace` with
+   `action: "release"`, then call `pyxsd_explain_issue` using `extension.report`,
+   `code`, and `issue_index` (`extension.offset + local_position` for an item from
+   `extension.issues`). Recover `guidance`, `link`, and both `locations` without
+   re-running rules or reloading the supplier.
+5. **Locate or gate:** on a fresh workspace containing the same captured document
+   and grammar, pass `query.location` as `location` to `pyxsd_query_document` to
+   inspect the exact element or attribute and original subtree. To make rule
+   violations block a semantic gate instead of merely reporting them, validate
+   with `extension_validation: "enforce"` (within the host floor): enforced
+   violations set `effective_valid: false` while `base_valid` still reports the
+   grammar result.
+
+#### Standards-only counterpart
+
+Without a catalog target or narrowing fields, `pyxsd_validate_document` with
+`schema_ref` (or schema-location hints) is pure standards-only XSD or RELAX NG
+validation in a clean worker: suppliers are never imported even when an
+extension catalog is installed and granted. `pyxsd_explain_issue` explains
+curated grammar codes and reads page-local issues from invalid-document report
+artifacts; `pyxsd_query_document` with `xpath` follows them. Standalone ISO
+Schematron remains on `pyxsd_schematron_validate` and
+`pyxsd_schematron_validate_documents` (or `pyxsd schematron` / `pyxsd.schematron`
+outside MCP). The Python equivalent keeps the same separation:
+`Schema.compile(source, extensions=builder, extension_policy=policy).parse(xml)`
+exposes grammar findings in `doc.report` and the independent additive stage in
+`doc.validation` (`pyxsd.ExtensionValidation`); see {doc}`extensions` and
+{doc}`validation`.
+
 
 ### Schema diagnostics and namespace evidence
 
@@ -643,6 +902,38 @@ The existing `corpus_max_files` and `batch_seconds` limits apply when resource
 limits are enabled; with limits disabled, no corpus split is required. Valid
 documents create no report artifact; invalid documents retain all collected
 issues. Use the singular tool for paged, detailed diagnosis.
+
+For extended batch validation, pass `target` at the top level to apply one
+catalog schema or native format target to every item (items then omit
+`schema_ref`), `target` on individual `BatchValidationItem` entries (an item
+`target` overrides batch `target`), or shared policy-narrowing fields (items then
+use `item.target` or a catalog-matching `item.schema_ref`). Mixed XML and native
+items are allowed: clean XML items still run clean `BatchParseOperation` where a
+workspace grammar is available, and extended items share one trusted validation
+frame on the same capture. Results keep request order and legacy keys
+(`document`, `valid`, `counts`, `report`, `fault`, `provenance`), where `report`
+is the base report artifact for `base_valid: false` and `null` otherwise, and add:
+
+- `base_valid`, `rules_valid`, `effective_valid`;
+- `extension`: the same summary fields as single validation with a bounded
+  `issues` preview (`page_items`, default 20 when limits are disabled) and the
+  full member rule report in `extension.report`;
+- `detail_ref`: top-level alias of `extension.report` — the member's retained
+  full findings report `ArtifactRef` (`null` when there are no rule findings),
+  directly usable as `report` in `pyxsd_explain_issue` (with global `issue_index`)
+  or `pyxsd_read_artifact` after workspace release.
+
+Per-item target-resolution, file, XML/native parse, or blocked-collection faults
+set `fault` and `valid: null` (and `extension: null`, `detail_ref: null`) without
+affecting other members. Provenance mismatches or malformed trusted replies
+reject the batch (`stale_evidence` or `ipc_protocol`) rather than reporting mixed
+evidence. In an extended batch `summary` has the usual four keys with `valid`
+counting `valid: true` (`base_valid: true`), `invalid` counting `base_valid:
+false`, and `failed` counting members with a non-null `fault`. Batch runs with
+`extension_validation: "off"` and a workspace grammar never call trusted
+execution or import suppliers for those members; clean-faulted items in such a
+batch return their typed clean item `fault` directly and never enter local
+`disabled` or trusted item handling.
 
 ### Component and model selection
 
@@ -746,10 +1037,10 @@ pyxsd-mcp --source-root /absolute/project
 }
 ```
 
-The rendering example families (`examples/healthcare`, `examples/citygml`,
-`examples/bpmn`, `examples/opendrive`, `examples/xrechnung`, and
-`examples/musicxml`) document their own pinned schema and document locations;
-read the relevant family README before pointing `--source-root` at its cache.
+The healthcare example and the
+[catalog applications](https://github.com/knorby/pyxsd-catalog/blob/main/docs/examples.md)
+document their pinned schema and document locations. Read the relevant
+README before setting `--source-root`.
 The comparison remains offline and reads only the operator-selected root.
 
 A migration review typically:
@@ -1003,4 +1294,11 @@ retried automatically and produces no partial artifact.
 - **Execution:** disabled by default; trusted-local stdio previews require explicit
   opt-in. Remote user-code execution is not included.
 - **Network transports:** none. The server speaks stdio only; there is no HTTP,
-  OAuth/JWKS, multi-tenant, or remote execution mode.
+  OAuth/JWKS, multi-tenant, or remote execution mode. Network *access* is also
+  disabled for workspace and clean-worker reads, `schemaLocation`/include/import
+  resolution, inspection, schema verification, and route execution. The one
+  explicit exception is `pyxsd_catalog_fetch` with `allow_network=true`, which
+  selects `RemoteResourcePolicy` with `FetchMode.ON_DEMAND` and an
+  `HttpClientTransport` to fetch the named catalog resources into the verified
+  session cache; without it a cache miss fails with fetch remediation, and
+  later work reuses the cache offline.

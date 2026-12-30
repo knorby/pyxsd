@@ -36,9 +36,9 @@ two scores on one validator benchmark.
 | XML output | Write an existing bound tree; call `revalidate()` explicitly after edits | Serialize objects with namespace, wrapper, and mixed-content controls; native and lxml writers are available |
 | JSON | `Document.to_data()` / `to_json()` and `Schema.from_data()` / `from_json()` convert five schema-bound formats in both directions | JSON parsers and serializers bind generated models in both directions |
 | Binding schemas | XSD and native RELAX NG XML/compact syntax | Generator inputs include XSD, DTD, WSDL 1.1/SOAP 1.1, XML, and JSON |
-| Application extensions | Compile-time mixins add methods and validation hooks to runtime classes | Configured base classes, mixins, decorators, and binding metadata extend generated dataclasses |
+| Application extensions | Compile-time mixins add methods and validation hooks to runtime classes; catalog-published operations and additive rules are reusable across Python, CLI, pipelines, and MCP | Configured base classes, mixins, decorators, and binding metadata extend generated dataclasses |
 | Data retention and repair | Strict or lax binding modes separate retained data from validation findings | Wildcard and generic models, plus unknown-property controls, support configurable binding behavior |
-| Agent interface | CLI, Python API, and an optional documented local stdio MCP server | Official documentation presents a Python API and CLI |
+| Agent interface | CLI, Python API, and an optional documented local stdio MCP server with schema exploration, operation discovery/calls, extended validation, and retained issue/rule explanation | Official documentation presents a Python API and CLI |
 | Other integrations | Optional schema-derived Pydantic models and Arrow/Parquet projections | XML, JSON, and Python source serialization through documented handlers, writers, and converters |
 
 Python {doc}`processing pipelines <pipelines>` make those runtime bindings

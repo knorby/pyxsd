@@ -44,6 +44,14 @@ def escape_pointer_segment(segment: str) -> str:
     return segment.replace("~", "~0").replace("/", "~1")
 
 
+def _pointer_message(error: Exception, pointer: str, binding: str) -> str:
+    """Name the native binding while retaining the shared lookup error as the cause."""
+    message = str(error)
+    if message.startswith(("the JSON Pointer ", "a JSON Pointer ")):
+        return message.replace("JSON Pointer", f"{binding} pointer", 1)
+    return f"the {binding} pointer {pointer!r}: {message}"
+
+
 def resolve_pointer(value: object, pointer: str) -> Any:
     """Resolve an RFC 6901 JSON Pointer against native *value*.
 

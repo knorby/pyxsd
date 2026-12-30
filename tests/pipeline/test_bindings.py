@@ -49,11 +49,11 @@ def test_binding_returns_the_engine_generated_root(
     monkeypatch.setattr(type(schema), "_bind_result_tree", inspect_binding)
     binding = binder_type().bind(AdapterInput(source_document, view=view), AdapterContext("bind"))
 
-    [(native_document, capture)] = calls
-    assert capture is False
-    assert binding.value is native_document.root
+    assert calls == []
+    assert binding.bound_document is outcome.native_document
+    assert binding.value is outcome.native_document.root
+    assert binding.value is outcome.binding
     assert type(binding.value) is type(outcome.binding)
-    assert binding.value is not outcome.binding
     assert binding.validity is Validity.VALID
     assert binding.name == "bind"
     assert binding.source_action == "validate"
@@ -225,10 +225,11 @@ def test_binder_wraps_native_rejection_when_no_partial_binding_is_supported(
         raise cause
 
     monkeypatch.setattr(type(schema), "_bind_result_tree", reject_binding)
+    legacy_view = ValidatedXdmView(
+        "validate", outcome.validated_view.xdm, invalid_document.provenance, schema_pool=schema
+    )
     with pytest.raises(AdapterExecutionError) as caught:
-        binder_type().bind(
-            AdapterInput(invalid_document, view=outcome.validated_view), AdapterContext("bind")
-        )
+        binder_type().bind(AdapterInput(invalid_document, view=legacy_view), AdapterContext("bind"))
     assert caught.value.reason == "conversion"
     assert caught.value.adapter_id == adapter_id
     assert caught.value.__cause__ is cause
@@ -297,10 +298,8 @@ def test_binder_propagates_real_invalid_schema_before_conversion(
 
 
 def test_relaxng_binder_does_not_hide_the_parse_guard(relaxng, source_document):
-    view = (
-        RelaxNgValidator(relaxng)
-        .validate(AdapterInput(source_document), AdapterContext("validate"))
-        .validated_view
+    view = ValidatedXdmView(
+        "validate", source_document.tree, source_document.provenance, schema_pool=relaxng
     )
     guard = _parse_guard(relaxng)
     assert guard.acquire(blocking=False)

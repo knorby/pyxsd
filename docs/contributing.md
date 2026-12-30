@@ -63,10 +63,19 @@ dependency-free projection behavior.
 worker per available CPU, and `loadfile` hands each worker whole test files
 rather than individual tests. Serial pytest remains supported: omit the `-n`
 and `--dist` flags and the same selected tests run in one process. The `all`
-selection ignores `tests/mcp/`; the MCP tests need the `mcp` extra and run in
+selection ignores `tests/mcp/`; the MCP tests need the `mcp` and `yaml` extras and run in
 their own CI workflow. CI runs each functional group with four workers
 (`-n 4 --dist loadfile`). A partial suite never establishes the
 repository-wide coverage floor by itself.
+
+Every test has a 600-second default timeout (`pytest-timeout`, from
+`pyproject.toml`), and `scripts/test_suite.py` kills the POSIX pytest process
+tree after a 3600-second overall deadline (exit status 124); on Windows it
+terminates only the direct pytest process. Override the per-test timeout after
+`--`, for example `-- --timeout=1800`, or disable it with `-- --timeout=0`
+during slow debugging; a single test can use `@pytest.mark.timeout(...)`. Set
+the runner deadline with `PYXSD_SUITE_TIMEOUT=SECONDS` or
+`--suite-timeout SECONDS` before `--` (`0` disables it).
 
 `uv run pre-commit install` installs hooks that run on every commit: ruff lint and
 format, file hygiene (whitespace, line endings, TOML/YAML validity,
@@ -80,24 +89,20 @@ Python 3.11 is the floor; CI tests 3.11–3.15.
 
 ### Lockfiles and dependency resolution
 
-Both `uv.lock` at the repository root and `catalog/uv.lock` for the separate
-official catalog package are tracked. After changing a dependency in
-`pyproject.toml`, run `uv lock` from the repository root; to move a single
-package, use `uv lock --upgrade-package NAME`. After changing
-`catalog/pyproject.toml`, run `uv lock` inside `catalog/` and refresh the root
-lock as well so its path dependency on the catalog stays current. Verify both
-locks with:
+The root `uv.lock` is tracked. The separate `pyxsd-catalog` distribution lives
+in its own repository with its family applications. Core development and
+tests do not install it. After changing a dependency in `pyproject.toml`, run
+`uv lock` from the repository root; to move a single package, use
+`uv lock --upgrade-package NAME`. Verify the lock with:
 
 ```bash
 uv lock --check
-(cd catalog && uv lock --check)
 ```
 
-CI runs these same checks. Locked CI jobs install and run with `--locked`, so a
-stale lockfile fails instead of silently resolving a new version. The
-optional-integration minimum and current jobs build the wheel and resolve clean
-environments outside the lockfiles so the declared floors and latest releases
-stay covered.
+Locked CI jobs install and run with `--locked`, so a stale lockfile fails
+instead of silently resolving a new version. The optional-integration minimum
+and current jobs build the wheel and resolve clean environments outside the
+lockfile so the declared floors and latest releases stay covered.
 
 ### Optional corpora and validation gates
 
@@ -110,7 +115,10 @@ ECMA-376 WordprocessingML and SpreadsheetML, and MusicXML 4.0): fetch the
 corpus once with `uv run python -m tests.conformance.fetch`, then
 `uv run python -m tests.conformance.run` prints the pinned per-error-code
 counts and a benchmark table. A 30 s compile tripwire runs inside the
-normal suite (it skips cleanly without the corpus). Set `PYXSD_RUN_XSTS=1`
+normal suite (it skips cleanly without the corpus). The MusicXML fetch
+verifies the W3C 4.0 entry schema and both imported XSDs before localizing
+the imports. It fetches schemas only and the benchmark runs offline.
+Set `PYXSD_RUN_XSTS=1`
 to run the W3C XML Schema Test Suite against its checked-in baseline (its
 contract and baseline notes are in `tests/xsts/README.md`); the
 `PYXSD_XSTS_TIMEOUT` environment variable raises the per-case budget, which

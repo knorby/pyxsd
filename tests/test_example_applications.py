@@ -9,7 +9,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from examples.musicxml.common import sources as musicxml_sources
 
 from pyxsd.binding import ParseModes
 from pyxsd.cli import parse_transform_call, resolve_transform_class
@@ -29,19 +28,6 @@ requires_gpx_schemas = pytest.mark.skipif(
     reason="run examples/gpx/download_schemas.py to fetch the GPX schema",
 )
 
-
-def _musicxml_schema_ready() -> bool:
-    try:
-        musicxml_sources.resource("musicxml-schema")
-    except FileNotFoundError:
-        return False
-    return True
-
-
-requires_musicxml_schemas = pytest.mark.skipif(
-    not _musicxml_schema_ready(),
-    reason=musicxml_sources.SETUP_HINT,
-)
 
 # A minimal GPX 1.1 subset carrying only what TrackStats reads. The
 # real-schema tests above skip when the downloaded schema is missing;
@@ -103,40 +89,6 @@ def _run(
 
 def _codes(document):
     return [issue.code for issue in document.report.issues]
-
-
-class TestMusicXMLExample:
-    """The real example: a Bach chorale against the official MusicXML 4.0 XSD.
-
-    The namespace-less MusicXML schema imports the XML and XLink namespaces,
-    so this also proves cross-namespace import loading. The score is
-    public-domain and taken from the music21 corpus.
-    """
-
-    @requires_musicxml_schemas
-    def test_real_score_validates_and_summarizes(self, tmp_path):
-        with musicxml_sources.materialize("musicxml-schema") as schema_path:
-            document, output = _run(
-                "musicxml",
-                EXAMPLES / "musicxml" / "instance.xml",
-                schema_path,
-                "NoteStats()",
-                tmp_path,
-                mode=ParseModes.NAMESPACED,
-                output_name="note-stats.xml",
-            )
-        assert not document.report.has_errors
-
-        root = ET.parse(output).getroot()
-        assert root.tag == "noteStats"
-        assert root.attrib["parts"] == "4"
-        assert root.attrib["measures"] == "40"
-        assert root.attrib["totalNotes"] == "165"
-        assert root.attrib["totalDuration"] == "288"
-        assert root.attrib["rests"] == "0"
-        # D2 (MIDI 42) to E5 (MIDI 76).
-        assert root.attrib["lowestPitch"] == "42"
-        assert root.attrib["highestPitch"] == "76"
 
 
 class TestGpxExample:

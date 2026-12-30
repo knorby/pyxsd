@@ -1,6 +1,7 @@
 import copy
 import logging
 import types
+from collections.abc import Callable
 from typing import Any
 
 from pyxsd import facets
@@ -10,6 +11,7 @@ from pyxsd.element_representatives.element_representative import (
     ElementRepresentative,
     componentKind,
 )
+from pyxsd.exceptions import PyXSDError
 from pyxsd.namespaces import local_name, local_part, namespace_of
 from pyxsd.wildcards import (
     effective_attribute_wildcard,
@@ -42,6 +44,13 @@ OWNER_SCHEMA_ATTRIBUTE = "schema"
 #: otherwise replace the descriptor while ``_elementNames_``/
 #: ``_attributeNames_`` still lists the key.
 _STAMPED_CLASS_KEYS = frozenset({OWNER_SCHEMA_ATTRIBUTE})
+
+
+def _extensionSelection(host):
+    """Read the selection from a compile host or its owning compiled schema."""
+    # Root type alternatives receive Schema itself; child alternatives and
+    # eager class builders receive the compile host.
+    return getattr(getattr(host, "_host", host), "extensions", None)
 
 
 def _attribute_use_label(attr: Any, attrName: str | None) -> str:
@@ -161,7 +170,7 @@ class XsdType(ElementRepresentative):
         here), the derivation is recorded as a validation error and
         the base is still used so parsing can continue.
 
-        The compile host's ``extensions`` registry (when one was
+        The compile host's extension selection (when one was
         given to ``Schema.compile``) contributes its mixins for this
         type ahead of the XSD base classes, so mixin members override
         the inherited classes' members while generated-class members
@@ -236,8 +245,8 @@ class XsdType(ElementRepresentative):
         # appears (once) in the derived class's MRO.
         mixinBases = self._mixinBases(host)
         if mixinBases:
-            inherited = {klass for base in baseList for klass in getattr(base, "__mro__", ())}
-            mixinBases = [mixin for mixin in mixinBases if mixin not in inherited]
+            inherited = {id(klass) for base in baseList for klass in getattr(base, "__mro__", ())}
+            mixinBases = [mixin for mixin in mixinBases if id(mixin) not in inherited]
             if mixinBases:
                 baseList = [*mixinBases, *baseList]
         if not self.containsSchemaBase(baseList):
@@ -247,21 +256,21 @@ class XsdType(ElementRepresentative):
     def _mixinBases(self, host):
         """The registry-selected mixins for this type, precedence-ordered.
 
-        The compile host carries the ``Extensions`` registry given to
-        ``Schema.compile`` (``extensions``); a host without one — a
+        The compile host carries the selection frozen by
+        ``Schema.compile``; a host without one — a
         live parser resolving a lazily built class, say — selects
         nothing, keeping class generation unchanged.
 
         Returned as a tuple so :meth:`_primaryBase` can filter the
         mixin entries out of a base list by identity.
         """
-        registry = getattr(host, "extensions", None)
-        if registry is None:
+        selection = _extensionSelection(host)
+        if selection is None:
             return ()
-        # The owning schema ER lets the registry resolve raw path
+        # The owning schema ER lets the selection resolve raw path
         # entries against the composed declaration tree (complete by
         # class-building time), once per compile.
-        return registry.mixins_for(self, self.getSchema())
+        return selection.mixins_for(self, self.getSchema())
 
     def _primaryBase(self, host, bases):
         """The first non-mixin base of the class being built.
@@ -274,8 +283,9 @@ class XsdType(ElementRepresentative):
         mixins = self._mixinBases(host)
         if not mixins:
             return bases[0] if bases else None
+        mixin_ids = {id(mixin) for mixin in mixins}
         for base in bases:
-            if base not in mixins:
+            if id(base) not in mixin_ids:
                 return base
         return None
 
@@ -915,10 +925,9 @@ class XsdType(ElementRepresentative):
         # and the hook win while the union namespace (``__new__`` and
         # friends) still overrides everything inherited.
         mixinBases = self._mixinBases(host)
-        union = types.new_class(
-            self.name,
+        union = self._newClass(
+            host,
             (*mixinBases, XsdDataType),
-            {},
             lambda ns: ns.update(
                 {
                     "__new__": __new__,
@@ -1194,6 +1203,10 @@ class XsdType(ElementRepresentative):
         cached = getattr(self, "_generatedClass", None)
         if cached is not None:
             if cached is _CLASS_IN_PROGRESS:
+                failure = getattr(self, "_extensionClassError", None)
+                if failure is not None:
+                    self._report_ref_error(failure, code="extension-class")
+                    raise PyXSDError(failure)
                 # Re-entry means an indirect derivation cycle (A derives
                 # from B which derives from A): report it and let the
                 # caller treat this base as unresolvable.
@@ -1466,7 +1479,7 @@ class XsdType(ElementRepresentative):
             namespace[key] = attr
 
         try:
-            cls = types.new_class(self.name, bases, {}, lambda ns: ns.update(namespace))
+            cls = self._newClass(host, bases, lambda ns: ns.update(namespace))
         except Exception:
             logger.exception(
                 "class creation failed for %s (superClassNames=%r, bases=%r)",
@@ -1481,6 +1494,26 @@ class XsdType(ElementRepresentative):
         if cls.__dict__.get("_simpleContentType_") is _SELF_CONTENT:
             # A direct-facet restriction is its own content type.
             cls._simpleContentType_ = cls  # type: ignore[attr-defined]
+        return cls
+
+    def _newClass(
+        self, host: Any, bases: tuple[type, ...], populate: Callable[[dict[str, Any]], None]
+    ) -> type:
+        """Construct a class, adding selector context for mixin base conflicts."""
+        selection = _extensionSelection(host)
+        try:
+            cls = types.new_class(self.name, bases, {}, populate)
+        except TypeError as exc:
+            if selection is not None and (message := selection.class_error(self, bases, exc)):
+                # The immutable selection cannot recover on another parse.
+                # Record the failure for alternatives, which may catch the
+                # exception and fall back to the declared type.
+                self._extensionClassError = message
+                self._report_ref_error(message, code="extension-class")
+                raise PyXSDError(message) from exc
+            raise
+        if selection is not None:
+            selection.class_created(self, cls)
         return cls
 
     def _stampOwnerSchema(self, cls) -> None:

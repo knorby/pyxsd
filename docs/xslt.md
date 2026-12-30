@@ -596,10 +596,6 @@ this guide rather than copying paths here. Start at the
 then follow the relevant README for
 [GPX](https://github.com/knorby/pyxsd/blob/develop/examples/gpx/README.md),
 [healthcare](https://github.com/knorby/pyxsd/blob/develop/examples/healthcare/README.md),
-[CityGML](https://github.com/knorby/pyxsd/blob/develop/examples/citygml/README.md),
-[BPMN](https://github.com/knorby/pyxsd/blob/develop/examples/bpmn/README.md),
-[OpenDRIVE](https://github.com/knorby/pyxsd/blob/develop/examples/opendrive/README.md),
-[XRechnung](https://github.com/knorby/pyxsd/blob/develop/examples/xrechnung/README.md),
-or [MusicXML](https://github.com/knorby/pyxsd/blob/develop/examples/musicxml/README.md).
+the [catalog rendering applications](https://github.com/knorby/pyxsd-catalog/blob/main/docs/examples.md).
 The [data workflows](data-workflows.md) and
 [rendering examples](rendering-examples.md) pages route to the same families.

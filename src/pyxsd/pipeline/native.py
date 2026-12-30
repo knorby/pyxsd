@@ -198,9 +198,11 @@ def _validate_grammar(
             xdm=xdm,
             source=input.document.provenance,
             schema_pool=schema,
+            checked_document=document,
         ),
         binding=document.root,
         occurrence=input.occurrence,
+        validation=document.validation,
     )
 
 
@@ -341,9 +343,11 @@ def _validate_xsd_attribute_section(
             xdm=xdm,
             source=input.document.provenance,
             schema_pool=schema,
+            checked_document=document,
         ),
         binding=bound,
         occurrence=input.occurrence,
+        validation=document.validation,
     )
 
 
@@ -577,6 +581,64 @@ class SchematronValidator:
         )
 
 
+def _selected_behavior(schema: _GrammarSchema) -> bool:
+    from pyxsd.extension_policy import _OFF
+
+    snapshot = getattr(schema, "extension_snapshot", None)
+    if snapshot is None:
+        return False
+    policy = getattr(schema, "_extension_policy", _OFF)
+    return bool(snapshot.registrations or snapshot._rules or policy.rule_ids)
+
+
+def _checked_document(view: _pipeline.ValidatedXdmView, schema: _GrammarSchema, adapter_id: str):
+    """Verify and return a view's checked native document, when present."""
+    from pyxsd.document import Document
+
+    handle = view.checked_document
+    if handle is None:
+        if _selected_behavior(schema):
+            raise AdapterExecutionError(
+                "a checked document is required when selected extensions are active",
+                adapter_id=adapter_id,
+                reason="view",
+            )
+        return None
+    if not isinstance(handle, Document):
+        raise AdapterExecutionError(
+            "the checked document evidence is not a native Document",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    if handle.schema is not schema:
+        raise AdapterExecutionError(
+            "the checked document evidence belongs to another schema",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    if getattr(handle, "interpretations_current", True) is not True:
+        raise AdapterExecutionError(
+            "the checked document evidence is stale",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    try:
+        current = handle.to_xdm()
+    except Exception as exc:
+        raise AdapterExecutionError(
+            f"the checked document evidence is stale: {exc}",
+            adapter_id=adapter_id,
+            reason="view",
+        ) from exc
+    if current is not view.xdm:
+        raise AdapterExecutionError(
+            "the checked document evidence does not match the validated view",
+            adapter_id=adapter_id,
+            reason="view",
+        )
+    return handle
+
+
 def _bind_view(
     input: _pipeline.AdapterInput,
     context: _pipeline.AdapterContext,
@@ -590,8 +652,10 @@ def _bind_view(
     mismatched, or foreign view raises
     :exc:`~pyxsd.pipeline.errors.AdapterExecutionError` with ``reason="view"``.
     The input shape is checked next, then ``schema.require_valid()`` runs
-    outside any wrapping ``try``. A :class:`~pyxsd.exceptions.ValidationError`
-    raised by the bind seam becomes ``AdapterExecutionError`` with
+    outside any wrapping ``try``. When the view retains the checked native
+    document from validation, that exact document supplies the binding root
+    without binding a second time. A :class:`~pyxsd.exceptions.ValidationError`
+    raised by the legacy bind seam becomes ``AdapterExecutionError`` with
     ``reason="conversion"`` chained from it; every other engine exception,
     including the RELAX NG parse guard and the ``require_valid()`` failure,
     propagates unchanged.
@@ -615,6 +679,16 @@ def _bind_view(
     _input_tree(input, adapter_id)
     schema = view.schema_pool
     schema.require_valid()
+    handle = _checked_document(view, schema, adapter_id)
+    if handle is not None:
+        return BindingView(
+            context.action_id,
+            handle.root,
+            _validity(handle.is_valid),
+            view.action_id,
+            validated_view=view,
+            bound_document=handle,
+        )
     element = _convert_tree(input, schema, adapter_id)
     try:
         document = schema._bind_result_tree(element, capture=False)
@@ -628,6 +702,7 @@ def _bind_view(
         _validity(document.is_valid),
         view.action_id,
         validated_view=view,
+        bound_document=document,
     )
 
 
@@ -765,26 +840,47 @@ class JsonTextImporter:
 
     _limits: _OptionalJsonLimits
     _types: _OptionalTypePolicy
+    _extensions: object
     config_digest: str | None
     adapter_id: ClassVar[str] = "pyxsd.json-text"
 
     def __init__(
-        self, *, limits: _OptionalJsonLimits = None, types: _OptionalTypePolicy = None
+        self,
+        *,
+        limits: _OptionalJsonLimits = None,
+        types: _OptionalTypePolicy = None,
+        extensions: object = None,
+        extension_policy: object = None,
     ) -> None:
         _check_loaded_option(limits, "limits", "pyxsd.schemaless", "JsonLimits")
         _check_loaded_option(types, "types", "pyxsd.schemaless", "TypePolicy")
+        frozen = None
+        extension_digest = None
+        if extensions is not None or extension_policy is not None:
+            from pyxsd.pipeline.adapters import (
+                _extension_choice_digest,
+                _freeze_extension_builder,
+            )
+
+            frozen = _freeze_extension_builder(extensions, extension_policy)
+            extension_digest = _extension_choice_digest(frozen)
         if limits is not None:
             limits = _canonical_limits(limits)
         policy_config = None
         if types is not None:
             types, policy_config = _canonical_type_policy(types)
         digest = None
-        if limits is not None or types is not None:
-            digest = _json_config_digest(
-                {"limits": None if limits is None else asdict(limits), "types": policy_config}
-            )
+        if limits is not None or types is not None or frozen is not None:
+            payload: dict[str, object] = {
+                "limits": None if limits is None else asdict(limits),
+                "types": policy_config,
+            }
+            if frozen is not None:
+                payload["extensions"] = extension_digest
+            digest = _json_config_digest(cast("_JsonValue", payload))
         object.__setattr__(self, "_limits", limits)
         object.__setattr__(self, "_types", types)
+        object.__setattr__(self, "_extensions", frozen)
         object.__setattr__(self, "config_digest", digest)
 
     def import_occurrence(
@@ -822,7 +918,15 @@ class JsonTextImporter:
                 adapter_id=self.adapter_id,
                 reason="shape",
             )
-        native = from_json(item.string_value, limits=self._limits, types=self._types)
+        if self._extensions is not None:
+            native = from_json(
+                item.string_value,
+                limits=self._limits,
+                types=self._types,
+                extensions=cast(Any, self._extensions),
+            )
+        else:
+            native = from_json(item.string_value, limits=self._limits, types=self._types)
         provenance = DocumentProvenance(
             occurrence.origin.source, (occurrence.origin,), action_id=context.action_id
         )
@@ -882,6 +986,7 @@ class JsonSchemaValidator:
     _reference_registry: _StoredRegistry
     _format_assertion: bool
     _format_typing: bool
+    _extensions: object
     config_digest: str
     adapter_id: ClassVar[str] = "pyxsd.json-schema"
 
@@ -893,6 +998,8 @@ class JsonSchemaValidator:
         reference_registry: Registry[Any] | None = None,
         format_assertion: bool = False,
         format_typing: bool = False,
+        extensions: object = None,
+        extension_policy: object = None,
     ) -> None:
         if not isinstance(schema, (bool, Mapping, str)):
             raise TypeError("schema must be a boolean, mapping, or JSON text")
@@ -905,20 +1012,31 @@ class JsonSchemaValidator:
             raise TypeError("format_assertion must be a bool")
         if type(format_typing) is not bool:
             raise TypeError("format_typing must be a bool")
+        frozen = None
+        extension_digest = None
+        if extensions is not None or extension_policy is not None:
+            from pyxsd.pipeline.adapters import (
+                _extension_choice_digest,
+                _freeze_extension_builder,
+            )
+
+            frozen = _freeze_extension_builder(extensions, extension_policy)
+            extension_digest = _extension_choice_digest(frozen)
         registry_keys: list[_JsonValue] = []
         if reference_registry is not None:
             registry_keys.extend(sorted(reference_registry))
         try:
             snapshot = _snapshot_schema(schema)
-            digest = _json_config_digest(
-                {
-                    "schema": snapshot,
-                    "base_uri": base_uri,
-                    "reference_registry": registry_keys,
-                    "format_assertion": format_assertion,
-                    "format_typing": format_typing,
-                }
-            )
+            config: dict[str, object] = {
+                "schema": snapshot,
+                "base_uri": base_uri,
+                "reference_registry": registry_keys,
+                "format_assertion": format_assertion,
+                "format_typing": format_typing,
+            }
+            if frozen is not None:
+                config["extensions"] = extension_digest
+            digest = _json_config_digest(cast("_JsonValue", config))
         except RecursionError as exc:
             raise TypeError(
                 "schema must be finite JSON data within the host recursion limit"
@@ -928,6 +1046,7 @@ class JsonSchemaValidator:
         object.__setattr__(self, "_reference_registry", reference_registry)
         object.__setattr__(self, "_format_assertion", format_assertion)
         object.__setattr__(self, "_format_typing", format_typing)
+        object.__setattr__(self, "_extensions", frozen)
         object.__setattr__(self, "config_digest", digest)
 
     def validate(
@@ -967,16 +1086,18 @@ class JsonSchemaValidator:
                 adapter_id=self.adapter_id,
                 reason="shape",
             )
+        options: dict[str, Any] = {
+            "json_schema": self._schema,
+            "base_uri": self._base_uri,
+            "reference_registry": self._reference_registry,
+            "resource_policy": context.resource_policy,
+            "format_assertion": self._format_assertion,
+            "format_typing": self._format_typing,
+        }
+        if self._extensions is not None:
+            options["extensions"] = self._extensions
         try:
-            validated = from_data(
-                occurrence.native.to_data(),
-                json_schema=self._schema,
-                base_uri=self._base_uri,
-                reference_registry=self._reference_registry,
-                resource_policy=context.resource_policy,
-                format_assertion=self._format_assertion,
-                format_typing=self._format_typing,
-            )
+            validated = from_data(occurrence.native.to_data(), **options)
         except JsonSchemaError as error:
             cause = error.__cause__
             if isinstance(cause, ResourcePolicyError):
@@ -1014,4 +1135,5 @@ class JsonSchemaValidator:
             native_report=validated.report,
             native_document=validated,
             occurrence=occurrence,
+            validation=validated.validation,
         )

@@ -79,13 +79,14 @@ def manifest(*, xsd=XSD_BYTES, xsl=XSLT_BYTES, include_xhtml=True, extra=""):
 revision = "1"
 input = "format/ubl@1"
 output = "format/xhtml@1"
-provider = "provider/xslt@1"
+provider = "catalog:pyxsd/provider/xslt@1"
 capability = "transform.xslt"
 settings = { stylesheet = "resource/view@1" }
 """
     return (
         f"""
 catalog_version = 1
+manifest_id = "mcp/test_pipeline_worker/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -104,13 +105,6 @@ media_type = "application/xhtml+xml"
 revision = "1"
 representation = "binary"
 media_type = "application/pdf"
-
-[providers.xslt]
-revision = "1"
-kind = "python"
-distribution = "not-installed"
-entry_point = "demo-xslt"
-capabilities = ["transform.xslt"]
 
 [providers.main]
 revision = "1"
@@ -221,10 +215,98 @@ def direct(operation, *, limits=None):
     return execute_pipeline(operation, limits or Limits())
 
 
+@pytest.mark.parametrize("trusted", [False, True])
+def test_workspace_xslt_capability_does_not_bind_the_builtin(tmp_path, trusted):
+    manifest_bytes = manifest().replace(
+        b'provider = "catalog:pyxsd/provider/xslt@1"', b'provider = "provider/copied-xslt@1"'
+    )
+    scene = make_scene(
+        tmp_path,
+        files={
+            "catalog.toml": manifest_bytes
+            + b"""
+[providers.copied-xslt]
+revision = "1"
+kind = "python"
+distribution = "pyxsd"
+entry_point = "pyxsd.pipeline.xslt:XsltProvider"
+capabilities = ["transform.xslt"]
+"""
+        },
+    )
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID)
+    result = execute_pipeline(make_operation(scene, config, "routes"), Limits(), trusted=trusted)
+    assert result["routes"]["available"] == []
+    (candidate,) = result["routes"]["blocked"]
+    assert candidate["steps"][0]["transform_id"] == TO_XHTML_ID
+
+
 def scoped(tmp_path, name="scoped"):
     directory = tmp_path / name
     directory.mkdir(parents=True, exist_ok=True)
     return directory
+
+
+def test_real_worker_profile_compile_and_run_use_schema_source(tmp_path, monkeypatch):
+    from pyxsd.catalog.registry import Catalog
+
+    schema_text = (
+        b'[schemas.invoice]\nrevision = "1"\nlanguage = "xsd"\nresource = "resource/schema@1"'
+    )
+    updated = manifest().replace(
+        schema_text,
+        schema_text + b'\nbinding = { preset = "lax" }',
+    )
+    assert updated != manifest()
+    scene = make_scene(tmp_path, files={"catalog.toml": updated})
+    events = []
+    original = Catalog.schema_source
+
+    class Spy:
+        def __init__(self, inner, event):
+            self._inner, self._event = inner, event
+
+        def compile(self, *args, **kwargs):
+            self._event["compile"] = {"args": args, "kwargs": kwargs}
+            return self._inner.compile(*args, **kwargs)
+
+    def spy(self, ref, **kwargs):
+        event = {"ref": str(ref), "kwargs": dict(kwargs)}
+        inner = original(self, ref, **kwargs)
+        event["binding"] = inner.binding.preset
+        event["closure"] = [str(record.id) for record in inner.closure]
+        events.append(event)
+        return Spy(inner, event)
+
+    monkeypatch.setattr(Catalog, "schema_source", spy)
+    compiled = direct(make_operation(scene, make_config(scene, profile=PROFILE_ID), "compile"))
+    assert "check-invoice" in {node["id"] for node in compiled["plan"]["nodes"]}
+    event = events[-1]
+    assert event["ref"] == "catalog:demo/schema/invoice@1"
+    assert event["binding"] == "lax"
+    assert event["closure"] == ["catalog:demo/resource/schema@1"]
+    assert event["kwargs"].get("cache_root") is None
+    assert event["kwargs"].get("remote_policy") is None
+    assert event["kwargs"]["resource_policy"].store.cache.root == scene.root / ".pyxsd-cache"
+    assert event["compile"]["kwargs"]["allow_network"] is False
+    assert event["compile"]["kwargs"]["engine_settings"] == {}
+
+    events.clear()
+    out_dir = scoped(tmp_path)
+    ran = direct(
+        make_operation(
+            scene,
+            make_config(scene, source_format=UBL_ID, profile=PROFILE_ID),
+            "run",
+            transform_ids=(TO_XHTML_ID,),
+            outputs=("result.xml",),
+            output_directory=str(out_dir),
+        )
+    )
+    assert ran["outputs"][0]["name"] == "result.xml"
+    assert events
+    assert events[-1]["ref"] == "catalog:demo/schema/invoice@1"
+    assert events[-1]["compile"]["kwargs"]["allow_network"] is False
 
 
 def test_real_worker_inspect_routes_and_compile(tmp_path):
@@ -266,7 +348,7 @@ def test_real_worker_inspect_routes_and_compile(tmp_path):
 def test_worker_applies_override_only_to_workspace_and_inspects_without_loading_provider(
     tmp_path, monkeypatch
 ):
-    install_catalog(monkeypatch, simple_catalog("ubl"))
+    install_catalog(monkeypatch, simple_catalog("ubl"), include_core=True)
     catalog_points = importlib.metadata.entry_points
 
     def forbidden():
@@ -1367,7 +1449,7 @@ PACKAGE_FORMAT = FormatRef(
 def package_manifest(members, *, extra=""):
     declared = ", ".join(f'"{member}"' for member in members)
     return (
-        "\ncatalog_version = 1\n"
+        '\ncatalog_version = 1\nmanifest_id = "mcp/test_pipeline_worker/2"\n'
         'namespace = "demo"\n'
         'manifest_revision = "1"\n\n'
         "[formats.xhtml-package]\n"
@@ -1891,3 +1973,640 @@ def test_non_xhtml_package_format_with_xhtml_primary_is_not_normalized(
         catalog_id="catalog:demo/format/article-package@1",
         representation=representation,
     )
+
+
+def test_real_worker_blocked_chain_reports_core_setup(tmp_path, monkeypatch):
+    base = manifest()
+    old = (
+        b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+        b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
+    )
+    new = (
+        old + b'\nmodes = [{ transport = "in-process", '
+        b'requirements = ["requirement/missing-service@1"] }]'
+    )
+    extra = """
+[requirements.missing-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_MISSING_SERVICE" }
+setup = { summary = "Configure the missing service." }
+"""
+    custom = manifest(extra=extra).replace(old, new)
+    assert custom != base
+    monkeypatch.delenv("PYXSD_TEST_MISSING_SERVICE", raising=False)
+    scene = make_scene(tmp_path, files={"catalog.toml": custom})
+    out_dir = scoped(tmp_path)
+    operation = make_operation(
+        scene,
+        make_config(scene, source_format=UBL_ID),
+        "run",
+        transform_ids=(TO_XHTML_ID,),
+        outputs=("chain.xml",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == f"transform-chain:{TO_XHTML_ID}"
+    assert setup["providers"][0]["state"] == "available"
+    assert setup["modes"][0]["state"] == "blocked"
+    assert setup["modes"][0]["requirement_ids"] == ["catalog:demo/requirement/missing-service@1"]
+    assert setup["candidates"][0]["requirement_id"] == (
+        "catalog:demo/requirement/missing-service@1"
+    )
+    assert setup["candidates"][0]["state"] == "missing"
+    assert setup["candidates"][0]["transform_id"] == TO_XHTML_ID
+    assert setup["candidates"][0]["transport"] == "in-process"
+    assert any(
+        "Configure the missing service." in item["command"]
+        for item in setup["routes"][0]["instructions"]
+    )
+    assert setup["routes"][0]["steps"][0]["transform_id"] == TO_XHTML_ID
+    assert list(out_dir.iterdir()) == []
+
+
+def test_real_worker_blocked_provider_chain_reports_route_setup(tmp_path):
+    scene = make_scene(tmp_path)
+    out_dir = scoped(tmp_path)
+    operation = make_operation(
+        scene,
+        make_config(scene, source_format=UBL_ID),
+        "run",
+        transform_ids=(TO_PDF_ID,),
+        outputs=("result.pdf",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == f"transform-chain:{TO_PDF_ID}"
+    assert setup["providers"][0]["provider_id"] == "catalog:demo/provider/main@1"
+    assert setup["providers"][0]["state"] == "missing"
+    assert setup["routes"][0]["state"] == "blocked"
+    assert list(out_dir.iterdir()) == []
+
+
+def test_route_setup_alignment_uses_candidate_remediation_for_unmatched_chains():
+    from types import SimpleNamespace
+
+    from pyxsd.catalog.preflight import SetupReport
+    from pyxsd.mcp.pipeline_worker import _align_setup_routes
+    from pyxsd.pipeline.routes import RouteSet
+
+    def candidate(route_id, status, remediation=(), *, eligibility="eligible", structural=()):
+        step = SimpleNamespace(
+            transform_id=TO_XHTML_ID,
+            requirement_ids=(),
+            input_format=SimpleNamespace(catalog_id=UBL_ID, media_type="application/xml"),
+            output_format=SimpleNamespace(catalog_id=XHTML_ID, media_type="application/xhtml+xml"),
+        )
+        return SimpleNamespace(
+            id=route_id,
+            status=status,
+            steps=(step,),
+            step_transports=("in-process",),
+            remediation=remediation,
+            eligibility=eligibility,
+            structural_remediation=structural,
+        )
+
+    report = SetupReport("catalog:demo/formula/test@1", None, "linux", (), (), (), ())
+    aligned = _align_setup_routes(
+        report,
+        RouteSet(
+            (candidate("route-available", "available"),),
+            (
+                candidate("route-blocked", "blocked", (SimpleNamespace(summary="Fix it."),)),
+                candidate(
+                    "route-ineligible",
+                    "blocked",
+                    (SimpleNamespace(summary="Normalizes values."),),
+                    eligibility="ineligible",
+                    structural=(SimpleNamespace(summary="Normalizes values."),),
+                ),
+            ),
+            0,
+            0,
+        ),
+    )
+    by_id = {route.id: route for route in aligned.routes}
+    assert by_id["route-available"].state == "available"
+    assert by_id["route-available"].instructions == ()
+    assert by_id["route-blocked"].state == "blocked"
+    assert [item.command for item in by_id["route-blocked"].instructions] == ["Fix it."]
+    assert by_id["route-ineligible"].state == "ineligible"
+    assert [item.command for item in by_id["route-ineligible"].instructions] == [
+        "Normalizes values."
+    ]
+
+    from pyxsd.catalog.preflight import SetupResource, SetupRoute, SetupRouteStep
+
+    base_step = SetupRouteStep(TO_XHTML_ID, "in-process", ())
+    matched = SetupReport(
+        "catalog:demo/formula/test@1",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (
+            SetupRoute(
+                "route-available",
+                "available",
+                (base_step,),
+                (),
+                (),
+                ("catalog:demo/resource/view@1",),
+            ),
+        ),
+        (SetupResource("catalog:demo/resource/view@1", "available"),),
+    )
+    aligned_matched = _align_setup_routes(
+        matched, RouteSet((candidate("route-available", "available"),), (), 0, 0)
+    )
+    (matched_route,) = aligned_matched.routes
+    assert matched_route.resource_ids == ("catalog:demo/resource/view@1",)
+
+
+def test_candidate_extension_gate_checks_formula_extensions(monkeypatch):
+    from types import SimpleNamespace
+
+    from pyxsd.mcp.pipeline_worker import _candidate_has_extensions
+
+    scene = SimpleNamespace(
+        catalog=object(),
+        operation=SimpleNamespace(config=SimpleNamespace(extension_policy=None)),
+        pipeline=SimpleNamespace(
+            _contexts={
+                "route-a": SimpleNamespace(formula=object(), profile=None),
+            }
+        ),
+    )
+    candidate = SimpleNamespace(id="route-a")
+    seen = []
+
+    def formula_extensions(catalog, formula, policy, *, profile=None):
+        seen.append((catalog, formula, policy, profile))
+        return (object(),)
+
+    monkeypatch.setattr("pyxsd.catalog.formulas._formula_extensions", formula_extensions)
+    assert _candidate_has_extensions(scene, candidate, ()) is True
+    assert len(seen) == 1
+    monkeypatch.setattr("pyxsd.catalog.formulas._formula_extensions", lambda *a, **k: ())
+    assert _candidate_has_extensions(scene, candidate, ()) is False
+    assert _candidate_has_extensions(scene, SimpleNamespace(id="other"), ()) is False
+    assert _candidate_has_extensions(scene, SimpleNamespace(id="other"), (object(),)) is True
+
+
+def test_direct_run_formula_with_transform_ids_and_extension_profile_rows(tmp_path, monkeypatch):
+    from pyxsd.mcp import pipeline_worker
+
+    scene = make_scene(tmp_path)
+    out_dir = scoped(tmp_path)
+    formula_config = make_config(
+        scene, source_format=UBL_ID, formula="catalog:demo/formula/absent@1"
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                formula_config,
+                "run",
+                transform_ids=(TO_XHTML_ID,),
+                outputs=("result.xml",),
+                output_directory=str(out_dir),
+            )
+        )
+    assert raised.value.fault.code == "formula-selection-invalid"
+
+    profile_config = make_config(scene, source_format=UBL_ID, profile=PROFILE_ID)
+    operation = make_operation(
+        scene,
+        profile_config,
+        "run",
+        transform_ids=(TO_XHTML_ID,),
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    monkeypatch.setattr(
+        pipeline_worker, "_profile_extension_rows", lambda scene, config: (object(),)
+    )
+    with pytest.raises(ToolError) as raised:
+        pipeline_worker.execute_pipeline(operation, Limits())
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    assert fault.details["requires_trusted"] is True
+    assert fault.details["setup"]["formula"] == f"transform-chain:{TO_XHTML_ID}"
+    with pytest.raises(ToolError) as raised:
+        pipeline_worker.execute_pipeline(operation, Limits(), trusted=True)
+    assert raised.value.fault.code == "invalid_argument"
+    assert "cannot be combined with transform_ids" in raised.value.fault.message
+
+
+def test_real_worker_blocked_multi_step_chain_reports_setup(tmp_path, monkeypatch):
+    requirement = """
+[requirements.configured-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_CONFIGURED_SERVICE" }
+setup = { summary = "Configured service." }
+"""
+    extra_transform = """
+
+[transforms.xhtml-to-pdf]
+revision = "1"
+input = "format/xhtml@1"
+output = "format/pdf@1"
+provider = "provider/main@1"
+capability = "convert"
+"""
+    old = (
+        b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+        b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
+    )
+    new = (
+        old + b'\nmodes = [{ transport = "in-process", '
+        b'requirements = ["requirement/configured-service@1"] }]'
+    )
+    custom = (manifest(extra=requirement + extra_transform)).replace(old, new)
+    monkeypatch.setenv("PYXSD_TEST_CONFIGURED_SERVICE", "yes")
+    scene = make_scene(tmp_path, files={"catalog.toml": custom})
+    out_dir = scoped(tmp_path)
+    operation = make_operation(
+        scene,
+        make_config(scene, source_format=UBL_ID, target_format=PDF_ID),
+        "run",
+        transform_ids=(TO_XHTML_ID, "catalog:demo/transform/xhtml-to-pdf@1"),
+        outputs=("result.pdf",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert [mode["state"] for mode in setup["modes"]] == ["available", "blocked"]
+    assert setup["routes"][0]["intermediate_formats"] == [UBL_ID, XHTML_ID, PDF_ID]
+    assert setup["routes"][0]["steps"][1]["transform_id"] == (
+        "catalog:demo/transform/xhtml-to-pdf@1"
+    )
+    assert list(out_dir.iterdir()) == []
+
+
+def test_direct_route_clean_extension_gate_and_trusted_run(tmp_path, monkeypatch):
+    from pyxsd.mcp import pipeline_worker
+
+    scene = make_scene(tmp_path)
+    out_dir = scoped(tmp_path)
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    route_id = routes["available"][0]["id"]
+    operation = make_operation(
+        scene,
+        config,
+        "run",
+        route_id=route_id,
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    monkeypatch.setattr(pipeline_worker, "_candidate_has_extensions", lambda *args: True)
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    assert fault.details["requires_trusted"] is True
+    setup = fault.details["setup"]
+    assert setup["formula"] == route_id
+    assert setup["routes"][0]["id"] == route_id
+    assert setup["routes"][0]["state"] == "blocked"
+    assert setup["routes"][0]["steps"] == [
+        {"transform_id": TO_XHTML_ID, "transport": "in-process", "requirement_ids": []}
+    ]
+    assert any(
+        "Extension behavior requires trusted-local execution" in item["command"]
+        for item in setup["routes"][0]["instructions"]
+    )
+    assert list(out_dir.iterdir()) == []
+
+    monkeypatch.setattr(pipeline_worker, "_candidate_has_extensions", lambda *args: False)
+    result = pipeline_worker.execute_pipeline(operation, Limits(), trusted=True)
+    assert result["outputs"][0]["name"] == "result.xml"
+    assert (out_dir / "result.xml").is_file()
+
+
+def test_trusted_worker_rechecks_route_identity_and_requirements(tmp_path):
+    from pyxsd.mcp.pipeline_worker import execute_pipeline
+
+    scene, route_id = _baseline_route_id(tmp_path / "base")
+    out_dir = scoped(tmp_path / "base", "trusted-identity")
+    identity_operation = make_operation(
+        scene,
+        make_config(
+            scene,
+            source_format=UBL_ID,
+            target_format=XHTML_ID,
+            document_base_uri="https://example.test/other/invoice.xml",
+        ),
+        "run",
+        route_id=route_id,
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        execute_pipeline(identity_operation, Limits(), trusted=True)
+    assert raised.value.fault.code == "route-unknown"
+    assert list(out_dir.iterdir()) == []
+
+    old = (
+        b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+        b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
+    )
+    new = (
+        old + b'\nmodes = [{ transport = "in-process", '
+        b'requirements = ["requirement/missing-service@1"] }]'
+    )
+    extra = """
+[requirements.missing-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_MISSING_SERVICE" }
+setup = { summary = "Configure the missing service." }
+"""
+    changed_manifest = manifest(extra=extra).replace(old, new)
+    changed = make_scene(tmp_path / "changed", files={"catalog.toml": changed_manifest})
+    changed_routes = direct(
+        make_operation(
+            changed,
+            make_config(changed, source_format=UBL_ID, target_format=XHTML_ID),
+            "routes",
+        )
+    )["routes"]
+    assert changed_routes["blocked"][0]["id"] == route_id
+    out_dir = scoped(tmp_path / "changed", "trusted-requirements")
+    requirement_operation = make_operation(
+        changed,
+        make_config(changed, source_format=UBL_ID, target_format=XHTML_ID),
+        "run",
+        route_id=route_id,
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        execute_pipeline(requirement_operation, Limits(), trusted=True)
+    assert raised.value.fault.code == "route-blocked"
+    assert raised.value.fault.details["setup"]["formula"] == route_id
+    (setup_route,) = raised.value.fault.details["setup"]["routes"]
+    assert setup_route["id"] == route_id
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"] == TO_XHTML_ID
+    assert setup_route["steps"][0]["transport"] == "in-process"
+    assert setup_route["instructions"]
+    assert list(out_dir.iterdir()) == []
+
+
+def test_real_worker_blocked_route_id_uses_selected_candidate_setup(tmp_path):
+    scene = make_scene(tmp_path)
+    out_dir = scoped(tmp_path, "missing-provider")
+    config = make_config(scene, source_format=UBL_ID, target_format=PDF_ID)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    (blocked,) = routes["blocked"]
+    route_id = blocked["id"]
+    operation = make_operation(
+        scene,
+        config,
+        "run",
+        route_id=route_id,
+        outputs=("result.pdf",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == route_id
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == route_id
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"] == [
+        {"transform_id": TO_PDF_ID, "transport": "in-process", "requirement_ids": []}
+    ]
+    assert setup_route["intermediate_formats"] == [UBL_ID, PDF_ID]
+    assert setup_route["instructions"]
+    assert setup["providers"][0]["provider_id"] == "catalog:demo/provider/main@1"
+    assert setup["providers"][0]["state"] == "missing"
+    assert setup["modes"] == [
+        {
+            "transform_id": TO_PDF_ID,
+            "transport": "in-process",
+            "state": "blocked",
+            "requirement_ids": [],
+        }
+    ]
+    assert list(out_dir.iterdir()) == []
+
+
+def test_real_worker_blocked_route_id_reports_missing_mode_requirement(tmp_path):
+    old = (
+        b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+        b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
+    )
+    new = (
+        old + b'\nmodes = [{ transport = "in-process", '
+        b'requirements = ["requirement/missing-service@1"] }]'
+    )
+    extra = """
+[requirements.missing-service]
+revision = "1"
+layer = "non-python"
+kind = "service"
+requires = { configuration_key = "PYXSD_TEST_MISSING_SERVICE" }
+setup = { summary = "Configure the missing service." }
+"""
+    custom = manifest(extra=extra).replace(old, new)
+    scene = make_scene(tmp_path, files={"catalog.toml": custom})
+    out_dir = scoped(tmp_path, "missing-mode")
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    (blocked,) = routes["blocked"]
+    route_id = blocked["id"]
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=route_id,
+                outputs=("result.xml",),
+                output_directory=str(out_dir),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == route_id
+    (setup_route,) = setup["routes"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"] == TO_XHTML_ID
+    assert setup_route["steps"][0]["transport"] == "in-process"
+    assert setup_route["steps"][0]["requirement_ids"] == [
+        "catalog:demo/requirement/missing-service@1"
+    ]
+    commands = [item["command"] for item in setup_route["instructions"]]
+    assert any("Configure the missing service." in command for command in commands)
+    assert setup["candidates"][0]["state"] == "missing"
+    assert list(out_dir.iterdir()) == []
+
+
+def test_real_worker_clean_rejects_external_chain_modes_with_setup(tmp_path):
+    old = (
+        b'[transforms.to-xhtml]\nrevision = "1"\ninput = "format/ubl@1"\n'
+        b'output = "format/xhtml@1"\nprovider = "catalog:pyxsd/provider/xslt@1"\n'
+        b'capability = "transform.xslt"\nsettings = { stylesheet = "resource/view@1" }'
+    )
+    new = old + b'\nmodes = [{ transport = "cli" }, { transport = "runner" }]'
+    scene = make_scene(tmp_path, files={"catalog.toml": manifest().replace(old, new)})
+    out_dir = scoped(tmp_path, "external-modes")
+    operation = make_operation(
+        scene,
+        make_config(scene, source_format=UBL_ID),
+        "run",
+        transform_ids=(TO_XHTML_ID,),
+        outputs=("result.xml",),
+        output_directory=str(out_dir),
+    )
+    with pytest.raises(ToolError) as raised:
+        direct(operation)
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert {
+        (mode["transform_id"], mode["transport"]): mode["state"] for mode in setup["modes"]
+    } == {
+        (TO_XHTML_ID, "cli"): "blocked",
+        (TO_XHTML_ID, "runner"): "blocked",
+    }
+    (setup_route,) = setup["routes"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"] == TO_XHTML_ID
+    assert setup_route["steps"][0]["transport"] == "cli"
+    commands = [item["command"] for item in setup_route["instructions"]]
+    assert any("cli is unavailable under the resource policy" in command for command in commands)
+    assert any("runner is unavailable under the resource policy" in command for command in commands)
+    assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("document", "hints", "reason"),
+    [
+        (STYLESHEET_PI + VALID, "inspect", "disabled"),
+        (b'<?xml-stylesheet href="#frag" type="text/xsl"?>' + VALID, "document", "fragment-only"),
+    ],
+)
+def test_real_worker_blocked_synthetic_route_reports_route_setup(tmp_path, document, hints, reason):
+    scene = make_scene(tmp_path, document=document)
+    config = make_config(scene, source_format=UBL_ID, target_format=XHTML_ID, hints=hints)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    blocked = [
+        item
+        for item in routes["blocked"]
+        if item["steps"] and item["steps"][0]["transform_id"].endswith("association-0001@1")
+    ]
+    assert blocked
+    route_id = blocked[0]["id"]
+    out_dir = scoped(tmp_path, "synthetic")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=route_id,
+                outputs=("result.xml",),
+                output_directory=str(out_dir),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == route_id
+    assert setup["candidates"] == [] and setup["providers"] == []
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == route_id
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"].endswith("association-0001@1")
+    assert setup_route["steps"][0]["transport"] == "in-process"
+    assert setup_route["intermediate_formats"]
+    assert any(reason in item["command"].lower() for item in setup_route["instructions"])
+    assert setup["modes"][0]["state"] == "blocked"
+    assert list(out_dir.iterdir()) == []
+
+
+def test_worker_setup_failure_never_masks_route_blocked(tmp_path, monkeypatch):
+    from pyxsd.catalog.preflight import FormulaPreflight
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("setup construction failed")
+
+    monkeypatch.setattr(FormulaPreflight, "check_chain", broken)
+    scene = make_scene(tmp_path)
+    config = make_config(scene, source_format=UBL_ID, target_format=PDF_ID)
+    routes = direct(make_operation(scene, config, "routes"))["routes"]
+    (blocked,) = routes["blocked"]
+    out_dir = scoped(tmp_path, "fallback-route")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                config,
+                "run",
+                route_id=blocked["id"],
+                outputs=("result.pdf",),
+                output_directory=str(out_dir),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == blocked["id"]
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == blocked["id"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"][0]["transform_id"] == TO_PDF_ID
+    assert setup_route["instructions"]
+    assert list(out_dir.iterdir()) == []
+
+    chain_out = scoped(tmp_path, "fallback-chain")
+    with pytest.raises(ToolError) as raised:
+        direct(
+            make_operation(
+                scene,
+                make_config(scene, source_format=UBL_ID),
+                "run",
+                transform_ids=(TO_PDF_ID,),
+                outputs=("result.pdf",),
+                output_directory=str(chain_out),
+            )
+        )
+    fault = raised.value.fault
+    assert fault.code == "route-blocked"
+    setup = fault.details["setup"]
+    assert setup["formula"] == f"transform-chain:{TO_PDF_ID}"
+    (setup_route,) = setup["routes"]
+    assert setup_route["id"] == setup["formula"]
+    assert setup_route["state"] == "blocked"
+    assert setup_route["steps"] == []
+    assert setup_route["instructions"]
+    assert list(chain_out.iterdir()) == []

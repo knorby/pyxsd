@@ -14,7 +14,8 @@ identities: relocating or recompiling identical resource content changes
 locations, not IDs.  Name classes use a canonical, alternative-ordered
 presentation. Every pattern component, including an interior shared by a
 legal reference cycle, has a structural identity.
-Route components use the projection planner's route ID directly.
+Route components use the projection planner's route ID directly, and that
+ID is the value accepted by :meth:`~pyxsd.Extensions.for_route`.
 
 """
 
@@ -24,7 +25,7 @@ import json
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pyxsd.locations import IssueLocation
 from pyxsd.relaxng.contracts import pattern_identity, scalar_contract
@@ -53,6 +54,7 @@ from pyxsd.relaxng.simplify import CompiledGrammar
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from pyxsd._extension_selection import ExtensionSelector
     from pyxsd.relaxng.contracts import ScalarContract
     from pyxsd.relaxng.projection import ProjectionPlan, RouteContract
     from pyxsd.relaxng.schema import RelaxNGSchema
@@ -159,7 +161,9 @@ def describe_schema(schema: RelaxNGSchema) -> RelaxNGSchemaDescription:
     An invalid compilation still exposes its grammar, start pattern,
     definitions, patterns, and resource dependencies.  Projection routes are
     omitted without asking an invalid schema for ``schema.projection``; the
-    report and its verdict are never changed.
+    report and its verdict are never changed.  Each route component's ``id`` is
+    the stable route ID accepted by :meth:`~pyxsd.Extensions.for_route`; the
+    inventory is independent of any extension selection.
     """
     return _index(schema).description
 
@@ -644,3 +648,42 @@ def _route_contracts(route: RouteContract) -> tuple[ScalarContract, ...]:
         *(contract for wildcard in route.wildcards for contract in wildcard.scalar_contracts),
     ]
     return tuple(dict.fromkeys(contracts))
+
+
+def _route_mixin_shapes(schema: RelaxNGSchema, route: RouteContract, cls: type) -> list:
+    """Resolve direct mixin members on one stable route's runtime class."""
+    selection = schema._extension_selection
+    if selection is None:
+        return []
+    indices = selection.route_indices(route)
+    if not indices:
+        return []
+    from pyxsd.introspection import _resolved_members
+
+    return _resolved_members(selection.snapshot.registrations, tuple(cls.__mro__), indices)
+
+
+def _conditional_view_groups(
+    schema: RelaxNGSchema,
+) -> list[tuple[ExtensionSelector, list[Any]]]:
+    """Return view-only selector shapes for occurrence and fallback views."""
+    selection = schema._extension_selection
+    if selection is None:
+        return []
+    entries = selection.snapshot.registrations
+    if not any(
+        entry.selector.receiver == "view"
+        or (entry.selector.kind == "for_element" and entry.selector.arguments[1] == "view")
+        for entry in entries
+    ):
+        return []
+    from pyxsd.introspection import _view_member_groups
+
+    groups = _view_member_groups(
+        entries,
+        lambda selector: (
+            selector.receiver == "view"
+            or (selector.kind == "for_element" and selector.arguments[1] == "view")
+        ),
+    )
+    return [(entries[indices[0]].selector, shapes) for indices, shapes in groups if shapes]

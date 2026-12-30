@@ -124,6 +124,10 @@ compilation and XPath evaluation, while validated source and result trees can
 feed Python bindings directly. This combines a capability often associated
 with Saxon with pyxsd's runtime-generated Python classes. Use `pyxsd.xslt`, the
 `pyxsd xslt` command, or `pyxsd_preview_transform` with `kind: xslt` in MCP.
+Trusted vocabulary libraries can likewise publish operations and additive
+validation rules once and reuse them in Python, pipelines, the CLI, and MCP —
+with separate grammar and rule verdicts and retained rule findings that stay
+explainable after inputs are released (see {doc}`extensions` and {doc}`mcp`).
 
 ## Choose for your workflow
 

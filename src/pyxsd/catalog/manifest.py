@@ -15,15 +15,19 @@ from pyxsd.catalog.errors import (
     CatalogDefinitionError,
     CatalogIdentityError,
 )
+from pyxsd.catalog.extensions import (
+    BINDINGS_NAMESPACE,
+    ManifestBindings,
+    parse_bindings_namespace,
+)
 from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef, _token
 from pyxsd.catalog.records import (
+    _BINDING_FIELDS,
     ActionInput,
     ActionSpec,
     CatalogRecord,
     FormatRecord,
     FormulaRecord,
-    ImplementationMode,
-    ImplementationRecord,
     ManifestProvenance,
     NativeValue,
     PackageLocator,
@@ -31,9 +35,14 @@ from pyxsd.catalog.records import (
     ProviderRecord,
     RequirementRecord,
     ResourceRecord,
+    SchemaAcquisition,
+    SchemaBinding,
     SchemaRecord,
+    SchemaResolver,
+    TransformMode,
     TransformRecord,
     _freeze_extensions,
+    _manifest_id,
     _nonblank_text,
     _ref,
 )
@@ -53,7 +62,6 @@ _RecordType: TypeAlias = type[
     | TransformRecord
     | ProviderRecord
     | FormulaRecord
-    | ImplementationRecord
     | RequirementRecord
 ]
 _RECORDS: dict[str, _RecordType] = {
@@ -64,37 +72,21 @@ _RECORDS: dict[str, _RecordType] = {
     CatalogKind.TRANSFORM.plural: TransformRecord,
     CatalogKind.PROVIDER.plural: ProviderRecord,
     CatalogKind.FORMULA.plural: FormulaRecord,
-    CatalogKind.IMPLEMENTATION.plural: ImplementationRecord,
     CatalogKind.REQUIREMENT.plural: RequirementRecord,
 }
 _ENVELOPE_KEYS = (
     "catalog_version",
+    "manifest_id",
     "namespace",
     "manifest_revision",
     "aliases",
     "required_extensions",
     "extensions",
 )
-_V1_TABLES = (
-    CatalogKind.RESOURCE.plural,
-    CatalogKind.SCHEMA.plural,
-    CatalogKind.FORMAT.plural,
-    CatalogKind.PROFILE.plural,
-    CatalogKind.TRANSFORM.plural,
-    CatalogKind.PROVIDER.plural,
+_ROOT_KEYS = (
+    *_ENVELOPE_KEYS,
+    *(kind.plural for kind in CatalogKind),
 )
-# Version 1 stays strict: its root keys are exactly the original set, and the
-# formula, implementation, and requirement tables need version 2.
-_ROOT_KEYS_BY_VERSION: Mapping[int, tuple[str, ...]] = {
-    1: (*_ENVELOPE_KEYS, *_V1_TABLES),
-    2: (
-        *_ENVELOPE_KEYS,
-        *_V1_TABLES,
-        CatalogKind.FORMULA.plural,
-        CatalogKind.IMPLEMENTATION.plural,
-        CatalogKind.REQUIREMENT.plural,
-    ),
-}
 _RECORD_CONTEXT = frozenset(("namespace", "name", "revision", "provenance", "extension_data"))
 _REMEDIATION_ARRAYS = ("capabilities", "configuration_keys", "documentation_links", "alternatives")
 _REMEDIATION_KEYS = ("summary", "adapter_id", *_REMEDIATION_ARRAYS)
@@ -107,10 +99,15 @@ class Manifest:
 
     Obtain a manifest through :meth:`ManifestReader.read`; direct construction
     raises :exc:`TypeError`. Records retain document order and share this
-    snapshot's provenance and extension mapping. Alias targets are parsed
-    but have not been resolved.
+    snapshot's provenance and extension mapping. ``manifest_id`` is the
+    logical package-relative identity; physical location evidence lives in
+    :attr:`provenance`. Alias targets are parsed but have not been resolved.
+    ``extension_bindings`` is the parsed ``pyxsd.bindings.v1`` contract when
+    the reader supports it and the manifest carries that namespace, otherwise
+    ``None``.
     """
 
+    manifest_id: str
     namespace: str
     manifest_revision: str
     provenance: ManifestProvenance
@@ -118,12 +115,14 @@ class Manifest:
     required_extensions: tuple[str, ...]
     extension_data: Mapping[str, Mapping[str, NativeValue]]
     records: Mapping[CatalogId, CatalogRecord]
+    extension_bindings: ManifestBindings | None
 
     def __init__(self) -> None:
         raise TypeError("obtain a Manifest through ManifestReader.read()")
 
 
 def _new_manifest(
+    manifest_id: str,
     namespace: str,
     manifest_revision: str,
     provenance: ManifestProvenance,
@@ -131,8 +130,10 @@ def _new_manifest(
     required_extensions: tuple[str, ...],
     extension_data: _Extensions,
     records: Mapping[CatalogId, CatalogRecord],
+    extension_bindings: ManifestBindings | None = None,
 ) -> Manifest:
     manifest = object.__new__(Manifest)
+    object.__setattr__(manifest, "manifest_id", manifest_id)
     object.__setattr__(manifest, "namespace", namespace)
     object.__setattr__(manifest, "manifest_revision", manifest_revision)
     object.__setattr__(manifest, "provenance", provenance)
@@ -140,6 +141,7 @@ def _new_manifest(
     object.__setattr__(manifest, "required_extensions", required_extensions)
     object.__setattr__(manifest, "extension_data", extension_data)
     object.__setattr__(manifest, "records", records)
+    object.__setattr__(manifest, "extension_bindings", extension_bindings)
     return manifest
 
 
@@ -152,7 +154,7 @@ class ManifestReader:
         *,
         source_id: str,
         base_directory: str | None = None,
-        supported_extensions: Collection[str] = (),
+        supported_extensions: Collection[str] | None = None,
         limits: TomlLimits | None = None,
         package: PackageLocator | None = None,
         distribution: str | None = None,
@@ -160,23 +162,30 @@ class ManifestReader:
         entry_point: str | None = None,
         manifest_path: str | None = None,
     ) -> Manifest:
-        """Decode *source* and validate the versioned catalog contract.
+        """Decode *source* and validate the version-1 catalog contract.
 
-        Version 1 accepts the resource, schema, format, profile, transform,
-        and provider tables and rejects every other root key. Version 2 keeps
-        those tables and adds formulas, implementations, and requirements;
-        it is rejected by readers that support version 1 only. Either way the
-        records of one table are read in document order.
+        Only ``catalog_version = 1`` is accepted; every other version raises
+        :exc:`CatalogCompatibilityError`. The required root ``manifest_id`` is
+        a clean package-relative POSIX logical identity. The reader accepts
+        the catalog record tables listed in its unknown-key diagnostics and
+        rejects every other root key. Records of one table are read in
+        document order.
 
         ``source_id`` names the input in TOML diagnostics. Records share the
         SHA-256 of the exact input bytes and the optional location and
         installation evidence: ``base_directory`` for a local file, or the
-        :class:`PackageLocator` ``package`` with its ``manifest_path``. At most
-        one of ``base_directory`` and ``package`` may be given. ``distribution``,
-        ``distribution_version``, and ``entry_point`` are informational.
+        :class:`PackageLocator` ``package`` with its physical
+        ``manifest_path``. At most one of ``base_directory`` and ``package``
+        may be given; ``manifest_path`` remains location evidence rather than
+        the logical ``manifest_id``. ``distribution``, ``distribution_version``,
+        and ``entry_point`` are informational.
         Required extensions must occur as whole names in the collection
         ``supported_extensions``; optional extension data is preserved
-        regardless of support.
+        regardless of support. ``supported_extensions=None`` (the default)
+        supports ``pyxsd.bindings.v1``, parsing and validating its namespace
+        contract once per manifest; pass an explicit collection such as
+        ``()`` to simulate a reader unaware of that namespace, which rejects
+        manifests requiring it and ignores it when optional.
 
         Default budgets are 4,194,304 source bytes, 64 levels and 100,000
         values. Non-``None`` fields in ``limits`` override those defaults
@@ -235,7 +244,7 @@ def _read_manifest_bytes(
     *,
     source_id: str,
     base_directory: str | None = None,
-    supported_extensions: Collection[str] = (),
+    supported_extensions: Collection[str] | None = None,
     budgets: _Budgets,
     package: PackageLocator | None = None,
     distribution: str | None = None,
@@ -254,24 +263,29 @@ def _read_manifest_bytes(
         digest = sha256(stream.getbuffer()).hexdigest()
 
     version = _required(root, "catalog_version", "")
-    if type(version) is not int or version not in _ROOT_KEYS_BY_VERSION:
+    if type(version) is not int or version != 1:
         raise CatalogCompatibilityError(
-            f"found catalog_version {version!r}; supported versions are 1 and 2 at /catalog_version"
+            f"found catalog_version {version!r}; supported version is 1 at /catalog_version"
         )
-    _reject_unknown(root, _ROOT_KEYS_BY_VERSION[version], "")
+    _reject_unknown(root, _ROOT_KEYS, "")
     namespace_value = _required(root, "namespace", "")
     revision_value = _required(root, "manifest_revision", "")
     namespace = _identity_token(namespace_value, "namespace", "/namespace")
     revision = _identity_token(revision_value, "manifest_revision", "/manifest_revision")
-    required_extensions = _required_extensions(
-        root.get("required_extensions", []), _supported_names(supported_extensions)
+    manifest_id_value = _text(
+        _required(root, "manifest_id", ""), "manifest_id", _pointer("", "manifest_id")
     )
+    with _at("/manifest_id"):
+        manifest_id = _manifest_id(manifest_id_value)
+    supported_names = _supported_names(supported_extensions)
+    required_extensions = _required_extensions(root.get("required_extensions", []), supported_names)
     extension_data = _extensions(root.get("extensions", {}))
-    aliases = _aliases(root.get("aliases", {}), namespace, legacy=version == 1)
+    aliases = _aliases(root.get("aliases", {}), namespace)
     provenance = ManifestProvenance(
         source_id,
         sha256=digest,
         manifest_revision=revision,
+        manifest_id=manifest_id,
         base_directory=base_directory,
         package=package,
         distribution=distribution,
@@ -279,9 +293,23 @@ def _read_manifest_bytes(
         entry_point=entry_point,
         manifest_path=manifest_path,
     )
+    raw_extensions = _table(root.get("extensions", {}), "/extensions")
+    extension_bindings: ManifestBindings | None = None
+    if BINDINGS_NAMESPACE in raw_extensions and BINDINGS_NAMESPACE in supported_names:
+        extension_bindings = parse_bindings_namespace(
+            raw_extensions[BINDINGS_NAMESPACE], namespace=namespace, provenance=provenance
+        )
     records = _records(root, namespace, provenance, extension_data)
     return _new_manifest(
-        namespace, revision, provenance, aliases, required_extensions, extension_data, records
+        manifest_id,
+        namespace,
+        revision,
+        provenance,
+        aliases,
+        required_extensions,
+        extension_data,
+        records,
+        extension_bindings,
     )
 
 
@@ -290,7 +318,7 @@ def _read_manifest_stream(
     *,
     source_id: str,
     base_directory: str | None = None,
-    supported_extensions: Collection[str] = (),
+    supported_extensions: Collection[str] | None = None,
     limits: TomlLimits | None = None,
     package: PackageLocator | None = None,
     distribution: str | None = None,
@@ -361,10 +389,11 @@ def _required(table: _Table, key: str, pointer: str) -> NativeTomlValue:
 
 def _reject_unknown(table: _Table, keys: Iterable[str], pointer: str) -> None:
     expected = tuple(keys)
+    label = "unknown root key" if not pointer else "unknown key"
     for key in table:
         if key not in expected:
             raise CatalogDefinitionError(
-                f"unknown key {key!r}; expected keys: {', '.join(expected)}",
+                f"{label} {key!r}; expected keys: {', '.join(expected)}",
                 pointer=_pointer(pointer, key),
             )
 
@@ -392,7 +421,9 @@ def _identity_token(value: NativeTomlValue, part: str, pointer: str) -> str:
         return _token(value, part)
 
 
-def _supported_names(supported: Collection[str]) -> set[str]:
+def _supported_names(supported: Collection[str] | None) -> set[str]:
+    if supported is None:
+        return {BINDINGS_NAMESPACE}
     if isinstance(supported, (str, bytes, bytearray)):
         raise TypeError("supported_extensions must be a collection of strings")
     supported_names = set()
@@ -427,14 +458,14 @@ def _extensions(value: NativeTomlValue) -> _Extensions:
     return _freeze_extensions(extensions)
 
 
-def _aliases(value: NativeTomlValue, namespace: str, *, legacy: bool) -> Mapping[str, CatalogRef]:
+def _aliases(value: NativeTomlValue, namespace: str) -> Mapping[str, CatalogRef]:
     aliases = {}
     for key, target in _table(value, "/aliases").items():
         pointer = _pointer("/aliases", key)
         target_text = _text(target, "alias target", pointer)
         try:
-            alias = CatalogRef._parse(key, default_namespace=namespace, legacy=legacy)
-            ref = CatalogRef._parse(target_text, default_namespace=namespace, legacy=legacy)
+            alias = CatalogRef.parse(key, default_namespace=namespace)
+            ref = CatalogRef.parse(target_text, default_namespace=namespace)
         except CatalogIdentityError as error:
             raise CatalogDefinitionError(
                 f"invalid alias {key!r}: {error}", pointer=pointer
@@ -515,16 +546,121 @@ def _record(
         values["actions"] = _actions(table["actions"], _pointer(pointer, "actions"))
     if record_type is ProviderRecord and "remediation" in table:
         values["remediation"] = _remediation(table["remediation"], _pointer(pointer, "remediation"))
-    if record_type is ImplementationRecord and "modes" in table:
+    if record_type is TransformRecord and "modes" in table:
         values["modes"] = _modes(table["modes"], _pointer(pointer, "modes"), namespace)
+    if record_type is SchemaRecord:
+        if "binding" in table:
+            values["binding"] = _schema_binding(table["binding"], _pointer(pointer, "binding"))
+        if "acquisition" in table:
+            values["acquisition"] = _schema_acquisition(
+                table["acquisition"], _pointer(pointer, "acquisition")
+            )
+        if "resolver" in table:
+            values["resolver"] = _schema_resolver(table["resolver"], _pointer(pointer, "resolver"))
     # Dynamic keys and required arguments were checked against the selected
-    # dataclass; its constructor still validates every supplied value.
+    # dataclass; its constructor validates and freezes arrays such as
+    # guarantees and preserves just as it does for direct Python callers.
     construct: Callable[..., CatalogRecord] = record_type
     with _at(pointer):
         return construct(namespace, name, revision, provenance=provenance, **values)
 
 
-def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[ImplementationMode, ...]:
+def _schema_binding(value: NativeTomlValue, pointer: str) -> SchemaBinding:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("preset", *_BINDING_FIELDS), pointer)
+    preset = (
+        _text(table["preset"], "preset", _pointer(pointer, "preset"))
+        if "preset" in table
+        else "namespaced"
+    )
+    overrides: dict[str, str] = {}
+    for key, item in table.items():
+        if key == "preset":
+            continue
+        field_pointer = _pointer(pointer, key)
+        text = _text(item, key, field_pointer)
+        allowed = _BINDING_FIELDS[key]
+        if text not in allowed:
+            raise CatalogDefinitionError(
+                f"binding override {key} must be one of {', '.join(allowed)}",
+                pointer=field_pointer,
+                path=(key,),
+            )
+        overrides[key] = text
+    try:
+        return SchemaBinding(
+            cast(
+                Literal["strict", "lax", "namespaced", "lax-namespaced"],
+                preset,
+            ),
+            overrides,
+        )
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
+
+
+def _schema_acquisition(value: NativeTomlValue, pointer: str) -> SchemaAcquisition:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("origins", "max_response_bytes"), pointer)
+    origins: list[str] = []
+    if "origins" in table:
+        origins_pointer = _pointer(pointer, "origins")
+        for index, item in enumerate(_array(table["origins"], origins_pointer)):
+            origins.append(_text(item, f"origins[{index}]", _pointer(origins_pointer, index)))
+    max_response: int | None = None
+    if "max_response_bytes" in table:
+        max_pointer = _pointer(pointer, "max_response_bytes")
+        raw_max = table["max_response_bytes"]
+        if type(raw_max) is not int:
+            raise CatalogDefinitionError(
+                "max_response_bytes must be a positive integer",
+                pointer=max_pointer,
+                path=("max_response_bytes",),
+            )
+        max_response = raw_max
+    try:
+        return SchemaAcquisition(tuple(origins), max_response)
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
+
+
+def _schema_resolver(value: NativeTomlValue, pointer: str) -> SchemaResolver:
+    table = _table(value, pointer)
+    _reject_unknown(table, ("kind", "resource", "base_uri"), pointer)
+    kind = _text(
+        _required(table, "kind", pointer),
+        "kind",
+        _pointer(pointer, "kind"),
+    )
+    resource = (
+        _text(table["resource"], "resource", _pointer(pointer, "resource"))
+        if "resource" in table
+        else None
+    )
+    base_uri = (
+        _text(table["base_uri"], "base_uri", _pointer(pointer, "base_uri"))
+        if "base_uri" in table
+        else None
+    )
+    try:
+        return SchemaResolver(kind, resource=resource, base_uri=base_uri)
+    except CatalogDefinitionError as error:
+        raise CatalogDefinitionError(
+            error.message,
+            pointer=_pointer(pointer, *error.path),
+            path=error.path,
+        ) from error
+
+
+def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[TransformMode, ...]:
     result = []
     for index, member in enumerate(_array(value, pointer)):
         mode_pointer = _pointer(pointer, index)
@@ -539,7 +675,7 @@ def _modes(value: NativeTomlValue, pointer: str, namespace: str) -> tuple[Implem
         # Mode errors carry a path relative to their mode, like action errors.
         with _at(mode_pointer):
             result.append(
-                ImplementationMode(
+                TransformMode(
                     cast(Literal["in-process", "cli", "runner", "http"], transport),
                     _mode_requirements(requirements, namespace),
                 )

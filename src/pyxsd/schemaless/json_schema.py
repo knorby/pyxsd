@@ -7,11 +7,13 @@ from collections.abc import Iterable, Iterator, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from functools import cached_property
 from importlib import import_module
 from os.path import dirname, isabs, relpath
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urldefrag, urljoin
 
+from pyxsd.extension_views import AppliedSchema
 from pyxsd.locations import DataLocation
 from pyxsd.resource_policy import (
     ResourcePolicy,
@@ -147,6 +149,75 @@ def _schema_objects(
             yield from _schema_objects(child, (*path, index))
 
 
+def _schema_children(schema: dict[str, Any]) -> Iterator[tuple[str, Schema]]:
+    """Yield Draft 2020-12 subschema addresses, excluding instance annotations."""
+    for key in (
+        "additionalProperties",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    ):
+        if key in schema:
+            yield f"/{key}", schema[key]
+    for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
+        for index, child in enumerate(schema.get(key, ())):
+            yield f"/{key}/{index}", child
+    for key in ("$defs", "definitions", "dependentSchemas", "patternProperties", "properties"):
+        for name, child in schema.get(key, {}).items():
+            yield f"/{key}/{escape_pointer_segment(name)}", child
+
+
+class _SchemaAddresses:
+    """Structural schema addresses in the resources authorized for one evaluation."""
+
+    def __init__(self, schemas: _Schemas) -> None:
+        self._locations: dict[tuple[int, str], AppliedSchema] = {}
+        self._resources: dict[str, list[tuple[int, str]]] = {}
+        self._anchors: dict[tuple[str, str], set[AppliedSchema]] = {}
+        self._specification = schemas.specification
+        inputs = ((uri, schema) for uri, roots in schemas.roots.items() for schema in roots)
+        for index, (uri, schema) in enumerate(inputs):
+            self._record(schema, index, "", uri, "")
+
+    def _record(
+        self, schema: Schema, root: int, pointer: str, uri: str, local_pointer: str
+    ) -> None:
+        resource = self._specification.create_resource(schema)
+        resource_id = resource.id()
+        if pointer and resource_id is not None:
+            uri = urljoin(uri, resource_id)
+            local_pointer = ""
+        if not local_pointer:
+            self._resources.setdefault(uri, []).append((root, pointer))
+        application = AppliedSchema(uri or None, local_pointer)
+        self._locations[root, pointer] = application
+        if isinstance(schema, dict):
+            for anchor in resource.anchors():
+                self._anchors.setdefault((uri, anchor.name), set()).add(application)
+            for path, child in _schema_children(schema):
+                self._record(child, root, pointer + path, uri, local_pointer + path)
+
+    def unique(self, application: AppliedSchema) -> bool:
+        return len(self._resources.get(application.resource or "", ())) == 1
+
+    def lookup(self, uri: str, fragment: str) -> AppliedSchema | None:
+        roots = self._resources.get(uri, ())
+        if len(roots) != 1:
+            return None
+        if fragment and not fragment.startswith("/"):
+            anchors = self._anchors.get((uri, fragment), ())
+            return next(iter(anchors)) if len(anchors) == 1 else None
+        root, prefix = roots[0]
+        return self._locations.get((root, prefix + unquote(fragment)))
+
+
 def _coefficient(value: Decimal) -> tuple[int, int]:
     """Get the coefficient and exponent of a finite native number."""
     _, digits, exponent = value.as_tuple()
@@ -209,6 +280,7 @@ class _Schemas:
             self.vocabularies.add(_FORMAT_ASSERTION)
         self.locations: dict[int, tuple[_Path, str | None]] = {}
         self.checked: dict[int, Schema] = {}
+        self.roots: dict[str, list[bool | dict[str, Any]]] = {}
         default_types = self.draft.TYPE_CHECKER
 
         def integer(checker: Any, value: object) -> bool:
@@ -255,12 +327,27 @@ class _Schemas:
         self.check(schema)
         for contents, path in _schema_objects(cast(NativeJsonValue, schema)):
             self.locations[id(contents)] = (path, parent)
-        return self.specification.create_resource(schema)
+        resource = self.specification.create_resource(schema)
+        canonical = _canonical_resource_uri(parent or "", resource)
+        roots = self.roots.setdefault(canonical, [])
+        data = cast("bool | dict[str, Any]", schema)
+        # Multiple retrieval aliases can identify the same registered root.
+        # Embedded declarations still retain their distinct structural addresses.
+        if not any(_same_schema_value(data, previous) for previous in roots):
+            roots.append(data)
+        return resource
+
+    @cached_property
+    def addresses(self) -> _SchemaAddresses:
+        return _SchemaAddresses(self)
 
     def for_evaluation(self) -> _Schemas:
         result = copy(self)
+        # Rebuild lazily from this evaluation's registered and retrieved roots.
+        result.__dict__.pop("addresses", None)
         result.locations = self.locations.copy()
         result.checked = self.checked.copy()
+        result.roots = {source: roots.copy() for source, roots in self.roots.items()}
         return result
 
 
@@ -330,6 +417,8 @@ class _Resolver:
             )
         return _Resolved(
             contents=target,
+            target_uri=target_uri,
+            fragment=fragment,
             resolver=_Resolver(
                 self.schemas,
                 resolved.resolver._registry,
@@ -354,6 +443,8 @@ class _Resolver:
 @dataclass(frozen=True)
 class _Resolved:
     contents: Schema
+    target_uri: str
+    fragment: str
     resolver: _Resolver
 
 
@@ -394,13 +485,17 @@ class _Resources:
     def register(
         self, registry: SchemaRegistry, uri: str, source: str, resource: SchemaResource
     ) -> SchemaRegistry:
-        canonical = urldefrag(urljoin(source, resource.id() or ""))[0]
+        canonical = _canonical_resource_uri(source, resource)
         discovered = _offline_registry().with_resource(source, resource).crawl()
         for address in {*discovered, uri}.intersection(registry):
             if registry[address] != discovered.get(address, resource):
                 raise JsonSchemaError(f"Conflicting JSON Schema resources at {address!r}")
         self.aliases[uri] = canonical
         return registry.combine(discovered.with_resource(uri, resource))
+
+
+def _canonical_resource_uri(base: str, resource: SchemaResource) -> str:
+    return urldefrag(urljoin(base, resource.id() or ""))[0]
 
 
 def _policy_locator(uri: str, parent: str | None) -> str:
@@ -480,11 +575,14 @@ def _evaluator(schemas: _Schemas) -> Any:
 
 @dataclass(frozen=True, slots=True)
 class SchemaOccurrence:
-    """A schema applied at an instance pointer, with its resource-local pointer."""
+    """A schema applied at an instance pointer, with its diagnostic schema path."""
 
     schema: Schema
     instance_pointer: str
     schema_pointer: str
+    _application: AppliedSchema | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     _schema_source: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     _is_direct: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
@@ -495,30 +593,45 @@ class _Application:
 
     validator: Any
     path: _Path
+    application: AppliedSchema | None
     is_direct: bool = False
 
     def child(self, schema: Schema, *path: str | int) -> _Application:
         resolver = self.validator._resolver
-        resolver = resolver.in_subresource(resolver.schemas.specification.create_resource(schema))
+        resource = resolver.schemas.specification.create_resource(schema)
+        resolver = resolver.in_subresource(resource)
+        application = self.application
+        if application is not None:
+            local = "" if resource.id() is not None else application.schema_pointer + _pointer(path)
+            application = AppliedSchema(resolver.uri or None, local)
         return _Application(
-            self.validator.evolve(schema=schema, _resolver=resolver), (*self.path, *path)
+            self.validator.evolve(schema=schema, _resolver=resolver),
+            (*self.path, *path),
+            application,
         )
 
-    def in_place(self, value: NativeJsonValue) -> Iterator[_Application]:
-        """Find same-instance applications; never treat tests or negations as hints."""
+    def in_place(self, value: NativeJsonValue) -> Iterator[_Application | None]:
+        """Find same-instance applications; yield ``None`` for untracked references."""
         schema = self.validator.schema
         if isinstance(schema, bool):
             return
         current = self.validator._resolver
+        if "$dynamicRef" in schema and not current.schemas.openapi_dialects:
+            yield None
         for keyword in ("$ref", "$dynamicRef") if current.schemas.openapi_dialects else ("$ref",):
             if keyword not in schema:
                 continue
             ref = schema[keyword]
             resolved = current.lookup(ref)
             target, resolver = resolved.contents, resolved.resolver
+            application = current.schemas.addresses.lookup(resolved.target_uri, resolved.fragment)
+            if application is not None and (application.resource or "") != resolver.uri:
+                application = None
             if isinstance(target, bool):
                 yield _Application(
-                    self.validator.evolve(schema=target, _resolver=resolver), resolver.boolean_path
+                    self.validator.evolve(schema=target, _resolver=resolver),
+                    resolver.boolean_path,
+                    application,
                 )
             elif (
                 current.schemas.openapi_dialects
@@ -527,7 +640,10 @@ class _Application:
                 yield _Application(
                     self.validator.evolve(schema=target, _resolver=resolver),
                     resolver.schemas.locations[id(target)][0],
+                    application if keyword == "$ref" else None,
                 )
+            else:
+                yield None
         for index, branch in enumerate(schema.get("allOf", ())):
             yield self.child(branch, "allOf", index)
         for keyword in ("anyOf", "oneOf"):
@@ -560,7 +676,7 @@ class _Application:
                     break
         return successful
 
-    def at_member(self, value: NativeJsonValue, token: str) -> Iterator[_Application]:
+    def at_member(self, value: NativeJsonValue, token: str) -> Iterator[_Application | None]:
         """Follow only rules known to apply to this particular child address."""
         schema = self.validator.schema
         if isinstance(schema, bool):
@@ -574,14 +690,22 @@ class _Application:
                 if re.search(pattern, token):
                     matched = True
                     yield self.child(member, "patternProperties", pattern)
-            if not matched and "additionalProperties" in schema:
+            if "additionalProperties" in schema:
                 # Require agreement with the evaluator (which can combine
                 # patterns differently when they contain backreferences).
                 find_additional_properties = import_module(
                     "jsonschema._utils"
                 ).find_additional_properties
                 if next(find_additional_properties((token,), schema), None) == token:
-                    yield self.child(schema["additionalProperties"], "additionalProperties")
+                    # Keep ambiguous pattern coverage out of scalar guidance.
+                    yield (
+                        None
+                        if matched
+                        else self.child(schema["additionalProperties"], "additionalProperties")
+                    )
+                    matched = True
+            if not matched and "unevaluatedProperties" in schema:
+                yield None
         else:  # A validated child pointer can only descend into an object or array.
             index = int(token)
             prefix = schema.get("prefixItems", ())
@@ -589,12 +713,16 @@ class _Application:
                 yield self.child(prefix[index], "prefixItems", index)
             elif "items" in schema:
                 yield self.child(schema["items"], "items")
+            elif "unevaluatedItems" in schema:
+                yield None
+            if "contains" in schema:
+                yield None
             if self.validator._resolver.schemas.openapi_dialects and "contains" in schema:
                 # contains tests members via evolve, without entering a new scope.
                 matching = self.validator.evolve(schema=schema["contains"])
                 if matching.is_valid(cast(list[NativeJsonValue], value)[index]):
-                    yield _Application(matching, (*self.path, "contains"))
-        # unevaluatedProperties/Items need cross-applicator annotations.
+                    yield _Application(matching, (*self.path, "contains"), None)
+        # Uncovered unevaluated members need cross-applicator annotations.
 
     def evaluated_members(self, value: NativeJsonValue, keyword: str) -> frozenset[str | int]:
         """Ask the evaluator what was covered before this unevaluated keyword."""
@@ -617,10 +745,11 @@ class _AppliedSchema:
 
     def __init__(self, guidance: SchemaGuidance, validator: Any, value: NativeJsonValue) -> None:
         self.guidance = guidance
-        self._root = _Application(validator, ())
+        self._root = _Application(validator, (), AppliedSchema(validator._resolver.uri or None, ""))
         self._value = value
         self._at: dict[str, tuple[_Application, ...]] = {}
         self._incomplete: dict[str, str] = {}
+        self._application_gaps: set[str] = set()
         self._unevaluated: dict[str, list[tuple[str, SchemaOccurrence]]] = {}
         self._evaluated_members: dict[tuple[str, int], frozenset[str | int]] = {}
 
@@ -634,6 +763,7 @@ class _AppliedSchema:
             schema,
             pointer,
             _pointer(item.path),
+            _application=item.application,
             _schema_source=item.validator._resolver.schemas.locations.get(id(schema), ((), None))[
                 1
             ],
@@ -646,6 +776,9 @@ class _AppliedSchema:
         """Distinguish uninspectable alternatives from an empty annotation set."""
         return self._incomplete.get(pointer), tuple(self._unevaluated.get(pointer, ()))
 
+    def has_application_gaps(self, pointer: str) -> bool:
+        return pointer in self._incomplete or pointer in self._application_gaps
+
     def _applications(self, pointer: str) -> tuple[_Application, ...]:
         if pointer not in self._at:
             path: _Path = ()
@@ -655,7 +788,7 @@ class _AppliedSchema:
                 for item in self._initial(pointer):
                     path = item.path
                     direct = replace(item, is_direct=True)
-                    candidates.extend(self._expand(direct, selected, set()))
+                    candidates.extend(self._expand(direct, selected, pointer, set()))
                 applications = tuple(candidates)
             except (JsonSchemaError, RecursionError, _GuidanceCycle, re.error, OverflowError):
                 # Validation could short-circuit an alternative whose
@@ -673,8 +806,15 @@ class _AppliedSchema:
         parent, _, raw = pointer.rpartition("/")
         token = _pointer_token(raw, pointer)
         value = resolve_pointer(self._value, parent)
-        for item in self._applications(parent):
-            yield from item.at_member(value, token)
+        applications = self._applications(parent)
+        if self.has_application_gaps(parent):
+            self._application_gaps.add(pointer)
+        for item in applications:
+            for child in item.at_member(value, token):
+                if child is None:
+                    self._application_gaps.add(pointer)
+                else:
+                    yield child
             if item.validator._resolver.schemas.openapi_dialects:
                 self._record_unevaluated(item, parent, pointer, token, value)
 
@@ -695,16 +835,26 @@ class _AppliedSchema:
             self._unevaluated.setdefault(pointer, []).append((keyword, entry))
 
     def _expand(
-        self, item: _Application, value: NativeJsonValue, active: set[int]
+        self,
+        item: _Application,
+        value: NativeJsonValue,
+        pointer: str,
+        active: set[tuple[str, _Path]],
     ) -> Iterator[_Application]:
-        identity = id(item.validator.schema)
+        resolver = item.validator._resolver
+        identity = (resolver.uri, item.path)
         if identity in active:
             raise _GuidanceCycle
+        if item.application is None or not resolver.schemas.addresses.unique(item.application):
+            self._application_gaps.add(pointer)
         yield item
         active.add(identity)
         try:
             for child in item.in_place(value):
-                yield from self._expand(child, value, active)
+                if child is None:
+                    self._application_gaps.add(pointer)
+                else:
+                    yield from self._expand(child, value, pointer, active)
         finally:
             active.remove(identity)
 

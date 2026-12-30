@@ -537,7 +537,7 @@ def _catalog(tmp_path, content: bytes):
     (tmp_path / "root.xsd").write_bytes(content)
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "nvdl/test_pipeline/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         '[resources.root]\nrevision = "1"\npath = "root.xsd"\n'
         f'sha256 = "{sha256(content).hexdigest()}"\nmedia_type = "text/xml"\n',
         encoding="utf-8",

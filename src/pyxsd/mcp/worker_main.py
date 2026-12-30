@@ -918,6 +918,12 @@ def _page(total: int, offset: int, returned: int) -> dict[str, JsonValue]:
 def _report(document: Document, operation: ParseOperation) -> dict[str, JsonValue]:
     data = cast(dict[str, JsonValue], document.report.to_dict())
     issues = cast(list[JsonValue], data["issues"])
+    if operation.full_report:
+        return {
+            "report": data,
+            "page": _page(len(issues), 0, len(issues)),
+            "root_present": document.root is not None,
+        }
     end = None if operation.issue_limit is None else operation.issue_offset + operation.issue_limit
     page_issues = issues[operation.issue_offset : end]
     data["issues"] = page_issues
@@ -1551,14 +1557,64 @@ def _node_summary(
     return result
 
 
+def _query_location(
+    operation: QueryOperation, document: Document, cache: SchemaCache
+) -> dict[str, JsonValue]:
+    """Locate one exact occurrence address without XPath string construction."""
+    from pyxsd.locations import IssueLocation, PathStep
+
+    location = operation.location
+    assert location is not None
+    root_loc = _node_location(document, document.root) if document.root is not None else None
+    source = location.source if location.source is not None else getattr(root_loc, "source", None)
+    steps = tuple(PathStep(step.name, step.index) for step in location.path) or tuple(
+        getattr(root_loc, "path", ())
+    )
+    target = IssueLocation(source=source, path=steps, attribute=location.attribute)
+    lookup = document.locate(target)
+    index = _source_index(operation, cache) if operation.result == "subtree" else None
+    if location.attribute is None:
+        if lookup.status == "bound":
+            items = [_node_summary(document, lookup.bound, index)]
+            status = "bound"
+        else:
+            items = []
+            status = lookup.status
+    elif lookup.status == "attribute":
+        items = [
+            {
+                "name": next((step.name for step in reversed(steps)), None),
+                "location": encode_value(target),
+                "attribute": {
+                    "name": location.attribute,
+                    "value": encode_value(lookup.bound),
+                },
+            }
+        ]
+        status = "attribute"
+    else:
+        items = []
+        status = "missing"
+    end = None if operation.limit is None else operation.offset + operation.limit
+    page_items = items[operation.offset : end]
+    return {
+        "results": cast(JsonValue, page_items),
+        "page": _page(len(items), operation.offset, len(page_items)),
+        "location_status": status,
+    }
+
+
 def _query(
     operation: QueryOperation, cache: SchemaCache, processor_version: str
 ) -> dict[str, JsonValue]:
-    if _EXTERNAL_XPATH.search(operation.xpath):
+    if operation.xpath is not None and _EXTERNAL_XPATH.search(operation.xpath):
         raise ToolError("invalid_query", "External-resource XPath functions are disabled")
     document = _parse(operation, cache, processor_version)
     if document.root is None:
         raise ToolError("unbindable", "The document has no usable bound root")
+    if operation.location is not None:
+        return _query_location(operation, document, cache)
+    assert operation.xpath is not None
     try:
         value = document.xpath(operation.xpath, namespaces=operation.namespaces)
     except (ElementPathError, ValueError, TypeError) as exc:

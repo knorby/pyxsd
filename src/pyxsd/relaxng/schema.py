@@ -14,7 +14,7 @@ import hashlib
 import os
 import threading
 import weakref
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
@@ -30,11 +30,15 @@ from pyxsd.dtd_declarations import (
     declaration_context,
 )
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import _OFF, ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation
+from pyxsd.extensions import ExtensionRegistration, Extensions, ExtensionSnapshot
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.namespaces import NamespaceContext, parse_with_namespaces
 from pyxsd.relaxng.annotations import AnnotationCapture
 from pyxsd.relaxng.binding import (
     ProjectionClassFactory,
+    _RelaxNGSelection,
     bind_projection,
     projection_class_factory,
 )
@@ -373,6 +377,9 @@ class RelaxNGSchema:
     #: The compilation's trusted resource policy (if any), retained so instance
     #: reads use the same authorized source and parser evidence.
     _resource_policy: ResourcePolicy | None = field(default=None, repr=False, compare=False)
+    #: The frozen extension selection supplied at compile time, if any.
+    _extension_selection: _RelaxNGSelection | None = field(default=None, repr=False, compare=False)
+    _extension_policy: ExtensionPolicy = field(default=_OFF, repr=False, compare=False)
 
     @classmethod
     def compile(
@@ -381,6 +388,8 @@ class RelaxNGSchema:
         *,
         syntax: SchemaSyntax = "auto",
         datatype_libraries: Mapping[str, DatatypeLibraryRegistration] | None = None,
+        extensions: Extensions | None = None,
+        extension_policy: _PolicyInput = None,
         resource_policy: ResourcePolicy | None = None,
         xml_policy: XmlParserPolicy | None = None,
         xml_limits: XmlLimits | None = None,
@@ -406,6 +415,17 @@ class RelaxNGSchema:
         - ``datatype_libraries`` maps library URIs to application
           registrations.  It augments the built-in and XSD libraries and may
           replace a nonreserved library; reserved identities cannot change.
+
+        - ``extensions`` is an optional :class:`~pyxsd.Extensions` registry.
+          Its ``rng`` snapshot is frozen before the schema input is read and
+          selects mixins for stable exact-name routes, individual route IDs
+          and optional occurrence views.  Required declarations, unknown route
+          IDs, incompatible mixin layouts and reserved member collisions fail
+          at compile; grammar and projection fingerprints stay semantic.
+
+        - ``extension_policy`` controls published operations and additive
+          validation independently. Explicit registries default to reporting
+          rules on the bound document's ``validation`` result.
 
         - ``resource_policy`` is a trusted application policy whose ``read``
           and ``parse`` own every resource read, including includes and
@@ -450,6 +470,10 @@ class RelaxNGSchema:
             raise TypeError("limits must be a RelaxNGLimits value or None")
         if type(_attribute_start) is not bool:
             raise TypeError("_attribute_start must be a bool")
+        if extensions is not None and not isinstance(extensions, Extensions):
+            raise TypeError("extensions must be an Extensions value or None")
+        policy = _resolve_policy(extension_policy, builder=extensions)
+        selection = None if extensions is None else _RelaxNGSelection(extensions.snapshot("rng"))
         effective_limits = limits if limits is not None else RelaxNGLimits()
         budget = BudgetCounter("compile", effective_limits)
         registry = _datatype_registry(datatype_libraries)
@@ -482,12 +506,19 @@ class RelaxNGSchema:
             limits=effective_limits,
             datatype_fingerprint=_datatype_fingerprint(registry),
             _resource_policy=resource_policy,
+            _extension_selection=selection,
+            _extension_policy=policy,
         )
         if not report.has_errors:
             # Correctness checks always precede the projection budget. Do not
             # traverse malformed/unbound graphs or weaken a valid plan on limit
             # exhaustion. Materialize now, not on the first instance parse.
-            _ = schema.projection
+            plan = schema.projection
+            if selection is not None:
+                # The immutable selection is validated before the factory that
+                # owns it exists; generated classes remain lazy until class_for.
+                selection.validate_plan(plan)
+                projection_class_factory(plan, selection)
         return schema
 
     @cached_property
@@ -508,8 +539,29 @@ class RelaxNGSchema:
         One factory per compiled schema preserves class identity across
         repeated parses, capture settings, and recursive instance depths.
         Separate schemas own separate class objects even for equivalent plans.
+        When compiled with ``extensions``, this factory owns that frozen
+        selection; classes are never shared with another selection.
         """
-        return projection_class_factory(self.projection)
+        return projection_class_factory(self.projection, self._extension_selection)
+
+    @property
+    def extension_snapshot(self) -> ExtensionSnapshot | None:
+        """The frozen RELAX NG extension registrations supplied at compile time."""
+        selection = self._extension_selection
+        return None if selection is None else selection.snapshot
+
+    @property
+    def unmatched_extensions(self) -> tuple[ExtensionRegistration, ...]:
+        """Optional direct extension declarations that matched no stable route.
+
+        Required direct declarations and unknown route IDs fail compilation;
+        occurrence selectors are resolved when an instance document loads.
+        An invalid compilation reports no computed route matches.
+        """
+        selection = self._extension_selection
+        if selection is None or self.report.has_errors:
+            return ()
+        return selection.unmatched
 
     @property
     def dependencies(self) -> tuple[ResourceDependency, ...]:
@@ -842,7 +894,14 @@ class RelaxNGSchema:
         from pyxsd.relaxng.json_values import verify_tag_claims
 
         enforce_tree_limits(tree.root, getattr(self._resource_policy, "tree_limits", None))
-        document = self._parse_guarded_instance(
+
+        def verify(document: RelaxNGDocument) -> None:
+            try:
+                verify_tag_claims(tree.claims, document)
+            except PyXSDError as exc:
+                raise PyXSDError(f"{exc} (format={format!r})") from None
+
+        return self._parse_guarded_instance(
             tree.root,
             xml_policy=None,
             xml_limits=None,
@@ -851,13 +910,8 @@ class RelaxNGSchema:
             capture_xdm=False,
             limits=None,
             contexts=tree.contexts,
+            _after_binding=verify if tree.claims else None,
         )
-        if tree.claims:
-            try:
-                verify_tag_claims(tree.claims, document)
-            except PyXSDError as exc:
-                raise PyXSDError(f"{exc} (format={format!r})") from None
-        return document
 
     def _parse_guarded_instance(
         self,
@@ -873,6 +927,7 @@ class RelaxNGSchema:
         | _CollectDeclarations
         | None = _CollectDeclarations.COLLECT,
         contexts: Mapping[int, DatatypeContext] | None = None,
+        _after_binding: Callable[[RelaxNGDocument], None] | None = None,
     ) -> RelaxNGDocument:
         """Guard both public parsing and private revalidation with saved evidence.
 
@@ -886,7 +941,7 @@ class RelaxNGSchema:
         if not guard.acquire(blocking=False):
             raise RuntimeError(_PARSE_BUSY)
         try:
-            return self._parse_instance(
+            document = self._parse_instance(
                 xml,
                 xml_policy=xml_policy,
                 xml_limits=xml_limits,
@@ -897,6 +952,15 @@ class RelaxNGSchema:
                 declarations=declarations,
                 contexts=contexts,
             )
+            if _after_binding is not None:
+                _after_binding(document)
+            _attach_validation(
+                document,
+                self.extension_snapshot,
+                self._extension_policy,
+                typed=document.binding_evidence is not None and document.interpretations_current,
+            )
+            return document
         finally:
             guard.release()
 

@@ -11,9 +11,9 @@ from tests.conformance.fetch import SCHEMAS, cache_dir, entry_point
 def test_manifest_entries_are_well_formed():
     for _name, entry in SCHEMAS.items():
         assert set(entry) >= {"url", "kind", "entry"}
-        assert entry["kind"] in ("zip", "local", "catalog")
+        assert entry["kind"] in ("zip", "local", "xsd-closure")
         assert entry["entry"].endswith(".xsd")
-        if entry["kind"] == "zip":
+        if entry["kind"] != "local":
             assert entry["url"].startswith("https://")
         else:
             assert entry["url"] is None
@@ -34,18 +34,21 @@ def test_local_entries_resolve_to_existing_files():
         assert entry_point(name).is_file(), name
 
 
-def test_musicxml_catalog_entry_materializes_when_verified_resource_is_cached():
-    import pytest
-    from examples.musicxml.common import sources
+def test_musicxml_schema_offline_resolves_both_imported_namespaces():
+    from io import BytesIO
 
-    try:
-        sources.resource("musicxml-schema")
-    except FileNotFoundError:
-        pytest.skip(sources.SETUP_HINT)
+    import pytest
+    from benchmarks import musicxml_schema
+
+    from pyxsd import ParseModes, Schema
+
     path = entry_point("musicxml")
-    assert path.is_file()
-    assert path.is_relative_to(cache_dir())
-    assert 'schemaLocation="../schema/xml.xsd"' in path.read_text(encoding="utf-8")
+    if not musicxml_schema.is_ready(path.parent):
+        pytest.skip(musicxml_schema.SETUP_HINT)
+    schema = Schema.compile(path, mode=ParseModes.NAMESPACED)
+    assert not schema.parse(BytesIO(musicxml_schema.INSTANCE)).report.has_errors
+    invalid = musicxml_schema.INSTANCE.replace(b' xlink:href="#example"', b"")
+    assert schema.parse(BytesIO(invalid)).report.has_errors
 
 
 def test_zip_entry_points_live_under_the_cache_dir():
@@ -100,54 +103,53 @@ def test_interrupted_extraction_leaves_no_trusted_cache(tmp_path, monkeypatch):
     assert not target.with_name("bench.tmp").exists()
 
 
-def test_musicxml_catalog_schema_materializes_and_reuses_test_cache(tmp_path, monkeypatch):
-    from contextlib import contextmanager
+def test_musicxml_fetch_verifies_and_localizes_independent_schema_closure(tmp_path, monkeypatch):
+    from hashlib import sha256
 
-    from examples.musicxml.common import sources
+    from benchmarks import musicxml_schema
     from tests.conformance import fetch as fetch_mod
 
-    archive = tmp_path / "archive"
-    (archive / "schema").mkdir(parents=True)
-    (archive / "schema" / "musicxml.xsd").write_text("<xs:schema/>", encoding="utf-8")
     cache = tmp_path / "cache"
     calls = []
-
-    @contextmanager
-    def materialize(name):
-        assert name == "musicxml-schema"
-        calls.append(name)
-        yield archive / "schema" / "musicxml.xsd"
-
-    monkeypatch.setattr(sources, "materialize", materialize)
+    original = {
+        "musicxml.xsd": b'"http://www.musicxml.org/xsd/xml.xsd" "http://www.musicxml.org/xsd/xlink.xsd"',
+        "xml.xsd": b"<xml/>",
+        "xlink.xsd": b"<xlink/>",
+    }
+    digest = {name: sha256(data).hexdigest() for name, data in original.items()}
+    localized = b'"xml.xsd" "xlink.xsd"'
+    monkeypatch.setattr(musicxml_schema, "UPSTREAM_DIGESTS", digest)
+    monkeypatch.setattr(musicxml_schema, "LOCAL_ENTRY_DIGEST", sha256(localized).hexdigest())
     monkeypatch.setattr(fetch_mod, "cache_dir", lambda: cache)
-    first = fetch_mod._catalog_schema("schema/musicxml.xsd")
-    second = fetch_mod._catalog_schema("schema/musicxml.xsd")
-    assert first == second == cache / "musicxml" / "schema" / "musicxml.xsd"
-    assert first.read_text(encoding="utf-8") == "<xs:schema/>"
-    assert calls == ["musicxml-schema"]
 
+    def download(url, destination):
+        name = url.rsplit("/", 1)[-1]
+        calls.append(name)
+        destination.write_bytes(original[name])
 
-def test_fetch_ensures_local_and_catalog_entries_and_rejects_missing(tmp_path, monkeypatch):
-    from contextlib import contextmanager
+    monkeypatch.setattr(fetch_mod, "_download", download)
+    entry = cache / "musicxml" / "schema" / "musicxml.xsd"
+    assert entry_point("musicxml") == entry and not calls
+    assert fetch_mod.fetch("musicxml") == [entry]
+    assert entry.read_bytes() == localized
+    assert fetch_mod.fetch("musicxml") == [entry]
+    assert calls == list(original)
+    (entry.parent / "xml.xsd").unlink()
+    assert fetch_mod.fetch("musicxml") == [entry]
+    assert calls == list(original) * 2
 
     import pytest
-    from examples.musicxml.common import sources
+
+    original["xlink.xsd"] = b"corrupted"
+    with pytest.raises(ValueError, match=r"xlink\.xsd.*SHA-256"):
+        fetch_mod.fetch("musicxml", force=True)
+    assert musicxml_schema.is_ready(entry.parent)
+
+
+def test_fetch_ensures_local_entries_and_rejects_missing(monkeypatch):
+    import pytest
     from tests.conformance import fetch as fetch_mod
 
-    archive = tmp_path / "archive"
-    (archive / "schema").mkdir(parents=True)
-    (archive / "schema" / "musicxml.xsd").write_text("<xs:schema/>", encoding="utf-8")
-
-    @contextmanager
-    def materialize(name):
-        assert name == "musicxml-schema"
-        yield archive / "schema" / "musicxml.xsd"
-
-    monkeypatch.setattr(sources, "materialize", materialize)
-    monkeypatch.setattr(fetch_mod, "cache_dir", lambda: tmp_path / "cache")
-    assert fetch_mod.fetch("musicxml") == [
-        tmp_path / "cache" / "musicxml" / "schema" / "musicxml.xsd"
-    ]
     assert fetch_mod.fetch("ooxml-wml") == [
         fetch_mod.REPO_ROOT / "examples" / "docx" / "schemas" / "wml.xsd"
     ]

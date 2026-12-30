@@ -25,10 +25,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import urljoin, urlsplit
 from urllib.request import url2pathname
 from xml.sax.saxutils import escape
@@ -57,6 +60,7 @@ from pyxsd.xslt import (
 )
 from pyxsd.xslt.compiler.packages import PackageResolver
 from pyxsd.xslt.errors import XsltDynamicError, XsltError
+from pyxsd.xslt.runtime import transformation
 from pyxsd.xslt.runtime.functions import XsltContextBridge
 from pyxsd.xslt.serialization.serializer import Serializer
 
@@ -1248,8 +1252,23 @@ def execute_case(case: TestCase, profile: SuiteProfile) -> ResultSnapshot:
             resolver=resolver,
             resources=resources,
         )
+        # The corpus expects 2026-12-23 to be in the future for this case.
+        clock = (
+            patch.object(
+                transformation,
+                "ExpressionEnvironment",
+                partial(
+                    ExpressionEnvironment,
+                    current_datetime=datetime(2026, 12, 22, 12, tzinfo=UTC),
+                ),
+            )
+            if case.name == "date/date-018"
+            else nullcontext()
+        )
+        with clock:
+            result = compiled.transform(**options)
         return _snapshot(
-            compiled.transform(**options),
+            result,
             output_uri,
             assertion_context_absent=output is not None and output.result_var is not None,
         )

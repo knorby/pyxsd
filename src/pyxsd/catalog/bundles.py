@@ -11,6 +11,7 @@ import re
 import stat
 import sys
 import tarfile
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -19,14 +20,20 @@ from typing import IO, Any, cast
 from urllib.parse import urlsplit
 
 from pyxsd.catalog.errors import CatalogError, CatalogIdentityError, ResourceUnavailable
-from pyxsd.catalog.formulas import ResolvedFormula, formula_closure
-from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
+from pyxsd.catalog.formulas import (
+    ResolvedFormula,
+    _route_transforms,
+    _select_route_transports,
+    formula_closure,
+)
+from pyxsd.catalog.ids import CatalogId, CatalogKind
 from pyxsd.catalog.lock import CatalogLock
 from pyxsd.catalog.policy import CatalogResourcePolicy
-from pyxsd.catalog.records import FormulaRecord, ImplementationRecord, ResourceRecord
+from pyxsd.catalog.records import FormulaRecord, ResourceRecord
 from pyxsd.catalog.registry import Catalog
 from pyxsd.catalog.resources import ResolvedArchive, VerifiedResourceStore, _package_path
 from pyxsd.catalog.settings import FetchMode
+from pyxsd.extension_policy import _PolicyInput
 from pyxsd.pipeline.errors import Remediation
 from pyxsd.resource_policy import ResourceData
 
@@ -361,13 +368,24 @@ def build_bundle(
     destination: Path,
     *,
     catalog: Catalog,
-    implementation: str | CatalogRef | CatalogId | ImplementationRecord | None = None,
+    transforms: Iterable[object] = (),
+    transports: Mapping[Any, str] | None = None,
+    providers: Any = None,
+    policy: CatalogResourcePolicy | None = None,
+    trusted: bool = True,
+    extension_policy: _PolicyInput = None,
 ) -> BundleIndex:
-    """Write the declared content closure of one resolved formula as a verified bundle.
+    """Write the selected content closure of one resolved formula as a verified bundle.
 
-    Without ``implementation`` the bundle carries the formula's full
-    declared closure: every resource its implementations reach. With one,
-    it carries only what that implementation and what it nests reach.
+    The bundle carries the formula's declared closure plus the dependencies
+    and content of the exact ordered ``transforms`` selected for its route;
+    unselected transform alternatives contribute nothing. ``transports``
+    selects one declared mode for each route transform; when omitted, the
+    first locally available declared mode is selected with the shared
+    requirement inspection, provider transport support, policy, store, and
+    trusted-local restriction used by route planning and locking. Unmapped
+    non-step transforms such as profile actions use their declared default
+    mode. ``extension_policy`` selects any additional content requirements.
     The selection is not written to the version 1 index; the matching
     :class:`~pyxsd.catalog.CatalogLock` records it.
 
@@ -381,11 +399,7 @@ def build_bundle(
     bundle is written.
 
     :raises TypeError: An argument has an unsupported type.
-    :raises CatalogIdentityError: ``implementation`` is relative or malformed.
     :raises BundleCodecUnavailable: The Zstandard codec is not installed.
-    :raises KeyError: ``implementation`` names no catalog record.
-    :raises ValueError: ``implementation`` is a copy of a catalog record, is
-        not an implementation record, or does not implement the formula.
     :raises BundleError: A closure resource is neither URL-backed nor
         package-backed, or is not in the verified cache, the formula lacks
         manifest provenance, or the bundle cannot be written.
@@ -403,7 +417,24 @@ def build_bundle(
     if provenance is None:
         raise BundleError(f"formula {formula.formula.id} has no manifest provenance to bundle")
     _load_codec()
-    closure = formula_closure(formula, implementation, catalog=catalog)
+    selected = _route_transforms(catalog, formula.formula, transforms)
+    selected_transports = _select_route_transports(
+        catalog,
+        formula,
+        selected,
+        transports=transports,
+        providers=providers,
+        policy=policy,
+        store=store,
+        trusted=trusted,
+    )
+    closure = formula_closure(
+        formula,
+        catalog=catalog,
+        extension_policy=extension_policy,
+        transforms=selected,
+        transports=selected_transports,
+    )
 
     with TemporaryDirectory(prefix="pyxsd-bundle-") as stage_dir:
         stage = Path(stage_dir)
@@ -770,6 +801,9 @@ def _check_lock(index: BundleIndex, lock: CatalogLock | None) -> None:
     if missing_records:
         raise BundleError(f"lock does not record bundle record {missing_records[0]}")
     resource_ids = {item.resource_id for item in index.resources}
+    omitted = sorted(lock._resources.keys() - resource_ids)
+    if omitted:
+        raise BundleError(f"bundle does not carry locked resource {omitted[0]}")
     for referenced in lock._resource_refs.values():
         if referenced not in resource_ids:
             raise BundleError(

@@ -127,47 +127,6 @@ jobs:
             "$RUNNER_TEMP/pyxsd-release-smoke/bin/pyxsd-mcp" --help
           fi
 
-  private-catalog-pandoc:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.11"
-      - name: Install and verify Pandoc 3.8
-        run: |
-          archive="$RUNNER_TEMP/pandoc-3.8-linux-amd64.tar.gz"
-          curl --fail --silent --show-error --location \
-            https://github.com/jgm/pandoc/releases/download/3.8/pandoc-3.8-linux-amd64.tar.gz \
-            --output "$archive"
-          echo "1a035c1f7d295c353f614461fa4bc13d703c0e865387d44341d1556d703de59a  $archive" | sha256sum --check
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          bin="$RUNNER_TEMP/pandoc-3.8/bin"
-          "$bin/pandoc" --version
-          "$bin/pandoc" --list-input-formats | grep -Fx xml
-          "$bin/pandoc" --list-output-formats | grep -Fx xml
-          echo "$bin" >> "$GITHUB_PATH"
-      - name: Sync the catalog and trusted MCP test dependencies
-        run: uv sync --locked --extra mcp --group dev
-      - name: Run both private implementations with real Pandoc
-        env:
-          PYXSD_REQUIRE_PANDOC: "1"
-        run: >-
-          uv run --locked --extra mcp pytest
-          catalog/tests/test_pandoc_formulas.py::test_real_xhtml_docx_formula
-          catalog/tests/test_pandoc_integration.py -q
-      - name: Run Python, CLI, and trusted MCP from candidate wheels
-        run: |
-          wheels=$(mktemp -d "$RUNNER_TEMP/private-catalog-wheels.XXXXXX")
-          uv build --wheel --out-dir "$wheels/core"
-          uv build catalog --wheel --out-dir "$wheels/catalog"
-          core=("$wheels/core/"*.whl)
-          catalog=("$wheels/catalog/"*.whl)
-          PYXSD_WHEEL="${core[0]}" PYXSD_CATALOG_WHEEL="${catalog[0]}" \
-            uv run --locked --extra mcp pytest catalog/tests/test_core_wheel_private_extension.py -q \
-            --basetemp "$RUNNER_TEMP/private-catalog-proof"
-
   lock:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -175,10 +134,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Check lockfiles
-        run: |
-          uv lock --check
-          (cd catalog && uv lock --check)
+      - name: Check lockfile
+        run: uv lock --check
 
   lint:
     runs-on: ubuntu-latest
@@ -247,10 +204,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ${{ runner.temp }}/pyxsd-pipeline-cache
             examples/gpx/schemas
             examples/docx/schemas
-          key: example-schemas-${{ runner.os }}-${{ hashFiles('examples/*/download_schemas.py', 'examples/musicxml/download_sources.py', 'examples/musicxml/sources.toml', 'catalog/src/pyxsd_catalog/manifests/musicxml.toml', 'catalog/src/pyxsd_catalog/manifests/resources/musicxml/catalog.xml') }}
+          key: example-schemas-${{ runner.os }}-${{ hashFiles('examples/*/download_schemas.py') }}
 
       - name: Sync environment
         run: uv sync --locked --group dev --python ${{ matrix.python-version }}
@@ -258,7 +214,6 @@ jobs:
       - name: Download example schemas
         if: matrix.group == 'examples' && steps.schemas.outputs.cache-hit != 'true'
         run: |
-          uv run --locked python examples/musicxml/download_sources.py --only musicxml-schema
           uv run --locked python examples/gpx/download_schemas.py
           uv run --locked python examples/docx/download_schemas.py
         env:
@@ -270,7 +225,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tests/conformance/.cache
-          key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py') }}
+          key: conformance-schemas-${{ runner.os }}-${{ hashFiles('tests/conformance/fetch.py', 'benchmarks/musicxml_schema.py') }}
 
       - name: Fetch the conformance corpus
         if: matrix.group == 'examples' && steps.conformance.outputs.cache-hit != 'true'
@@ -282,15 +237,6 @@ jobs:
         run: uv run --locked python scripts/test_suite.py --ci-group "${{ matrix.group }}" -- -n 4 --dist loadfile --cov --cov-branch --cov-report= --cov-fail-under=0
         env:
           COVERAGE_FILE: .coverage.${{ matrix.group }}
-          TMPDIR: ${{ runner.temp }}
-
-      - name: Run catalog unit tests
-        if: matrix.group == 'data'
-        run: >-
-          uv run --locked --extra mcp --reinstall-package pyxsd-catalog pytest
-          catalog/tests/test_pandoc_formulas.py catalog/tests/test_private_extension.py
-          --deselect=catalog/tests/test_pandoc_formulas.py::test_real_xhtml_docx_formula -q
-        env:
           TMPDIR: ${{ runner.temp }}
 
       - name: Upload coverage data
@@ -373,7 +319,7 @@ jobs:
           uv build --wheel
           uv venv --python ${{ matrix.python-version }} "$RUNNER_TEMP/pyxsd-batch"
           WHEEL=$(find dist -name '*.whl' -print -quit)
-          uv pip install --python "$RUNNER_TEMP/pyxsd-batch/bin/python" "$WHEEL" 'pytest>=8.4'
+          uv pip install --python "$RUNNER_TEMP/pyxsd-batch/bin/python" "$WHEEL" 'pytest>=8.4' 'pytest-timeout>=2.4'
           "$RUNNER_TEMP/pyxsd-batch/bin/python" -m pytest -q tests/test_batch_parse.py tests/test_batch_example.py
 
   xsts:

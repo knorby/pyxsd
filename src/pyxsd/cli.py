@@ -1,5 +1,6 @@
 """Command-line interface for pyxsd."""
 
+import argparse
 import ast
 import importlib
 import importlib.util
@@ -441,6 +442,16 @@ def _build_document(
     return document
 
 
+def _positive_bytes(value: str) -> int:
+    try:
+        parsed = int(value, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
 def _configure_logging(verbose: bool, quiet: bool) -> None:
     """Set the root logging level according to the CLI flags."""
     if verbose:
@@ -452,10 +463,116 @@ def _configure_logging(verbose: bool, quiet: bool) -> None:
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
 
-def main(argv: list[str] | None = None) -> None:
+def _catalog_cli_requested(options: Any) -> bool:
+    from pyxsd.operations_cli import policy_from_args
+
+    if options.catalogTarget is not None or options.catalog_paths or options.catalog_overrides:
+        return True
+    if (
+        options.cache_root is not None
+        or options.installed_catalogs
+        or options.allow_network
+        or options.offline
+        or options.json
+        or options.base_uri is not None
+        or options.max_source_bytes is not None
+        or options.max_member_bytes is not None
+        or options.max_response_bytes is not None
+        or options.allow_origins
+        or getattr(options, "trust_extensions", None)
+    ):
+        return True
+    try:
+        return policy_from_args(options, default_policy=False) is not None
+    except ValueError:
+        return True
+
+
+def _catalog_stub_text(options: Any, compact: bool) -> str:
+    """Compile a catalog schema target with selected extensions and render a stub."""
+    from pyxsd import operations_cli
+    from pyxsd import pipeline_cli as pc
+    from pyxsd.catalog.records import SchemaRecord
+
+    try:
+        policy = operations_cli.policy_from_args(options, default_policy=True)
+        assert policy is not None
+        ctx = pc._Context(options)
+        record = operations_cli._resolve_target(ctx, options.catalogTarget)
+        if not isinstance(record, SchemaRecord):
+            raise pc._UsageError("--emit-stubs with --target requires a schema record")
+        if record.language not in ("xsd", "rng", "rnc"):
+            raise pc._UsageError(
+                f"schema language {record.language!r} does not generate type stubs"
+            )
+        overrides = []
+        if getattr(options, "mode", "strict") != "strict":
+            overrides.append("--mode")
+        if getattr(options, "namespaces", "strict") != "strict":
+            overrides.append("--namespaces")
+        if getattr(options, "xsdVersion", "1.1") != "1.1":
+            overrides.append("--xsd-version")
+        if overrides:
+            raise pc._UsageError(
+                "--emit-stubs --target uses the declarative schema record's binding and "
+                f"engine settings; remove {', '.join(overrides)}"
+            )
+        catalog = ctx.catalog()
+        binding = operations_cli._binding_for(record)
+        builder, effective = operations_cli._extensions_for(catalog, record, policy, binding)
+        extension_policy = (
+            effective if builder is None else getattr(builder, "extension_policy", None)
+        )
+        built = operations_cli._compile_catalog_schema(
+            catalog,
+            record,
+            builder=builder,
+            extension_policy=extension_policy,
+            resource_policy=operations_cli._schema_host_policy(ctx, catalog, record),
+            allow_network=bool(getattr(options, "allow_network", False)),
+        )
+        return built.stub(compact=compact)
+    except Exception as error:
+        if isinstance(error, pc._CliError) or not isinstance(error, ValueError):
+            raise
+        raise pc._UsageError(str(error)) from error
+
+
+def _run_catalog_validation(options: Any) -> int:
+    """Execute legacy ``pyxsd -i ... --target ...`` through the catalog route."""
+    from pyxsd import operations_cli
+    from pyxsd import pipeline_cli as pc
+
+    if options.catalogTarget is None:
+        raise pc._UsageError(
+            "--target REF is required when catalog or extension-policy options are used"
+        )
+    if options.inputXsdFile is not None:
+        raise pc._UsageError("-s/--schema cannot be combined with --target")
+    if options.transformCall or options.transformFile:
+        raise pc._UsageError("catalog-aware validation cannot be combined with transforms")
+    if options.outputParsed or options.parsedOutputFile is not None:
+        raise pc._UsageError("catalog-aware validation cannot write parsed XML output")
+    if options.inputXmlFile == "stdin":
+        raise pc._UsageError("catalog-aware validation requires -i/--inputXml PATH")
+    options.input = options.inputXmlFile
+    options.target = options.catalogTarget
+    ctx = pc._Context(options)
+    try:
+        return int(operations_cli._cmd_validate(ctx, options))
+    except Exception as error:
+        return pc._render_error(error, json_mode=bool(options.json))
+
+
+def main(argv: list[str] | None = None) -> int | None:
     """Run pyxsd from the command line."""
     from argparse import ArgumentParser
 
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if arguments[:1] in (["operations"], ["validate"], ["catalog"], ["providers"], ["pipeline"]):
+        from pyxsd.pipeline_cli import main as command_main
+
+        raise SystemExit(command_main(arguments))
     parser = ArgumentParser(
         prog="pyxsd",
         description="Parse an xml file against its schema and optionally run transforms on it.",
@@ -646,6 +763,53 @@ def main(argv: list[str] | None = None) -> None:
         help="emit the compact, agent-oriented stub description instead of "
         "the full .pyi document. Requires --emit-stubs.",
     )
+    parser.add_argument(
+        "--target",
+        dest="catalogTarget",
+        default=None,
+        metavar="REF",
+        help="catalog schema or format target for catalog-aware validation and stubs",
+    )
+    parser.add_argument(
+        "--catalog",
+        dest="catalog_paths",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="catalog manifest file or directory; repeatable",
+    )
+    parser.add_argument(
+        "--installed-catalogs",
+        action="store_true",
+        help="include installed catalogs alongside explicit manifests",
+    )
+    parser.add_argument(
+        "--catalog-override",
+        dest="catalog_overrides",
+        action="append",
+        default=[],
+        metavar="FULL_ID",
+        help="select the local definition of one full catalog ID; repeatable",
+    )
+    parser.add_argument("--cache-root", metavar="PATH", help="verified resource cache root")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument(
+        "--allow-network", action="store_true", help="allow remote resource retrieval"
+    )
+    network.add_argument(
+        "--offline", action="store_true", help="serve only local and cached resources"
+    )
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    parser.add_argument("--base-uri", metavar="URI", help="document base URI override")
+    parser.add_argument("--max-source-bytes", type=_positive_bytes, default=None, metavar="BYTES")
+    parser.add_argument("--max-member-bytes", type=_positive_bytes, default=None, metavar="BYTES")
+    parser.add_argument("--max-response-bytes", type=_positive_bytes, default=None, metavar="BYTES")
+    parser.add_argument(
+        "--allow-origin", dest="allow_origins", action="append", default=None, metavar="ORIGIN"
+    )
+    from pyxsd import operations_cli as operation_cli
+
+    operation_cli._add_policy_options(parser)
 
     options = parser.parse_args(argv)
 
@@ -693,6 +857,33 @@ def main(argv: list[str] | None = None) -> None:
         namespaces=options.namespaces
     )
 
+    if _catalog_cli_requested(options):
+        from pyxsd import pipeline_cli as pc
+
+        try:
+            if options.catalog_overrides and not options.catalog_paths:
+                raise pc._UsageError("--catalog-override requires --catalog")
+            pc._validate_remote_options(options)
+            if options.emitStubs is not None:
+                if options.catalogTarget is None:
+                    raise pc._UsageError("--emit-stubs --target REF requires a catalog schema")
+                if options.inputXsdFile is not None:
+                    raise pc._UsageError(
+                        "-s/--schema cannot be combined with --emit-stubs --target"
+                    )
+                stubText = _catalog_stub_text(options, options.stubsCompact)
+                if options.emitStubs == "stdout":
+                    sys.stdout.write(stubText)
+                else:
+                    with open(options.emitStubs, "w", encoding="utf-8") as output:
+                        output.write(stubText)
+                return 0
+            return _run_catalog_validation(options)
+        except pc._CliError as error:
+            return pc._render_error(error, json_mode=bool(options.json))
+        except (PyXSDError, ValueError, OSError) as error:
+            return pc._render_error(error, json_mode=bool(options.json))
+
     if options.emitStubs is not None:
         # Stub emission compiles the schema alone: no xml input is read
         # and no binding report is produced, so a schema has to be named
@@ -727,7 +918,7 @@ def main(argv: list[str] | None = None) -> None:
         except (PyXSDError, ValueError, OSError) as e:
             print(f"pyxsd: error: {e}", file=sys.stderr)
             raise SystemExit(1) from e
-        return
+        return None
 
     if options.transformDefaultOutput and options.transformOutputFile == "stdout":
         options.transformOutputFile = None
@@ -822,3 +1013,4 @@ def main(argv: list[str] | None = None) -> None:
         print(str(document.report), file=sys.stderr)
     if options.strict and document.report.has_errors:
         raise SystemExit(1)
+    return None

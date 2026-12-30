@@ -73,7 +73,8 @@ def local_catalog(tmp_path):
     (tmp_path / "oasis.xml").write_bytes(content)
     (tmp_path / "demo.dtd").write_bytes(DTD)
     manifest = (
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "oasis/policy"\n'
+        'namespace = "demo"\nmanifest_revision = "1"\n'
         + entry("oasis", path="oasis.xml", content=content)
         + entry("dtd", path="demo.dtd", content=DTD)
         + '[formats.xml]\nrevision = "1"\nrepresentation = "xdm-document"\n'

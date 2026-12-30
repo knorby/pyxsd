@@ -45,6 +45,9 @@ class Engine:
             remediation,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         pytest.fail(f"planning attempted to construct {record.id}")
 
@@ -77,6 +80,7 @@ def make_planner(
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "pipeline/test_routes/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -304,7 +308,10 @@ def test_cycles_are_suppressed_per_path_and_budget_fails_explicitly(tmp_path, so
     assert caught.value.remediation.configuration_keys == ("max_expansions",)
 
 
-@pytest.mark.parametrize("limit, kept, omitted", [(1, (1, 0), (1, 2)), (3, (2, 1), (0, 1))])
+@pytest.mark.parametrize(
+    "limit, kept, omitted",
+    [(1, (1, 0), (1, 2)), (3, (2, 1), (0, 1)), (None, (2, 2), (0, 0))],
+)
 def test_route_cap_counts_each_status(tmp_path, source_document, limit, kept, omitted):
     planner = make_planner(
         tmp_path,
@@ -321,6 +328,50 @@ def test_route_cap_counts_each_status(tmp_path, source_document, limit, kept, om
     )
     assert (len(routes.available), len(routes.blocked)) == kept
     assert (routes.omitted_available, routes.omitted_blocked) == omitted
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_route_cap_requires_a_positive_integer_or_none(limit):
+    with pytest.raises(ValueError, match="max_routes must be a positive integer or None"):
+        RoutePreferences(max_routes=limit)
+
+
+@pytest.mark.parametrize("budget", ["max_steps", "max_cost"])
+def test_pruning_keeps_completed_budget_diagnostics(tmp_path, source_document, budget):
+    planner = make_planner(
+        tmp_path,
+        edge("a-direct"),
+        edge("b-enter", output="xhtml"),
+        edge("c-finish", input="xhtml"),
+        edge("d-zero-cost", input="xhtml", declarations="cost = 0"),
+        edge("e-next", input="xhtml", output="middle"),
+        edge("f-tail", input="middle"),
+        declarations="""
+[formats.middle]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo.middle+xml"
+""",
+    )
+    routes = planner.routes(
+        source_document,
+        PDF,
+        source=UBL,
+        preferences=RoutePreferences(max_expansions=5, **{budget: 1}),
+    )
+    available = {tuple(names(route)) for route in routes.available}
+    blocked = {tuple(names(route)): route for route in routes.blocked}
+    assert available == (
+        {("a-direct",), ("b-enter", "d-zero-cost")} if budget == "max_cost" else {("a-direct",)}
+    )
+    assert set(blocked) == (
+        {("b-enter", "c-finish")}
+        if budget == "max_cost"
+        else {("b-enter", "c-finish"), ("b-enter", "d-zero-cost")}
+    )
+    for candidate in blocked.values():
+        assert candidate.eligibility == "ineligible"
+        assert [item.configuration_keys for item in candidate.structural_remediation] == [(budget,)]
 
 
 def test_exact_verifies_named_edges_and_same_gates(tmp_path, source_document):

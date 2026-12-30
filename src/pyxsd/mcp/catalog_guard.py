@@ -5,9 +5,11 @@ Workspace manifests are untrusted captured content. D3 permits an absolute
 name a host file outside the operation capture. Workspace catalogs must
 stay relocatable instead: every local resource path has to be relative to
 its manifest. Installed catalog packages are operator-supplied sources, not
-workspace files, so their records are exempt from this restriction. Relative
-paths keep D3's existing manifest-base containment; absolute record URLs are
-already HTTPS-only by D3 construction, so no URL branch belongs here.
+workspace files, so their records are exempt from this restriction; their
+package-backed manifests already reject absolute resource paths when they are
+read. Relative paths keep D3's existing manifest-base containment; absolute
+record URLs are already HTTPS-only by D3 construction, so no URL branch
+belongs here.
 """
 
 from collections.abc import Iterable
@@ -26,7 +28,7 @@ def is_installed_provider_record(record: object) -> bool:
     """Return whether *record* is a provider from a trusted installed catalog.
 
     Only package-backed installed catalog manifests establish the provenance
-    identity ``installed:<distribution>:<entry_point>:<manifest_path>``.
+    identity ``installed:<distribution>:<entry_point>:<manifest_id>``.
     Workspace manifest records and records without that evidence are not
     trusted operator grants.
     """
@@ -44,7 +46,7 @@ def is_installed_provider_record(record: object) -> bool:
     ):
         return False
     return provenance.source_id == (
-        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_path}"
+        f"installed:{provenance.distribution}:{provenance.entry_point}:{provenance.manifest_id}"
     )
 
 

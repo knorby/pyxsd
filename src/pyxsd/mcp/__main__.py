@@ -53,6 +53,34 @@ def _parse_provider_env(values: Sequence[str]) -> dict[str, tuple[str, ...]]:
     return {provider_id: tuple(env_names) for provider_id, env_names in selected.items()}
 
 
+def _parse_trust_extensions(values: Sequence[str]) -> dict[str, str]:
+    """Parse repeatable host-only COLLECTION=MODULE:FACTORY binding grants."""
+    from .contracts import ExtensionGrantSpec
+
+    selected: dict[str, str] = {}
+    for raw in values:
+        collection, separator, entry = raw.partition("=")
+        if (
+            not separator
+            or not collection
+            or not entry
+            or "=" in entry
+            or ":" not in entry
+            or any(character.isspace() for character in raw)
+        ):
+            raise ValueError(
+                "--trust-extension requires COLLECTION=MODULE:FACTORY with no whitespace"
+            )
+        try:
+            ExtensionGrantSpec(collection=collection, entry_point=entry)
+        except Exception as exc:
+            raise ValueError(f"invalid --trust-extension value: {raw!r}") from exc
+        if collection in selected:
+            raise ValueError(f"--trust-extension repeats collection {collection!r}")
+        selected[collection] = entry
+    return selected
+
+
 def _parse_limit_override(raw: str, fields: Sequence[str]) -> tuple[str, int]:
     field, separator, value = raw.partition("=")
     if not separator or field not in fields:
@@ -155,6 +183,61 @@ def _parser() -> argparse.ArgumentParser:
             "as its configuration (repeatable per provider)"
         ),
     )
+    parser.add_argument(
+        "--operations",
+        choices=("off", "auto", "selected"),
+        default=None,
+        help="Host extension operation policy floor (default: auto)",
+    )
+    parser.add_argument(
+        "--extension-validation",
+        choices=("off", "report", "enforce"),
+        default=None,
+        help="Host additive validation policy floor (default: report)",
+    )
+    parser.add_argument(
+        "--collection",
+        dest="collections",
+        action="append",
+        default=[],
+        metavar="COLLECTION",
+        help="Host allowed ordered extension collection key; repeatable",
+    )
+    parser.add_argument(
+        "--include-operation",
+        dest="include_operations",
+        action="append",
+        default=[],
+        metavar="OPERATION",
+        help="Host required published operation ID; repeatable",
+    )
+    parser.add_argument(
+        "--include-rule",
+        dest="include_rules",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Host required additive rule ID; repeatable",
+    )
+    parser.add_argument(
+        "--exclude-rule",
+        dest="exclude_rules",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="Host excluded extension member ID; repeatable",
+    )
+    parser.add_argument(
+        "--trust-extension",
+        dest="trust_extensions",
+        action="append",
+        default=[],
+        metavar="COLLECTION=MODULE:FACTORY",
+        help=(
+            "Approve one exact installed pyxsd.bindings entry for a collection "
+            "(repeatable; requires trusted-local execution to run)"
+        ),
+    )
     parser.add_argument("--version", action="store_true", help="Print pyxsd version and exit")
     return parser
 
@@ -177,6 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.resource_limits, arguments.limit, dict(os.environ)
         )
         provider_env = _parse_provider_env(arguments.provider_env)
+        extension_grants = _parse_trust_extensions(arguments.trust_extensions)
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -192,19 +276,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         raise
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
-    settings = Settings(
-        **({"state_dir": arguments.state_dir} if arguments.state_dir is not None else {}),
-        **({"project_root": arguments.project_root} if arguments.project_root is not None else {}),
-        persist=arguments.persist,
-        source_root=arguments.source_root,
-        execution_backend=execution_backend,
-        limits=resource_limits,
-        provider_env=provider_env,
-        # Clean XSLT previews do not require the trusted Python backend. Keep
-        # the execution group registered in both modes; Python/pipeline still
-        # fail with execution_unavailable when the backend is disabled.
-        enabled_groups={"exploration", "workspaces", "execution"},
-    )
+    from pydantic import ValidationError
+
+    policy_fields: dict[str, object] = {
+        "extension_grants": extension_grants,
+    }
+    if arguments.operations is not None:
+        policy_fields["operations"] = arguments.operations
+    if arguments.extension_validation is not None:
+        policy_fields["extension_validation"] = arguments.extension_validation
+    if arguments.collections:
+        policy_fields["collections"] = tuple(arguments.collections)
+    if arguments.include_operations:
+        policy_fields["operation_ids"] = tuple(arguments.include_operations)
+    if arguments.include_rules:
+        policy_fields["rule_ids"] = tuple(arguments.include_rules)
+    if arguments.exclude_rules:
+        policy_fields["exclude"] = tuple(arguments.exclude_rules)
+    try:
+        settings = Settings(
+            **({"state_dir": arguments.state_dir} if arguments.state_dir is not None else {}),
+            **(
+                {"project_root": arguments.project_root}
+                if arguments.project_root is not None
+                else {}
+            ),
+            persist=arguments.persist,
+            source_root=arguments.source_root,
+            execution_backend=execution_backend,
+            limits=resource_limits,
+            provider_env=provider_env,
+            # Clean XSLT previews do not require the trusted Python backend. Keep
+            # the execution group registered in both modes; Python/pipeline still
+            # fail with execution_unavailable when the backend is disabled.
+            enabled_groups={"exploration", "workspaces", "execution"},
+            **policy_fields,  # type: ignore[arg-type]
+        )
+    except ValidationError as exc:
+        parser.error(str(exc))
     try:
         run(settings)
     except ToolError as exc:

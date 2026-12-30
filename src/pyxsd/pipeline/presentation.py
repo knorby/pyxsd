@@ -31,9 +31,9 @@ generic association code.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from math import isfinite
-from typing import TypeVar, cast
+from typing import ClassVar, Never, TypeVar, cast
 
 from pyxsd.associations.errors import AssociationLimitError, AssociationResolutionError
 from pyxsd.associations.model import (
@@ -60,8 +60,9 @@ from pyxsd.catalog.errors import (
     ResourceVerificationError,
 )
 from pyxsd.exceptions import ValidationError
-from pyxsd.locations import DataLocation, IssueLocation, SourceTextSpan
-from pyxsd.pipeline.adapters import ValidationLocation, ValidationReport
+from pyxsd.extension_views import NativeLocation
+from pyxsd.locations import ConstraintInfo, DataLocation, IssueLocation, SourceTextSpan
+from pyxsd.pipeline.adapters import ValidationIssue, ValidationLocation, ValidationReport
 from pyxsd.pipeline.errors import (
     AdapterExecutionError,
     CapabilityUnavailable,
@@ -89,6 +90,7 @@ from pyxsd.pipeline.results import ActionResult, OutputArtifact, PipelineResult,
 from pyxsd.pipeline.routes import RouteCandidate, RoutePlanningError, RouteSet, RouteStep
 from pyxsd.pipeline.values import FormatRef, SourceRef
 from pyxsd.providers.base import ProviderProbe
+from pyxsd.validation import ValidationIssue as NativeValidationIssue
 
 __all__ = [
     "ActionDTO",
@@ -121,6 +123,8 @@ __all__ = [
     "RouteDTO",
     "RouteStepDTO",
     "RoutesDTO",
+    "RuleDiagnosticDTO",
+    "RuleLocationDTO",
     "RunProvenanceDTO",
     "SinkReceiptDTO",
     "SourceDTO",
@@ -135,6 +139,7 @@ __all__ = [
     "present_plan",
     "present_result",
     "present_routes",
+    "present_validation_report",
 ]
 
 _MAX_CAUSE_DEPTH = 4
@@ -226,12 +231,14 @@ def _pairs_tuple(value: object, field_name: str) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _nested_tuple(value: object, field_name: str, expected: type[_T]) -> tuple[_T, ...]:
+def _nested_tuple(
+    value: object, field_name: str, expected: type[_T], *, alternative: type[_T] | None = None
+) -> tuple[_T, ...]:
     if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
         raise TypeError(f"{field_name} must be a tuple of {expected.__name__} values")
     entries = tuple(value)
     for entry in entries:
-        if type(entry) is not expected:
+        if type(entry) is not expected and type(entry) is not alternative:
             raise TypeError(f"{field_name} must be a tuple of {expected.__name__} values")
     return cast("tuple[_T, ...]", entries)
 
@@ -792,6 +799,7 @@ class RouteStepDTO:
     cost: int = 1
     required_bindings: tuple[str, ...] = ()
     required_views: tuple[str, ...] = ()
+    requirement_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("transform_id", "provider_id", "capability", "fidelity"):
@@ -804,7 +812,7 @@ class RouteStepDTO:
         )
         object.__setattr__(self, "loss", _str_tuple(self.loss, "loss"))
         object.__setattr__(self, "cost", _require_int(self.cost, "cost"))
-        for name in ("required_bindings", "required_views"):
+        for name in ("required_bindings", "required_views", "requirement_ids"):
             object.__setattr__(self, name, _str_tuple(getattr(self, name), name))
 
 
@@ -812,6 +820,13 @@ class RouteStepDTO:
 class RouteDTO:
     """One route candidate. Its executable plan stays outside the DTO;
     ``plan_identity`` and ``plan_terminal`` address it by identity.
+    ``eligibility`` is ``ineligible`` when the route's declared structure
+    cannot satisfy its formula or preferences; ``structural_remediation``
+    then names those reasons and is empty for an ``eligible`` route.
+
+    :raises TypeError: ``steps``, ``probes``, ``remediation``, or
+        ``structural_remediation`` holds a value of the wrong type.
+    :raises ValueError: ``eligibility`` is not ``eligible`` or ``ineligible``.
     """
 
     id: str
@@ -826,33 +841,54 @@ class RouteDTO:
     loss: tuple[str, ...] = ()
     total_cost: int = 0
     formula_id: str | None = None
-    implementation_id: str | None = None
     transport: str | None = None
+    step_transports: tuple[str, ...] = ()
+    intermediate_formats: tuple[FormatDTO, ...] = ()
+    eligibility: str = "eligible"
+    structural_remediation: tuple[RemediationDTO, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("id", "status", "plan_identity", "plan_terminal"):
             object.__setattr__(self, name, _identity_text(getattr(self, name), name))
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             object.__setattr__(
                 self, name, _identity_text(getattr(self, name), name, allow_none=True)
             )
         object.__setattr__(self, "steps", _nested_tuple(self.steps, "steps", RouteStepDTO))
+        object.__setattr__(
+            self, "step_transports", _str_tuple(self.step_transports, "step_transports")
+        )
+        object.__setattr__(
+            self,
+            "intermediate_formats",
+            _nested_tuple(self.intermediate_formats, "intermediate_formats", FormatDTO),
+        )
         object.__setattr__(self, "gates", _str_tuple(self.gates, "gates"))
         object.__setattr__(self, "probes", _nested_tuple(self.probes, "probes", ProviderProbeDTO))
         object.__setattr__(
             self, "remediation", _nested_tuple(self.remediation, "remediation", RemediationDTO)
         )
+        object.__setattr__(
+            self,
+            "structural_remediation",
+            _nested_tuple(self.structural_remediation, "structural_remediation", RemediationDTO),
+        )
         object.__setattr__(self, "fidelity_rank", _require_int(self.fidelity_rank, "fidelity_rank"))
         object.__setattr__(self, "loss", _str_tuple(self.loss, "loss"))
         object.__setattr__(self, "total_cost", _require_int(self.total_cost, "total_cost"))
+        eligibility = _identity_text(self.eligibility, "eligibility")
+        if eligibility not in ("eligible", "ineligible"):
+            raise ValueError("eligibility must be 'eligible' or 'ineligible'")
+        object.__setattr__(self, "eligibility", eligibility)
 
 
 @dataclass(frozen=True, slots=True)
 class RoutesDTO:
     """Ranked available and blocked routes with exact totals.
 
-    Totals include planner-omitted routes, so ``truncated`` is true
-    whenever inline routes do not cover the exact total.
+    Omitted counts include routes excluded by either planning or presentation
+    limits. ``truncated`` is true whenever inline routes do not cover the
+    exact total.
     """
 
     available: tuple[RouteDTO, ...] = ()
@@ -965,9 +1001,35 @@ class ValidationLocationDTO:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleLocationDTO(ValidationLocationDTO):
+    """Exact source address of a primary or related extension finding."""
+
+    source: str | None = None
+    attribute: str | None = None
+    span: SourceSpanDTO | None = None
+    document_index: int | None = None
+
+    def __post_init__(self) -> None:
+        ValidationLocationDTO.__post_init__(self)
+        for name in ("source", "attribute"):
+            object.__setattr__(
+                self,
+                name,
+                _identity_text(getattr(self, name), name, allow_none=True, allow_empty=True),
+            )
+        object.__setattr__(self, "span", _optional_nested(self.span, "span", SourceSpanDTO))
+        index = _optional_int(self.document_index, "document_index")
+        if index is not None and index < 0:
+            raise ValueError("document_index must be nonnegative")
+        object.__setattr__(self, "document_index", index)
+
+
+@dataclass(frozen=True, slots=True)
 class ValidationIssueDTO:
-    """One projected validation diagnostic. The native diagnostic is
-    represented only by ``native_present``.
+    """One common diagnostic without the original native issue object.
+
+    Additive findings use :class:`RuleDiagnosticDTO` to carry structured
+    evidence in addition to the common fields.
     """
 
     code: str
@@ -975,6 +1037,7 @@ class ValidationIssueDTO:
     message_truncated: bool = False
     location: ValidationLocationDTO | None = None
     native_present: bool = False
+    _location_type: ClassVar[type[ValidationLocationDTO]] = ValidationLocationDTO
 
     def __post_init__(self) -> None:
         for name in ("code", "message"):
@@ -985,11 +1048,92 @@ class ValidationIssueDTO:
             self, "message_truncated", _require_bool(self.message_truncated, "message_truncated")
         )
         object.__setattr__(
-            self, "location", _optional_nested(self.location, "location", ValidationLocationDTO)
+            self, "location", _optional_nested(self.location, "location", self._location_type)
         )
         object.__setattr__(
             self, "native_present", _require_bool(self.native_present, "native_present")
         )
+
+
+class _FrozenEvidence(dict[str, object]):
+    """An immutable JSON object compatible with dataclasses.asdict and JSON encoding."""
+
+    __slots__ = ()
+
+    def _reject_write(self, *args: object, **kwargs: object) -> Never:
+        raise TypeError("rule evidence is immutable")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = (
+        _reject_write
+    )
+
+    def __deepcopy__(self, memo: dict[int, object]) -> _FrozenEvidence:
+        return self
+
+
+def _freeze_evidence(value: object) -> object:
+    if isinstance(value, Mapping):
+        return _FrozenEvidence(
+            (str(_identity_text(key, "evidence key", allow_empty=True)), _freeze_evidence(item))
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(map(_freeze_evidence, value))
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        if not isfinite(value):
+            raise ValueError("rule evidence numbers must be finite")
+        return float.__float__(value)
+    raise TypeError("rule evidence must contain JSON values")
+
+
+@dataclass(frozen=True, slots=True)
+class RuleDiagnosticDTO(ValidationIssueDTO):
+    """An additive diagnostic with an owned, immutable snapshot of JSON evidence."""
+
+    severity: str = field(kw_only=True)
+    location_precision: str = "unknown"
+    related_locations: tuple[RuleLocationDTO, ...] = ()
+    constraint: ConstraintInfo | None = None
+    details: Mapping[str, object] | None = None
+    location: RuleLocationDTO | None = None
+    _location_type: ClassVar[type[RuleLocationDTO]] = RuleLocationDTO
+
+    def __post_init__(self) -> None:
+        ValidationIssueDTO.__post_init__(self)
+        severity = _identity_text(self.severity, "severity")
+        if severity not in ("error", "warning"):
+            raise ValueError("severity must be 'error' or 'warning'")
+        precision = _identity_text(self.location_precision, "location_precision")
+        if precision not in ("exact", "container", "component", "unknown"):
+            raise ValueError("location_precision must be exact, container, component, or unknown")
+        object.__setattr__(self, "severity", severity)
+        object.__setattr__(self, "location_precision", precision)
+        object.__setattr__(
+            self,
+            "related_locations",
+            _nested_tuple(self.related_locations, "related_locations", RuleLocationDTO),
+        )
+        constraint = _optional_nested(self.constraint, "constraint", ConstraintInfo)
+        if self.details is not None and not isinstance(self.details, Mapping):
+            raise TypeError("details must be a mapping or None")
+        try:
+            details = _freeze_evidence(self.details)
+            if constraint is not None:
+                constraint = ConstraintInfo(
+                    str(_identity_text(constraint.kind, "constraint kind")),
+                    _freeze_evidence(constraint.expected),
+                    _freeze_evidence(constraint.actual),
+                )
+        except RecursionError as exc:
+            raise ValueError("rule evidence is cyclic or too deeply nested") from exc
+        object.__setattr__(self, "details", details)
+        object.__setattr__(self, "constraint", constraint)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1001,7 +1145,11 @@ class ValidationReportDTO:
     issues_truncated: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "issues", _nested_tuple(self.issues, "issues", ValidationIssueDTO))
+        object.__setattr__(
+            self,
+            "issues",
+            _nested_tuple(self.issues, "issues", ValidationIssueDTO, alternative=RuleDiagnosticDTO),
+        )
         object.__setattr__(self, "total_issues", _require_int(self.total_issues, "total_issues"))
         object.__setattr__(
             self, "issues_truncated", _require_bool(self.issues_truncated, "issues_truncated")
@@ -1178,7 +1326,6 @@ class RunProvenanceDTO:
     intermediate_formats: tuple[FormatDTO, ...] = ()
     provider_probes: tuple[ProviderProbeDTO, ...] = ()
     formula_id: str | None = None
-    implementation_id: str | None = None
     transform_ids: tuple[str, ...] = ()
     formula_resources: tuple[tuple[str, str, str], ...] = ()
     total_formula_resources: int = 0
@@ -1210,7 +1357,7 @@ class RunProvenanceDTO:
             "provider_probes",
             _nested_tuple(self.provider_probes, "provider_probes", ProviderProbeDTO),
         )
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             object.__setattr__(
                 self, name, _identity_text(getattr(self, name), name, allow_none=True)
             )
@@ -1874,6 +2021,7 @@ def _step_dto(step: RouteStep) -> RouteStepDTO:
         cost=step.cost,
         required_bindings=tuple(step.required_bindings),
         required_views=tuple(step.required_views),
+        requirement_ids=tuple(step.requirement_ids),
     )
 
 
@@ -1893,8 +2041,20 @@ def _route_dto(route: RouteCandidate) -> RouteDTO:
         loss=tuple(route.loss),
         total_cost=route.total_cost,
         formula_id=route.formula_id,
-        implementation_id=route.implementation_id,
         transport=route.transport,
+        step_transports=tuple(route.step_transports),
+        intermediate_formats=(
+            ()
+            if not route.steps
+            else (
+                _format_dto(route.steps[0].input_format),
+                *(_format_dto(step.output_format) for step in route.steps),
+            )
+        ),
+        eligibility=route.eligibility,
+        structural_remediation=tuple(
+            cast(RemediationDTO, _remediation_dto(item)) for item in route.structural_remediation
+        ),
     )
 
 
@@ -1921,8 +2081,8 @@ def present_routes(routes: RouteSet, limits: SurfaceLimits | None = None) -> Rou
         blocked=blocked_inline,  # type: ignore[arg-type]
         total_blocked=total_blocked_count,
         blocked_truncated=len(blocked_inline) < total_blocked_count,
-        omitted_available=routes.omitted_available,
-        omitted_blocked=routes.omitted_blocked,
+        omitted_available=total_available - len(available_inline),
+        omitted_blocked=total_blocked_count - len(blocked_inline),
     )
 
 
@@ -2019,18 +2179,50 @@ def _validation_location_dto(location: ValidationLocation) -> ValidationLocation
     )
 
 
-def _validation_issue_dto(issue: object, limits: SurfaceLimits) -> ValidationIssueDTO:
-    message, truncated_flag = _bounded_text(issue.message, limits, "message")  # type: ignore[attr-defined]
-    return ValidationIssueDTO(
-        issue.code,  # type: ignore[attr-defined]
-        str(message),
-        message_truncated=truncated_flag,
-        location=_validation_location_dto(issue.location),  # type: ignore[attr-defined]
-        native_present=issue.native is not None,  # type: ignore[attr-defined]
+def _rule_location_dto(location: IssueLocation) -> RuleLocationDTO:
+    data = location if isinstance(location, DataLocation) else None
+    return RuleLocationDTO(
+        path=tuple(PathStepDTO(step.name, step.index) for step in location.path)
+        if data is None
+        else None,
+        pointer=None if data is None else data.pointer,
+        native_present=True,
+        source=location.source,
+        attribute=location.attribute,
+        span=_span_dto(location.span),
+        document_index=location.document_index if isinstance(location, NativeLocation) else None,
     )
 
 
-def _validation_report_dto(report: ValidationReport, limits: SurfaceLimits) -> ValidationReportDTO:
+def _validation_issue_dto(issue: ValidationIssue, limits: SurfaceLimits) -> ValidationIssueDTO:
+    message, truncated_flag = _bounded_text(issue.message, limits, "message")
+    rule = issue.native
+    if isinstance(rule, NativeValidationIssue) and rule.phase == "extension":
+        return RuleDiagnosticDTO(
+            issue.code,
+            str(message),
+            message_truncated=truncated_flag,
+            location=None if rule.location is None else _rule_location_dto(rule.location),
+            native_present=True,
+            severity=rule.severity.value,
+            location_precision=rule.location_precision,
+            related_locations=tuple(map(_rule_location_dto, rule.related_locations)),
+            constraint=rule.constraint,
+            details=rule.details,
+        )
+    return ValidationIssueDTO(
+        issue.code,
+        str(message),
+        message_truncated=truncated_flag,
+        location=_validation_location_dto(issue.location),
+        native_present=issue.native is not None,
+    )
+
+
+def present_validation_report(
+    report: ValidationReport, limits: SurfaceLimits = SurfaceLimits()
+) -> ValidationReportDTO:
+    """Present common diagnostics without retaining native document or report objects."""
     issues, total, truncated_flag = _bounded_dtos(
         tuple(report.issues), limits.max_issues, lambda issue: _validation_issue_dto(issue, limits)
     )
@@ -2084,7 +2276,7 @@ def _action_dto(
         validity=action.validity.value,
         reason=reason,
         reason_truncated=reason_truncated_flag,
-        report=_validation_report_dto(action.report, limits),
+        report=present_validation_report(action.report, limits),
         attempts=tuple(_attempt_dto(attempt) for attempt in action.attempts),
         bindings=bindings_inline,  # type: ignore[arg-type]
         total_bindings=total_bindings_count,
@@ -2170,7 +2362,6 @@ def _provenance_dto(provenance: RunProvenance, limits: SurfaceLimits) -> RunProv
         intermediate_formats=tuple(_format_dto(item) for item in provenance.intermediate_formats),
         provider_probes=tuple(_probe_dto(item) for item in provenance.provider_probes),
         formula_id=provenance.formula_id,
-        implementation_id=provenance.implementation_id,
         transform_ids=provenance.transform_ids,
         formula_resources=resources,
         total_formula_resources=total_resources,
@@ -2220,7 +2411,7 @@ def _result_dto(
         actions=actions,
         total_actions=total_actions_count,
         actions_truncated=actions_flag,
-        report=_validation_report_dto(result.report, limits),
+        report=present_validation_report(result.report, limits),
         bindings=bindings_inline,  # type: ignore[arg-type]
         total_bindings=total_bindings_count,
         bindings_truncated=bindings_flag,

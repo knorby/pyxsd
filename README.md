@@ -114,6 +114,13 @@ makes validation errors fail the command; a bare run does not write XML.
   issue codes, phases, and exact source occurrences.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
+- [Extend schemas with trusted vocabulary libraries](https://pyxsd.knorby.com/extensions.html):
+  publish operations and additive validation rules once through `Extensions`
+  or catalog `pyxsd.bindings` collections. Use them in Python
+  (`pyxsd.operation_service`, `doc.validation`), with `pyxsd operations` and
+  `pyxsd validate --target` on the CLI, in processing pipelines, and through
+  MCP discovery, calls, validation, and explanation with separate grammar and
+  rule verdicts.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
   standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
   `pyxsd schematron`, or validate captured inputs with
@@ -148,12 +155,15 @@ makes validation errors fail the command; a bare run does not write XML.
   and catalog-transform post-actions gated on candidate validity, without
   implicit sinks, downloads, or automatic installs.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
-  formats, validation profiles, and conversion formulas in TOML. Compare
-  implementations of the same formula and reuse verified resources offline
-  with portable locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
+  formats, validation profiles, declarative schema sources, atomic transform
+  edges, and goal formulas in TOML. Discover every direct and indirect route
+  for a goal and select one explicitly, compile declared schemas offline after
+  explicit fetch, and reuse verified resources offline with portable
+  version-1 locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
   resolution includes rewrite, suffix, delegate, preference, `xml:base`,
   groups, and `nextCatalog` entries with `ResolutionStep` evidence and no DTD
-  validation. See the [official catalog README](catalog/README.md) for the
+  validation. See the
+  [pyxsd-catalog README](https://github.com/knorby/pyxsd-catalog) for the
   records and adapters that distribution ships.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
@@ -183,16 +193,25 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Connect Pydantic and Arrow](https://pyxsd.knorby.com/integrations.html):
   generate access models or schema-derived tables and Parquet with optional extras.
 - [Use MCP tools](https://pyxsd.knorby.com/mcp.html): explore schemas and inspect
-  XML diagnostics through a local stdio server. Trusted-local Python transform
-  execution is disabled by default; clean XSLT previews still run, and
-  trusted-local previews require explicit opt-in.
+  XML diagnostics through a local stdio server. With a trusted catalog launch
+  configuration, discover and call published operations
+  (`pyxsd_describe_operations`, `pyxsd_call_operation`) and run explainable
+  extended validation on XML or native catalog targets through
+  `pyxsd_validate_document` and `pyxsd_validate_documents`: base grammar,
+  rule, and effective verdicts stay separate, nonempty rule findings are
+  retained and pageable even when grammar validation succeeds, and
+  `pyxsd_explain_issue` explains retained rule guidance, spec links and
+  locations after workspace release. Plain clean validation still returns
+  `report: null` with no report artifact; Schematron stays in its dedicated
+  tools. Trusted-local Python execution is disabled by default; clean XSLT
+  previews still run, and trusted-local previews or active extension rules
+  require explicit opt-in.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
-statistics, document and diagram rendering, healthcare conversion and diagnosis,
+statistics, DOCX conversion, healthcare conversion and diagnosis,
 and analytical workflows. Each family documents its inputs and setup.
-Catalog-backed MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering
-families select pinned official catalog resources through their `sources.toml`
-files and verified caches.
+The [catalog application guide](https://github.com/knorby/pyxsd-catalog/blob/main/docs/examples.md)
+covers MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering.
 
 ## Scope and limits
 

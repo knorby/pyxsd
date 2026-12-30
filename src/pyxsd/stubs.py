@@ -90,6 +90,8 @@ from pyxsd.namespaces import XSD_NS, clark, local_name
 if TYPE_CHECKING:
     from pyxsd.schema import Schema
 
+__all__ = ["emit_stub"]
+
 #: The ER class names that build instance classes. Every other kind in
 #: the component table (elements, groups, facets, ...) is not a class.
 _TYPE_ER_NAMES = ("SimpleType", "ComplexType")
@@ -111,6 +113,9 @@ _BUILTIN_STUB_NAMES: dict[type, str] = {
     and issubclass(cls, xsd_data_types.XsdDataType)
     and "name" in cls.__dict__
 }
+
+#: Python builtin names an extension method signature may spell unqualified.
+_XSD_BUILTIN_NAMES = frozenset(name for name in dir(builtins) if not name.startswith("_"))
 
 #: An alphanumeric run; ``-`` and ``.`` (legal in XSD names) separate
 #: words in a synthesized name.
@@ -383,6 +388,7 @@ class _Member:
     kind: Literal["element", "attribute", "extension"]
     comment: str | None = None
     is_property: bool = False
+    type_ignore: str | None = None
 
 
 def _members(cls: type, names: dict[int, str], *, compact: bool) -> list[_Member]:
@@ -1300,6 +1306,18 @@ def emit_stub(
     KeyError; negative depths raise ValueError. Selection does not modify
     the schema's class table.
 
+    When *schema* was compiled with ``extensions=``, each class block also
+    lists the winning public Python methods, properties and plain attributes
+    of its direct extension mixins (including ordinary undecorated methods).
+    Generated descriptors and class attributes win over mixin names, inherited
+    mixin members declared on an emitted base block are inherited rather than
+    repeated, and policy-disabled operations remain typed as Python methods.
+    View-only members from ``for_occurrence`` selectors are listed separately
+    under conditional view guidance comments, never on universal class types.
+    Signatures use safe structural annotations and literal defaults only:
+    annotation strings are never evaluated and property getters or class
+    descriptors are never invoked.
+
     Unfiltered rendering never raises on a schema that compiled: a construct a
     stub cannot type truthfully (an unresolvable type, a member with no
     Python accessor) degrades to ``Any`` with a comment, and an
@@ -1315,13 +1333,291 @@ def emit_stub(
 
         class_ids, root_elements = _stub_selection(schema, component_ids, depth)
         inventory = [entry for entry in inventory if id(entry.cls) in class_ids]
+    extra_members, view_guidance = _mixin_stub_data(schema, inventory)
     if compact:
-        return _render_compact(schema, inventory, root_elements=root_elements)
-    return _render_full(schema, inventory, root_elements=root_elements)
+        return _render_compact(
+            schema,
+            inventory,
+            root_elements=root_elements,
+            extra_members=extra_members,
+            view_guidance=view_guidance,
+        )
+    return _render_full(
+        schema,
+        inventory,
+        root_elements=root_elements,
+        extra_members=extra_members,
+        view_guidance=view_guidance,
+    )
+
+
+def _xsd_shape_member(
+    shape: Any, type_names: dict[int, str], class_names: frozenset[str]
+) -> tuple[_Member, tuple[Any, ...]]:
+    """Return (rendered member, signature/attribute comparison key)."""
+    from pyxsd.introspection import _attribute_annotation, _method_stub, _parts_signature
+
+    key = shape.member.name
+    if not _usable_identifier(key):
+        return (
+            _Member(
+                name="",
+                annotation="",
+                kind="extension",
+                comment=f"mixin member {key!a} is not dot-accessible",
+            ),
+            ("comment",),
+        )
+    if shape.member.kind == "attribute":
+        annotation, note = _attribute_annotation(shape.value, "Any")
+        return (
+            _Member(name=key, annotation=annotation, kind="attribute", comment=note),
+            ("attribute", annotation),
+        )
+    method = _method_stub(
+        shape,
+        type_names,
+        class_names,
+        builtin_names=_XSD_BUILTIN_NAMES,
+        extra_names=frozenset({"SchemaBase"}),
+        any_token="Any",
+    )
+    params_key = _method_params_key(method)
+    return (
+        _Member(
+            name=key,
+            annotation=_parts_signature(method.params, method.returns, _identity_text),
+            kind="extension",
+            comment=method.comment,
+            is_property=method.is_property,
+        ),
+        ("call", method.is_property, params_key, method.returns),
+    )
+
+
+def _method_params_key(
+    method: Any,
+) -> tuple[tuple[str, str, str | None, bool], ...]:
+    """Return ``(kind_tag, left, annotation, has_default)`` per parameter.
+
+    Marker parts ``/`` and bare ``*`` are folded into a keyword-only tag on the
+    following parameters rather than dropped, so keyword-only boundary
+    transitions survive comparison while ``/`` positional-only boundaries stay
+    compatible (mypy treats both ``/`` directions as compatible in overrides).
+    """
+    entries: list[tuple[str, str, str | None, bool]] = []
+    seen_star = False
+    for part in method.params:
+        left: str = part.left
+        if left in ("/", "*"):
+            if left == "*":
+                seen_star = True
+            continue
+        if left.startswith("**"):
+            tag = "varkw"
+        elif left.startswith("*"):
+            tag = "varpos"
+            seen_star = True
+        elif seen_star:
+            tag = "kwonly"
+        else:
+            tag = "pos"
+        entries.append((tag, left, part.annotation, part.right != ""))
+    return tuple(entries)
+
+
+def _union_arms(annotation: str) -> frozenset[str]:
+    """Return top-level ``|`` union arm spellings of one annotation text."""
+    tree = ast.parse(annotation, mode="eval")
+    arms: list[str] = []
+    pending = [tree.body]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            pending.extend((node.left, node.right))
+        else:
+            arms.append(ast.unparse(node))
+    return frozenset(arms)
+
+
+def _return_narrows(child_ret: str, base_ret: str) -> bool:
+    """Whether *child_ret* is the same or one union arm of *base_ret*."""
+    return child_ret in _union_arms(base_ret)
+
+
+def _params_incompatible(
+    child_params: tuple[tuple[str, str, str | None, bool], ...],
+    base_params: tuple[tuple[str, str, str | None, bool], ...],
+) -> bool:
+    """Whether child parameter shapes conflict with base under mypy overrides.
+
+    Each entry is ``(kind_tag, left, annotation, has_default)``. Default values
+    themselves are excluded (changing ``= 1`` to ``= 2`` is compatible), adding a
+    default widens the accepted calls, and removing ``*`` (keyword-only to
+    positional) or adding/removing ``/`` is compatible per mypy. Dropping a
+    default from a base-optional parameter or making a positional parameter
+    keyword-only narrows accepted calls and is incompatible.
+    """
+    if len(child_params) != len(base_params):
+        return True
+    for (c_tag, c_left, c_ann, c_opt), (b_tag, b_left, b_ann, b_opt) in zip(
+        child_params, base_params, strict=True
+    ):
+        if (c_left, c_ann) != (b_left, b_ann):
+            return True
+        if b_opt and not c_opt:
+            return True
+        if b_tag == "pos" and c_tag == "kwonly":
+            return True
+    return False
+
+
+def _override_ignore_code(
+    child: _Member, child_key: tuple[Any, ...], base: _Member, base_key: tuple[Any, ...]
+) -> str | None:
+    """Return mypy's error code when two mixin stubs conflict, or ``None``.
+
+    ``None`` means the override is already compatible (so a ``type: ignore``
+    comment would be an unused-ignore error under ``warn_unused_ignores``).
+    """
+    if child.kind == "attribute":
+        child_type = child.annotation
+        if base.kind == "attribute":
+            return None if child_key == base_key else "assignment"
+        if base.is_property:
+            _, base_ret_text = _split_signature(base.annotation)
+            base_ret = base_ret_text or ""
+            return None if _return_narrows(child_type, base_ret) else "assignment"
+        return "assignment"
+    if base.kind != "extension":
+        return "override"
+    child_prop, base_prop = child_key[1], base_key[1]
+    if child_prop != base_prop:
+        return "override"
+    child_ret, base_ret = child_key[3], base_key[3]
+    if child_prop:
+        return None if _return_narrows(child_ret, base_ret) else "override"
+    if _params_incompatible(child_key[2], base_key[2]):
+        return "override"
+    return None if _return_narrows(child_ret, base_ret) else "override"
+
+
+def _identity_text(text: str) -> str:
+    return text
+
+
+def _xsd_shape_guidance(shape: Any, type_names: dict[int, str], class_names: frozenset[str]) -> str:
+    from pyxsd.introspection import _attribute_annotation, _method_guidance, _method_stub
+
+    name = shape.member.name
+    if shape.member.kind == "attribute":
+        annotation, _ = _attribute_annotation(shape.value, "Any")
+        return f"{name}: {annotation}"
+    method = _method_stub(
+        shape,
+        type_names,
+        class_names,
+        builtin_names=_XSD_BUILTIN_NAMES,
+        extra_names=frozenset({"SchemaBase"}),
+        any_token="Any",
+    )
+    return _method_guidance(method)
+
+
+def _mixin_stub_data(
+    schema: Schema, inventory: list[_StubClass]
+) -> tuple[dict[int, list[_Member]], list[str]]:
+    """Resolve direct mixin stub members and conditional view guidance lines.
+
+    A member is omitted from a derived block only when an emitted ancestor block
+    provides the same member name with the same value object identity (an
+    identically inherited function, property or attribute). Any subclass
+    override with its own value identity stays on the derived block so its
+    signature or kind replaces the base declaration.
+    """
+    from pyxsd.introspection import _resolved_members, _view_member_groups
+
+    selection = getattr(schema._host, "extensions", None)
+    if selection is None or not selection.snapshot.registrations:
+        return {}, []
+    snapshot = selection.snapshot
+    entries = snapshot.registrations
+    names = {id(entry.cls): entry.name for entry in inventory}
+    class_names = frozenset(names.values())
+    type_names = {id(cls): name for cls, name in _BUILTIN_STUB_NAMES.items()}
+    type_names.update(names)
+
+    # Pair each rendered _Member with its winning shape's value identity so a
+    # subclass override (different function, property or attribute object, or a
+    # method/property kind change) is never deduplicated into a base signature.
+    raw: dict[int, list[tuple[int, _Member, tuple[Any, ...]]]] = {}
+    for entry in inventory:
+        indices = selection.xml_views.direct_matches(entry.cls)
+        shapes = _resolved_members(entries, tuple(entry.cls.__mro__), indices) if indices else []
+        rendered = [_xsd_shape_member(shape, type_names, class_names) for shape in shapes]
+        raw[id(entry.cls)] = [
+            (id(shape.value), member, member_key)
+            for shape, (member, member_key) in zip(shapes, rendered, strict=True)
+        ]
+
+    by_name = {
+        class_id: {
+            member.name: (token, member, member_key)
+            for token, member, member_key in items
+            if member.name
+        }
+        for class_id, items in raw.items()
+    }
+    emitted_ids = set(raw)
+    extra: dict[int, list[_Member]] = {}
+    for entry in inventory:
+        class_id = id(entry.cls)
+        ancestor_ids = [id(base) for base in entry.cls.__mro__[1:] if id(base) in emitted_ids]
+        kept: list[_Member] = []
+        for token, member, member_key in raw[class_id]:
+            if not member.name:
+                kept.append(member)
+                continue
+            base_entry = next(
+                (by_name[aid][member.name] for aid in ancestor_ids if member.name in by_name[aid]),
+                None,
+            )
+            if base_entry is None or base_entry[0] != token:
+                ignore = (
+                    None
+                    if base_entry is None
+                    else _override_ignore_code(member, member_key, base_entry[1], base_entry[2])
+                )
+                kept.append(replace(member, type_ignore=ignore))
+        extra[class_id] = kept
+
+    view_lines: list[str] = []
+    for indices, shapes in _view_member_groups(entries, _is_view_selector):
+        if shapes:
+            body = "; ".join(
+                _xsd_shape_guidance(shape, type_names, class_names) for shape in shapes
+            )
+            view_lines.append(f"{entries[indices[0]].selector._label()}: {body}")
+    return extra, view_lines
+
+
+def _is_view_selector(selector: Any) -> bool:
+    return selector.receiver == "view"
+
+
+def _render_view_guidance(lines: list[str] | tuple[str, ...]) -> str:
+    from pyxsd.introspection import _VIEW_GUIDANCE_HEADER
+
+    return "\n".join([f"# {_VIEW_GUIDANCE_HEADER}", *(f"#   {line}" for line in lines)])
 
 
 def _render_full(
-    schema: Schema, inventory: list[_StubClass], *, root_elements: frozenset[int] | None = None
+    schema: Schema,
+    inventory: list[_StubClass],
+    *,
+    root_elements: frozenset[int] | None = None,
+    extra_members: dict[int, list[_Member]] | None = None,
+    view_guidance: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Assembles the full stub document for *schema*.
 
@@ -1333,7 +1629,10 @@ def _render_full(
     result always ends in a newline.
     """
     names = {id(entry.cls): entry.name for entry in inventory}
-    class_blocks = [_render_class(entry, names) for entry in inventory]
+    extras = extra_members if extra_members is not None else {}
+    class_blocks = [
+        _render_class(entry, names, extras.get(id(entry.cls), ())) for entry in inventory
+    ]
     class_names = {entry.name for entry in inventory}
     aliases = _root_aliases(
         schema,
@@ -1367,6 +1666,8 @@ def _render_full(
     ]
     if body:
         sections.append(body)
+    if view_guidance:
+        sections.append(_render_view_guidance(view_guidance))
     return "\n\n".join(sections) + "\n"
 
 
@@ -1496,17 +1797,18 @@ def _example_class(inventory: list[_StubClass], aliases: list[_RootAlias]) -> st
     return "SchemaBase"
 
 
-def _render_class(entry: _StubClass, names: dict[int, str]) -> str:
+def _render_class(entry: _StubClass, names: dict[int, str], extra: Iterable[_Member] = ()) -> str:
     """Returns one class block, without a trailing newline.
 
     A note renders as a comment above the class; a documentation
     string and the class-level degradations
     (:func:`_class_degradations`: mixed content, wildcards, open
     content) render inside it. Members come in :func:`_members` order
-    (elements, attributes, overlay extensions); a class with no
-    members renders ``...``. Simple types additionally carry their
-    facets as comments, which is the only place a restriction's
-    constraints are visible in the stub.
+    (elements, attributes, overlay extensions) followed by resolved
+    direct mixin members in *extra*; a class with no members renders
+    ``...``. Simple types additionally carry their facets as comments,
+    which is the only place a restriction's constraints are visible
+    in the stub.
     """
     lines: list[str] = []
     if entry.note:
@@ -1514,7 +1816,7 @@ def _render_class(entry: _StubClass, names: dict[int, str]) -> str:
     lines.append(f"class {entry.name}({_stub_base(entry, names)}):")
     lines.extend(f"    # {warning}" for warning in _class_degradations(entry))
     lines.extend(_docstring_lines(entry))
-    members = _members(entry.cls, names, compact=False)
+    members = [*_members(entry.cls, names, compact=False), *extra]
     member_lines = _member_lines(members)
     lines.extend(member_lines)
     # Comment-only members (unusable accessor names) are not
@@ -1638,10 +1940,20 @@ def _member_lines(members: list[_Member]) -> list[str]:
             lines.append(_extension_line(member))
             continue
         line = f"    {member.name}: {member.annotation}"
-        if member.comment:
-            line += f"  # {member.comment}"
+        note = _member_note(member)
+        if note is not None:
+            line += f"  # {note}"
         lines.append(line)
     return lines
+
+
+def _member_note(member: _Member) -> str | None:
+    parts = []
+    if member.type_ignore is not None:
+        parts.append(f"type: ignore[{member.type_ignore}]")
+    if member.comment is not None:
+        parts.append(member.comment)
+    return "  # ".join(parts) if parts else None
 
 
 def _extension_line(member: _Member) -> str:
@@ -1663,8 +1975,9 @@ def _extension_line(member: _Member) -> str:
         line = f"    def {member.name}(self) -> {returns}: ..."
     else:
         line = f"    def {member.name}{params} -> {returns}: ..."
-    if member.comment:
-        line += f"  # {member.comment}"
+    note = _member_note(member)
+    if note is not None:
+        line += f"  # {note}"
     return line
 
 
@@ -1943,7 +2256,12 @@ class _Spelling:
 
 
 def _render_compact(
-    schema: Schema, inventory: list[_StubClass], *, root_elements: frozenset[int] | None = None
+    schema: Schema,
+    inventory: list[_StubClass],
+    *,
+    root_elements: frozenset[int] | None = None,
+    extra_members: dict[int, list[_Member]] | None = None,
+    view_guidance: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Assembles the compact agent view for *schema*.
 
@@ -1963,10 +2281,14 @@ def _render_compact(
     entries_by_id = {id(entry.cls): entry for entry in inventory}
     aliases = _root_aliases(schema, names, element_ids=root_elements)
     root_names = {alias.type_name for alias in aliases if alias.type_name is not None}
+    extras = extra_members if extra_members is not None else {}
     rendered: list[tuple[_StubClass, list[_Member]]] = []
     skipped: list[_StubClass] = []
     for entry in inventory:
-        members = _members(entry.cls, names, compact=True)
+        members = [
+            *_members(entry.cls, names, compact=True),
+            *extras.get(id(entry.cls), ()),
+        ]
         if (
             root_elements is None
             and entry.name not in root_names
@@ -2012,6 +2334,8 @@ def _render_compact(
         sections.append("\n\n".join(blocks))
     if roots_line is not None:
         sections.append(roots_line)
+    if view_guidance:
+        sections.append(_render_view_guidance(view_guidance))
     return "\n\n".join(sections) + "\n"
 
 

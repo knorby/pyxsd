@@ -8,9 +8,10 @@
       "distribution": null,
       "distribution_version": null,
       "entry_point": null,
+      "manifest_id": "demo/lock",
       "manifest_path": null,
       "manifest_revision": "1",
-      "sha256": "6f010b8259b85777e253a590b0590afe06c2222d63f4984db2f9a6d507e424ce",
+      "sha256": "6e2f267d67189b0fbae4002062dd3600bc9628792e5c51216939c2c4f37b4d76",
       "source_id": "lock.toml"
     }
   },
@@ -23,6 +24,13 @@
   "profile": {
     "id": "catalog:demo/profile/locked@1",
     "manifest": "lock.toml"
+  },
+  "records": {
+    "dependencies": [],
+    "formula": null,
+    "resource_refs": {},
+    "transforms": [],
+    "transports": {}
   },
   "resources": {
     "catalog:demo/resource/archive@1": {

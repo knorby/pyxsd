@@ -79,6 +79,17 @@ before input is read. See the [RELAX NG guide](https://pyxsd.knorby.com/relax-ng
    Counts are aggregate; issue details page via `page.next_cursor`. Cursors are
    bound to the query result and current input generation. Valid documents return
    `report: null` and create no report artifact; invalid documents retain one.
+   Extended calls pass catalog `target` (XML schema or native JSON/YAML/TOML target;
+   mutually exclusive with `schema_ref`) or policy narrowing fields
+   (`extension_validation`, `collections`, `rule_ids`, etc.): read `base_valid`,
+   `rules_valid`, and `effective_valid` separately (`valid` stays the grammar
+   verdict) and `extension` (`status`, `outcome`, `counts`, `complete`,
+   `required_incomplete`, `reason`, `remediation`, `offset`, and paged `issues`).
+   Nonempty rule findings — even warnings-only ones on valid XML — are retained
+   in the full findings report at `extension.report` while `report` stays `null`
+   on base success. Active rules require launch `trusted-local` and
+   `--trust-extension` grants; `extension_validation: "off"` runs clean and
+   reports `disabled`.
 4. `pyxsd_query_document` follows an issue to its exact occurrence: repeated
    nodes are identified by same-name sibling indexes in `location.path`, and
    `result: "subtree"` takes an exact slice of the captured original bytes, not
@@ -91,9 +102,20 @@ before input is read. See the [RELAX NG guide](https://pyxsd.knorby.com/relax-ng
    UTF-8. An unaddressable occurrence reports a per-result `source_unavailable`
    fault with null data/span rather than falling back to serialization. Summary
    results keep their old shape.
+   Supply `location` instead of `xpath` (exactly one of the two) with a finding's
+   `location` (or `pyxsd_explain_issue`'s `query.location`) to resolve exact `path` steps plus
+   optional `attribute`/`source` without XPath escaping: `location_status`
+   reports `bound`, `attribute` (with lexical `attribute.value`), or `missing`
+   (`results: []`, `page.total: 0`).
 5. `pyxsd_explain_issue` gives curated guidance. Pass the retained report
    artifact to inspect one exact issue; reports remain readable after session
    inputs are released.
+   For retained rule findings (`phase: "extension"`), pass a global `issue_index`
+   (`extension.offset` plus position on the page for full findings reports):
+   `pyxsd_explain_issue` returns `issue`, `guidance`, `link` (spec URL), `locations` (primary
+   plus related), `related_locations`, `rule`, and `query` without reloading
+   suppliers or re-running rules. Mismatched `code` fails `invalid_argument`;
+   out-of-range indexes fail `not_found`.
 6. When a schema reference explicitly uses `"namespaces": "legacy"`, call
    `pyxsd_inspect_schema` with `view: "diagnostics"` and inspect
    `namespace_probe`. It compiles the default strict handling only to measure
@@ -112,6 +134,34 @@ invalid documents. When resource limits are enabled, split at
 Use the singular tool for paged diagnostics. Missing uploaded inputs, malformed XML, and schema-group
 failures return item faults; source-tree capture failures may reject a whole batch.
 Missing-input fault details include `role`, `path`, and `missing`.
+
+Extended `pyxsd_validate_documents` runs pass item `target`, batch `target`, or shared policy
+narrowing: each member adds `base_valid`, `rules_valid`, `effective_valid`,
+`extension` statuses and rule `counts`, and `detail_ref` to that member's retained
+full findings report (explainable with `pyxsd_explain_issue` after release). Item faults stay
+per item; plain clean successes still write no report artifact.
+
+### Trusted operations and explainable validation sequence
+
+Discovery → call → validation → explanation:
+
+1. `pyxsd_capabilities` (`data.extensions` policy, grants, and `validation`
+   availability), then `pyxsd_describe_operations` with `target` (or `schema_ref`) to read advertised
+   `operation_id`s, signatures, `rules`, `claims`, and `remediation` without
+   importing a supplier.
+2. `pyxsd_call_operation` with `operation_id`, structured `arguments`, and `select` (XML) or
+   `pointers` (native RFC 6901), with `many: true` for zero/many matches. Requires
+   `trusted-local` and a launch grant. Request narrowing fields only narrow launch
+   policy; grants and supplier import paths are never tool inputs.
+3. `pyxsd_validate_document` with `target` or `extension_validation` (`report` keeps rule errors
+   non-blocking; `enforce` sets `effective_valid: false` on rule violations).
+4. Release the workspace, then call `pyxsd_explain_issue` on `extension.report` (or batch
+   `detail_ref`) and `pyxsd_query_document` with `location` on a fresh copy of the same bytes.
+
+Standards-only counterpart: omit `target` and narrowing fields so clean XML
+grammar validation runs without importing suppliers. Standalone Schematron always
+uses `pyxsd_schematron_validate` or `pyxsd_schematron_validate_documents`, never
+`pyxsd_validate_document`.
 
 `not_found` means an input is missing; `schema_incomplete` means a required
 include/import is missing; `invalid_schema` means schema errors. These are not

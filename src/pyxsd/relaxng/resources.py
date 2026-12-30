@@ -366,6 +366,16 @@ class ResourceLoader:
         applied.  One canonical resource keeps the syntax it was first
         loaded as; a compilation never mixes the two.
         """
+        return self._load(source, purpose=purpose, syntax=syntax, read_base=None)
+
+    def _load(
+        self,
+        source: ResourceSource | ET.Element,
+        *,
+        purpose: ResourcePurpose,
+        syntax: ResourceSyntax,
+        read_base: str | None,
+    ) -> SchemaResource:
         checked = validate_purpose(purpose)
         checked_syntax = _validate_syntax(syntax)
         requested = self._requested_id(source)
@@ -374,7 +384,7 @@ class ResourceLoader:
             if cached is not None:
                 self._check_cached_syntax(cached, checked_syntax)
                 return cached
-        data = self._read(source, requested, checked)
+        data = self._read(source, requested, checked, base=read_base)
         canonical = self._canonical_id(data, requested)
         existing = self._resources.get(canonical)
         if existing is not None:
@@ -449,7 +459,12 @@ class ResourceLoader:
             self._check_cached_syntax(cached, containing.syntax)
             resource = cached
         else:
-            resource = self.load(canonical, syntax=containing.syntax)
+            resource = self._load(
+                canonical,
+                purpose="schema",
+                syntax=containing.syntax,
+                read_base=self._dependency_base(containing.canonical_id),
+            )
         self._record_reference(
             containing_id=containing.canonical_id,
             reference=reference,
@@ -508,14 +523,33 @@ class ResourceLoader:
             return MEMORY_SOURCE
         return f"<memory#{self._anonymous}>"
 
+    def _dependency_base(self, containing_id: str) -> str | None:
+        """Return the optional policy binding base for an archive dependency.
+
+        Like ``policy_compilation``, this uses a private capability hook so
+        policies without ``_pyxsd_dependency_base`` keep ``base=None`` on
+        dependency reads. A policy that implements the hook binds only
+        identities it recognizes (such as archive members), never arbitrary
+        ``base=None`` URLs.
+        """
+        if self._policy is None:
+            return None
+        hook = getattr(self._policy, "_pyxsd_dependency_base", None)
+        if hook is None:
+            return None
+        result: str | None = hook(containing_id)
+        return result
+
     def _read(
         self,
         source: ResourceSource | ET.Element,
         requested: str | None,
         purpose: ResourcePurpose,
+        *,
+        base: str | None = None,
     ) -> ResourceData:
         if self._policy is not None:
-            return read_resource(source, self._policy, purpose=purpose)
+            return read_resource(source, self._policy, purpose=purpose, base=base)
         if isinstance(source, ET.Element):
             raise ResourcePolicyError("an unverified Element cannot bypass resource policy parsing")
         if isinstance(source, (str, os.PathLike)):

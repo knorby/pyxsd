@@ -17,10 +17,18 @@ spelling, and the untyped data export never change because of a policy.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import IO, TYPE_CHECKING, Any, Literal, overload
 
 from pyxsd.exceptions import ValidationError
+from pyxsd.extension_policy import ExtensionPolicy, _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
+from pyxsd.extension_views import (
+    _attach_native_extensions,
+    _native_methods_at,
+    _native_view_at,
+    _snapshot_native_extensions,
+)
 from pyxsd.locations import DataLocation
 from pyxsd.schemaless.data_pointers import pointer_syntax
 from pyxsd.schemaless.errors import JsonParseError, ScalarTypeError
@@ -29,6 +37,7 @@ from pyxsd.schemaless.json_values import (
     JsonLimits,
     NativeJsonValue,
     _AliasExpansion,
+    _container_items,
     _copy_alias_data,
     copy_native_data,
     decode_json,
@@ -40,6 +49,7 @@ from pyxsd.schemaless.json_xdm import (
     _scalar_text,
     _ScalarValue,
     _schema_scalar_text,
+    escape_pointer_segment,
     json_to_xdm,
 )
 from pyxsd.schemaless.types import (
@@ -57,6 +67,9 @@ from pyxsd.xsd_data_types import qname_context
 if TYPE_CHECKING:
     from referencing.jsonschema import SchemaRegistry
 
+    from pyxsd.extension_views import AppliedSchema, NativeView, _NativeViewSelection
+    from pyxsd.extensions import Extensions
+    from pyxsd.operations import ExtensionInventory
     from pyxsd.resource_policy import ResourcePolicy
     from pyxsd.schemaless.document import SchemalessDocument
     from pyxsd.schemaless.json_schema import SchemaOccurrence, _AppliedSchema
@@ -107,7 +120,7 @@ def _typed_scalar(
         ) from exc
 
 
-class JsonDocument:
+class JsonDocument(_ValidationOwner):
     """One native JSON value with an optional JSON Schema validation report.
 
     ``source`` is the recorded input name (``"<memory>"`` for anonymous text,
@@ -123,8 +136,10 @@ class JsonDocument:
     _types: TypePolicy
     _report: ValidationReport
     _applied_schema: _AppliedSchema | None = None
+    _has_json_schema: bool = False
     _format_typing: bool = False
     _alias_expansion: _AliasExpansion | None = None
+    _native_extensions: _NativeViewSelection | None = None
     source: str
 
     def __init__(
@@ -162,6 +177,9 @@ class JsonDocument:
     def report(self) -> ValidationReport:
         """The document's report, empty when built without JSON Schema guidance."""
         return self._report
+
+    def _extension_base_report(self) -> ValidationReport | None:
+        return self._report if self._has_json_schema else None
 
     @property
     def is_valid(self) -> bool:
@@ -206,7 +224,7 @@ class JsonDocument:
         subtree and raise :class:`~pyxsd.schemaless.errors.YamlLimitError`
         if it exceeds the projection's export budget.
         """
-        selected = resolve_pointer(self._value, pointer)
+        selected = self._select(pointer)
         if typed:
             if self._alias_expansion is not None:
                 if not self._types.pins:
@@ -216,6 +234,25 @@ class JsonDocument:
         if isinstance(selected, (dict, list)):
             return self._copy_data(selected)
         return selected
+
+    def _select(self, pointer: str) -> NativeJsonValue:
+        """Resolve an exact pointer without copying or adapting the value."""
+        return resolve_pointer(self._value, pointer)
+
+    def view_at(self, pointer: str) -> NativeView:
+        """Return the read-only view for an exact RFC 6901 pointer.
+
+        The pointer may select the root or a present null. Invalid or
+        unresolved pointers raise the same errors as :meth:`value_at`.
+        """
+        return _native_view_at(self, pointer)
+
+    def methods_at(self, pointer: str) -> ExtensionInventory:
+        """Describe winning view members and operations without executing them.
+
+        Pointer lookup and errors are the same as for :meth:`view_at`.
+        """
+        return _native_methods_at(self, pointer)
 
     def to_data(self) -> NativeJsonValue:
         """Return a deep copy of the native value.
@@ -403,6 +440,52 @@ class JsonDocument:
             return ()
         return self._applied_schema.occurrences_at(pointer)
 
+    def _schema_applications_at(self, pointer: str) -> tuple[tuple[AppliedSchema, ...], bool]:
+        if self._applied_schema is None or not self.is_valid:
+            return (), False
+        occurrences = self._applied_schema.occurrences_at(pointer)
+        if self._applied_schema.has_application_gaps(pointer):
+            return (), False
+        applications = dict.fromkeys(
+            occurrence._application
+            for occurrence in occurrences
+            if occurrence._application is not None
+        )
+        return tuple(applications), True
+
+    def _missing_schema_applications(
+        self, required: set[AppliedSchema]
+    ) -> tuple[set[AppliedSchema], bool]:
+        if self._applied_schema is None or not self.is_valid:
+            return required, False
+        self._check_alias_expansion()
+        complete = True
+        for pointer in self._occurrence_pointers():
+            applications, covered = self._schema_applications_at(pointer)
+            required.difference_update(applications)
+            complete &= covered
+            if not required:
+                break
+        return required, complete
+
+    def _occurrence_pointers(self) -> Iterator[str]:
+        """Visit occurrences in document order without copying native containers."""
+        yield ""
+        stack = (
+            [("", _container_items(self._value))] if isinstance(self._value, (dict, list)) else []
+        )
+        while stack:
+            parent, members = stack[-1]
+            try:
+                key, value = next(members)
+            except StopIteration:
+                stack.pop()
+                continue
+            pointer = f"{parent}/{escape_pointer_segment(str(key))}"
+            yield pointer
+            if isinstance(value, (dict, list)):
+                stack.append((pointer, _container_items(value)))
+
     def _schema_candidates(self, pointer: str, value: _ScalarValue) -> tuple[str, ...]:
         return tuple(
             dict.fromkeys(
@@ -495,6 +578,8 @@ def from_data(
     resource_policy: ResourcePolicy | None = None,
     format_assertion: bool = False,
     format_typing: bool = False,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> JsonDocument:
     """Copy host data into a new native JSON document.
 
@@ -508,8 +593,10 @@ def from_data(
     *types* is the document's scalar policy for typed reads and XDM
     conversion; the default is
     :meth:`~pyxsd.schemaless.types.TypePolicy.native`, which preserves every
-    native scalar kind. For the optional schema arguments, see :func:`from_json`.
+    native scalar kind. For schema and pointer view options, see :func:`from_json`.
     """
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "json")
     data = copy_native_data(value, limits=limits)
     return _build_document(
         data,
@@ -522,6 +609,8 @@ def from_data(
         resource_policy,
         format_assertion,
         format_typing,
+        selection,
+        policy,
     )
 
 
@@ -536,6 +625,8 @@ def from_json(
     resource_policy: ResourcePolicy | None = None,
     format_assertion: bool = False,
     format_typing: bool = False,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> JsonDocument:
     """Decode JSON text, bytes, or a stream into a new native JSON document.
 
@@ -572,7 +663,17 @@ def from_json(
     ``double``, and ``byte`` or ``contentEncoding: base64`` reuse their XSD
     SimpleTypes. It never changes validation, native storage, or JSON output,
     and unsupported or rejected values keep their native interpretation.
+
+    *extensions* freezes the JSON selection before reading input and binds
+    mixins to exact pointers or proven schema applications on
+    :meth:`JsonDocument.view_at`. A required selector with no proven match
+    raises :class:`~pyxsd.PyXSDError` at load; incomplete schema coverage is
+    reported separately from a definite miss.
+    *extension_policy* controls published operations and additive validation.
+    JSON Schema diagnostics remain in :attr:`JsonDocument.report`.
     """
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "json")
     source_name = _source_name(source)
     try:
         value = decode_json(source, limits=limits)
@@ -589,6 +690,8 @@ def from_json(
         resource_policy,
         format_assertion,
         format_typing,
+        selection,
+        policy,
     )
 
 
@@ -603,6 +706,8 @@ def _build_document(
     resource_policy: ResourcePolicy | None,
     format_assertion: bool,
     format_typing: bool,
+    selection: _NativeViewSelection | None,
+    policy: ExtensionPolicy,
 ) -> JsonDocument:
     document = JsonDocument._from_owned(value, source=source, types=types)
     document._format_typing = format_typing
@@ -619,6 +724,16 @@ def _build_document(
             format_assertion=format_assertion,
         )
         document._report, document._applied_schema = guidance._evaluate(value)
+        document._has_json_schema = True
+    _attach_native_extensions(document, selection)
+    if selection is not None:
+        selection.validate_required_schemas(document)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+        typed=document._applied_schema is not None,
+    )
     return document
 
 

@@ -1,11 +1,9 @@
 """Declare catalog records in native TOML and resolve verified resources offline.
 
-A version-1 catalog manifest declares six record kinds in declarative TOML:
-resources, schemas, formats, profiles, transforms, and providers. A
-version-2 manifest keeps those tables and adds three: formulas state a typed
-conversion contract, implementations are authored ways to satisfy one, and
-requirements name what an execution environment needs. :func:`resolve_formula`
-checks every implementation chain of one formula without probing any tool.
+A version-1 catalog manifest declares catalog records in declarative TOML and
+requires a clean package-relative logical ``manifest_id``. :func:`resolve_formula`
+resolves one formula's ports, profile, resources, and requirements without
+probing any tool.
 Explicit sources are the default; installed entry points are enumerated only
 by :meth:`Catalog.discover`. Resolution is deterministic: canonical records
 are indexed before named overrides and aliases, so source enumeration order
@@ -65,13 +63,19 @@ __all__ = [
     "CatalogResourcePolicy",
     "CatalogSettings",
     "CatalogSource",
+    "CollectionDefault",
+    "CollectionSelection",
+    "ExtensionClaim",
+    "ExtensionCollection",
+    "ExtensionDecision",
+    "ExtensionGrant",
+    "ExtensionIndex",
+    "ExtensionScope",
     "FetchMode",
     "FileCatalogSource",
     "FormatRecord",
     "FormulaPreflight",
     "FormulaRecord",
-    "ImplementationMode",
-    "ImplementationRecord",
     "LayeredSettings",
     "LockChange",
     "LockUpdate",
@@ -97,6 +101,7 @@ __all__ = [
     "RequirementRecord",
     "ResolutionStep",
     "ResolvedArchive",
+    "ResolvedExtensions",
     "ResolvedFormula",
     "ResolvedProfile",
     "ResolvedResource",
@@ -107,20 +112,30 @@ __all__ = [
     "ResourceRecord",
     "ResourceUnavailable",
     "ResourceVerificationError",
+    "SchemaAcquisition",
+    "SchemaBinding",
     "SchemaRecord",
+    "SchemaResolver",
+    "SchemaSource",
     "SettingsOverride",
     "SetupCandidate",
     "SetupInstruction",
     "SetupMode",
     "SetupProvider",
     "SetupReport",
+    "SetupResource",
+    "SetupRoute",
+    "SetupRouteStep",
+    "TransformMode",
     "TransformRecord",
     "UnsupportedCatalogEntry",
+    "VerifiedGrammar",
     "VerifiedResourceStore",
     "XmlCatalog",
     "XmlCatalogLimits",
     "XmlCatalogResolver",
     "build_bundle",
+    "core_catalog_source",
     "import_bundle",
     "install_bundle",
     "load_release_index",
@@ -156,6 +171,18 @@ if TYPE_CHECKING:
         ResourceVerificationError,
         UnsupportedCatalogEntry,
     )
+    from pyxsd.catalog.extension_resolution import (
+        ExtensionDecision,
+        ResolvedExtensions,
+        VerifiedGrammar,
+    )
+    from pyxsd.catalog.extensions import (
+        CollectionDefault,
+        CollectionSelection,
+        ExtensionClaim,
+        ExtensionCollection,
+        ExtensionIndex,
+    )
     from pyxsd.catalog.fetch import ResourceFetcher
     from pyxsd.catalog.formulas import ResolvedFormula, resolve_formula
     from pyxsd.catalog.ids import CatalogId, CatalogKind, CatalogRef
@@ -170,6 +197,7 @@ if TYPE_CHECKING:
     )
     from pyxsd.catalog.overlays import (
         AddAction,
+        ExtensionScope,
         ProfileOverlay,
         RemoveAction,
         ReplaceAction,
@@ -183,6 +211,9 @@ if TYPE_CHECKING:
         SetupMode,
         SetupProvider,
         SetupReport,
+        SetupResource,
+        SetupRoute,
+        SetupRouteStep,
     )
     from pyxsd.catalog.records import (
         ActionSpec,
@@ -190,8 +221,6 @@ if TYPE_CHECKING:
         CatalogRecord,
         FormatRecord,
         FormulaRecord,
-        ImplementationMode,
-        ImplementationRecord,
         ManifestProvenance,
         NativeScalar,
         NativeValue,
@@ -200,7 +229,11 @@ if TYPE_CHECKING:
         ProviderRecord,
         RequirementRecord,
         ResourceRecord,
+        SchemaAcquisition,
+        SchemaBinding,
         SchemaRecord,
+        SchemaResolver,
+        TransformMode,
         TransformRecord,
         validate_archive_entry,
     )
@@ -213,9 +246,11 @@ if TYPE_CHECKING:
         ResourceOrigin,
         VerifiedResourceStore,
     )
+    from pyxsd.catalog.schema_source import SchemaSource
     from pyxsd.catalog.settings import (
         CatalogLayer,
         CatalogSettings,
+        ExtensionGrant,
         FetchMode,
         LayeredSettings,
         SettingsOverride,
@@ -226,6 +261,7 @@ if TYPE_CHECKING:
         ManifestOffer,
         ManifestStream,
         PackageCatalogSource,
+        core_catalog_source,
     )
 
 
@@ -248,6 +284,20 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import release
 
         return getattr(release, name)
+    if name in (
+        "CollectionDefault",
+        "CollectionSelection",
+        "ExtensionClaim",
+        "ExtensionCollection",
+        "ExtensionIndex",
+    ):
+        from pyxsd.catalog import extensions
+
+        return getattr(extensions, name)
+    if name in ("ExtensionDecision", "ResolvedExtensions", "VerifiedGrammar"):
+        from pyxsd.catalog import extension_resolution
+
+        return getattr(extension_resolution, name)
     if name == "CatalogResourcePolicy":
         from pyxsd.catalog import policy
 
@@ -267,6 +317,9 @@ def __getattr__(name: str) -> Any:
         "SetupMode",
         "SetupProvider",
         "SetupReport",
+        "SetupResource",
+        "SetupRoute",
+        "SetupRouteStep",
     ):
         from pyxsd.catalog import preflight
 
@@ -299,7 +352,14 @@ def __getattr__(name: str) -> Any:
         from pyxsd.catalog import manifest
 
         return getattr(manifest, name)
-    if name in ("AddAction", "ProfileOverlay", "RemoveAction", "ReplaceAction", "ResolvedProfile"):
+    if name in (
+        "AddAction",
+        "ExtensionScope",
+        "ProfileOverlay",
+        "RemoveAction",
+        "ReplaceAction",
+        "ResolvedProfile",
+    ):
         from pyxsd.catalog import overlays
 
         return getattr(overlays, name)
@@ -333,8 +393,6 @@ def __getattr__(name: str) -> Any:
         "CatalogRecord",
         "FormatRecord",
         "FormulaRecord",
-        "ImplementationMode",
-        "ImplementationRecord",
         "ManifestProvenance",
         "NativeScalar",
         "NativeValue",
@@ -343,13 +401,21 @@ def __getattr__(name: str) -> Any:
         "ProviderRecord",
         "RequirementRecord",
         "ResourceRecord",
+        "SchemaAcquisition",
+        "SchemaBinding",
         "SchemaRecord",
+        "SchemaResolver",
+        "TransformMode",
         "TransformRecord",
         "validate_archive_entry",
     ):
         from pyxsd.catalog import records
 
         return getattr(records, name)
+    if name == "SchemaSource":
+        from pyxsd.catalog import schema_source
+
+        return schema_source.SchemaSource
     if name == "Catalog":
         from pyxsd.catalog import registry
 
@@ -357,6 +423,7 @@ def __getattr__(name: str) -> Any:
     if name in (
         "CatalogLayer",
         "CatalogSettings",
+        "ExtensionGrant",
         "FetchMode",
         "LayeredSettings",
         "SettingsOverride",
@@ -370,6 +437,7 @@ def __getattr__(name: str) -> Any:
         "ManifestOffer",
         "ManifestStream",
         "PackageCatalogSource",
+        "core_catalog_source",
     ):
         from pyxsd.catalog import sources
 

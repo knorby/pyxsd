@@ -8,6 +8,7 @@ from enum import StrEnum, auto
 from types import MappingProxyType
 from typing import TypeAlias, cast
 
+import pyxsd as _pyxsd
 import pyxsd.pipeline as _pipeline
 from pyxsd.pipeline.adapters import BindingView, ValidationReport
 from pyxsd.pipeline.documents import OccurrenceSet, PipelineDocument, ValidatedXdmView
@@ -27,6 +28,7 @@ _EMPTY_REPORT = ValidationReport()
 # Python 3.15 dataclasses inspect leading qualified names for ClassVar and
 # InitVar. Keep the receipt reference lazy during that inspection.
 _OptionalReceipt: TypeAlias = "_pipeline.SinkReceipt | None"
+_OptionalExtensionValidation: TypeAlias = "_pyxsd.ExtensionValidation | None"
 
 
 class ActionStatus(StrEnum):
@@ -76,6 +78,17 @@ def _binding_views(value: object, field: str) -> tuple[BindingView, ...]:
         if type(entry) is not BindingView:
             raise TypeError(f"{field} must contain BindingView values")
     return cast(tuple[BindingView, ...], entries)
+
+
+def _validation_slots(value: object, field: str) -> tuple[_OptionalExtensionValidation, ...]:
+    entries = _items(value, field)
+    if any(entry is not None for entry in entries):
+        from pyxsd.extension_validation import ExtensionValidation
+
+        for entry in entries:
+            if entry is not None and type(entry) is not ExtensionValidation:
+                raise TypeError(f"{field} must contain ExtensionValidation or None values")
+    return cast(tuple[_OptionalExtensionValidation, ...], entries)
 
 
 def _attempts(value: object, field: str) -> tuple[FallbackAttempt, ...]:
@@ -162,10 +175,10 @@ class RunProvenance:
     intermediate formats from source through target, and the provider probes
     observed while planning and executing. Observed provider versions are
     diagnostics only; they never enter a catalog lock.
-    Formula routes also record the formula and implementation IDs, the
-    concrete transform IDs, verified ``(name, resource ID, digest)`` entries,
-    the selected transport when there is a single representative mode,
-    and the transport of each step in chain order.
+    Formula routes record the formula ID, the concrete discovered transform
+    IDs, verified ``(name, resource ID, digest)`` entries, the selected
+    transport when there is a single representative mode, and the transport of
+    each step in chain order.
     """
 
     plan_identity: str
@@ -176,7 +189,6 @@ class RunProvenance:
     intermediate_formats: tuple[FormatRef, ...] = ()
     provider_probes: tuple[_provider_base.ProviderProbe, ...] = ()
     formula_id: str | None = None
-    implementation_id: str | None = None
     transform_ids: tuple[str, ...] = ()
     formula_resources: tuple[tuple[str, str, str], ...] = ()
     transport: str | None = None
@@ -191,7 +203,7 @@ class RunProvenance:
             object.__setattr__(self, "route_id", _name(self.route_id, "route_id"))
         object.__setattr__(self, "intermediate_formats", _formats(self.intermediate_formats))
         object.__setattr__(self, "provider_probes", _probes(self.provider_probes))
-        for name in ("formula_id", "implementation_id", "transport"):
+        for name in ("formula_id", "transport"):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, _name(value, name))
@@ -218,9 +230,10 @@ class ActionResult:
     its adapter; a validation, import, or bind with zero occurrences, a group,
     and a fallback complete without an adapter call of their own.
 
-    ``report`` is the common projected report. ``native_reports`` and
-    ``views`` keep one slot per fan-out outcome in order, with ``None`` for an
-    outcome that produced no native report or view. ``binding`` is set only
+    ``report`` is the common projected report. ``native_reports``,
+    ``views`` and ``validations`` keep one slot per fan-out outcome in order,
+    with ``None`` for an outcome that produced no native report, view, or
+    independent extension validation. ``binding`` is set only
     when exactly one binding was produced, while ``bindings`` keeps all of
     them. ``occurrences`` holds the set produced by a select or import action,
     or the occurrences forwarded by a validation action.
@@ -237,6 +250,7 @@ class ActionResult:
     report: ValidationReport
     native_reports: tuple[object, ...]
     views: tuple[ValidatedXdmView | None, ...]
+    validations: tuple[_OptionalExtensionValidation, ...]
     binding: BindingView | None
     bindings: tuple[BindingView, ...]
     occurrences: OccurrenceSet | None
@@ -254,6 +268,7 @@ class ActionResult:
         report: ValidationReport = _EMPTY_REPORT,
         native_reports: Iterable[object] = (),
         views: Iterable[ValidatedXdmView | None] = (),
+        validations: Iterable[_OptionalExtensionValidation] = (),
         binding: BindingView | None = None,
         bindings: Iterable[BindingView] = (),
         occurrences: OccurrenceSet | None = None,
@@ -296,6 +311,7 @@ class ActionResult:
         object.__setattr__(self, "report", report)
         object.__setattr__(self, "native_reports", _items(native_reports, "native_reports"))
         object.__setattr__(self, "views", _view_slots(views, "views"))
+        object.__setattr__(self, "validations", _validation_slots(validations, "validations"))
         object.__setattr__(self, "binding", binding)
         object.__setattr__(self, "bindings", copied_bindings)
         object.__setattr__(self, "occurrences", occurrences)
@@ -362,9 +378,12 @@ class PipelineResult:
     Mappings are read-only snapshots. ``actions`` iterates in evaluation
     completion order, including blocked and skipped actions. Gate nodes
     have no record; they are evaluated at the transform and named in its
-    reason if they block it. ``native_reports`` and ``views`` are keyed by every executed
-    validation action; a validation executed with zero occurrences is keyed
-    with an empty tuple. ``bindings`` holds one binding per bind action that
+    reason if they block it. ``native_reports``, ``views`` and
+    ``validations`` are keyed by every executed validation action; a
+    validation executed with zero occurrences is keyed with an empty tuple,
+    and ``validations`` keeps one optional T09 stage result per fan-out slot
+    with ``None`` when an outcome carries no extension validation.
+    ``bindings`` holds one binding per bind action that
     produced exactly one. ``outputs`` maps each decided sink's node ID to
     its :class:`OutputArtifact`, in ascending ID order.
     """
@@ -377,6 +396,7 @@ class PipelineResult:
     report: ValidationReport
     native_reports: Mapping[str, tuple[object, ...]]
     views: Mapping[str, tuple[ValidatedXdmView | None, ...]]
+    validations: Mapping[str, tuple[_OptionalExtensionValidation, ...]]
     bindings: Mapping[str, BindingView]
     outputs: Mapping[str, OutputArtifact]
     provenance: RunProvenance
@@ -394,6 +414,7 @@ class PipelineResult:
         bindings: Mapping[str, BindingView],
         outputs: Mapping[str, OutputArtifact],
         provenance: RunProvenance,
+        validations: Mapping[str, Iterable[_OptionalExtensionValidation]] | None = None,
     ) -> None:
         if type(validity) is not Validity:
             raise TypeError("validity must be a Validity")
@@ -419,6 +440,13 @@ class PipelineResult:
         for key, entries in _mapping(views, "views").items():
             copied_views[_name(key, "views key")] = _view_slots(entries, "views value")
 
+        copied_validations: dict[str, tuple[_OptionalExtensionValidation, ...]] = {}
+        if validations is not None:
+            for key, entries in _mapping(validations, "validations").items():
+                copied_validations[_name(key, "validations key")] = _validation_slots(
+                    entries, "validations value"
+                )
+
         copied_bindings: dict[str, BindingView] = {}
         for key, binding in _mapping(bindings, "bindings").items():
             name = _name(key, "bindings key")
@@ -442,6 +470,7 @@ class PipelineResult:
         object.__setattr__(self, "report", report)
         object.__setattr__(self, "native_reports", MappingProxyType(copied_reports))
         object.__setattr__(self, "views", MappingProxyType(copied_views))
+        object.__setattr__(self, "validations", MappingProxyType(copied_validations))
         object.__setattr__(self, "bindings", MappingProxyType(copied_bindings))
         object.__setattr__(self, "outputs", MappingProxyType(dict(sorted(copied_outputs.items()))))
         object.__setattr__(self, "provenance", provenance)

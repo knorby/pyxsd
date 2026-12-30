@@ -144,6 +144,9 @@ class FakeProvider:
             remediation,
         )
 
+    def supports_transport(self, transport, policy):
+        return transport == "in-process"
+
     def transform(self, record, *, resources, context):
         return FakeTransform(self.calls, str(record.id), context.output_format)
 
@@ -192,6 +195,7 @@ def make_facade(
     manifest.write_text(
         f"""
 catalog_version = 1
+manifest_id = "pipeline/test_facade_routes/1"
 namespace = "demo"
 manifest_revision = "1"
 
@@ -852,7 +856,7 @@ def test_run_route_identity_mismatches_are_refused(tmp_path, variant):
         candidate = route
     else:
         changed = document
-        candidate = replace(route, steps=())
+        candidate = replace(route, steps=(), step_transports=())
     with pytest.raises(RoutePlanningError) as caught:
         scene.pipeline.run_route(candidate, changed)
     assert caught.value.code == "route-identity-mismatch"

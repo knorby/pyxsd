@@ -23,6 +23,7 @@ import anyio
 from pydantic import JsonValue
 
 from .config import Limits
+from .contracts import ArtifactRef
 from .errors import ToolError
 from .storage import Storage
 
@@ -319,6 +320,60 @@ class OutputStore:
         finally:
             if opened:
                 os.close(opened[0][1])
+
+    async def put_json(
+        self,
+        value: object,
+        *,
+        name: str,
+        kind: str,
+        metadata: dict[str, JsonValue] | None = None,
+    ) -> OutputRef:
+        """Store one JSON-compatible value as a canonical ``application/json`` artifact.
+
+        :raises ToolError: If *value* is not JSON encodable with finite numbers
+            or fails the ordinary output name/kind/byte budgets.
+        """
+        try:
+            content = json.dumps(
+                value, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise ToolError("invalid_argument", "Output value is not JSON") from exc
+        return await self.put_bytes(
+            content,
+            name=name,
+            media_type="application/json",
+            kind=kind,
+            metadata=metadata,
+        )
+
+    async def read_ref(self, ref: ArtifactRef, *, chunk_bytes: int | None = None) -> bytes:
+        """Read a full referenced artifact and verify its declared size and digest.
+
+        Reads in bounded ``result_bytes`` (or *chunk_bytes*) ranges so large
+        retained reports never require a single oversized IPC read. Stored
+        metadata (size and digest) is verified with ``get`` before any read —
+        including zero-byte references — so forged or stale references raise
+        ``not_found`` instead of returning unverified bytes.
+        """
+        if not isinstance(ref, ArtifactRef):
+            raise ToolError("invalid_argument", "Invalid artifact reference")
+        budget = self.limits.result_bytes if chunk_bytes is None else chunk_bytes
+        if budget is not None and budget <= 0:
+            raise ToolError("invalid_argument", "Artifact read chunk must be positive")
+        stored = await self.get(ref.id)
+        if stored.size != ref.size or stored.digest != ref.digest:
+            raise ToolError("not_found", "Artifact reference does not match retained content")
+        if ref.size == 0:
+            return b""
+        if budget is None:
+            return await self.read(ref.id, offset=0, length=ref.size)
+        chunks = [
+            await self.read(ref.id, offset=offset, length=min(budget, ref.size - offset))
+            for offset in range(0, ref.size, budget)
+        ]
+        return b"".join(chunks)
 
     async def read(self, artifact_id: str, *, offset: int, length: int | None) -> bytes:
         _, content = await self.read_with_ref(artifact_id, offset=offset, length=length)

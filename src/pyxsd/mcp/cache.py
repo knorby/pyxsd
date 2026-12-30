@@ -30,6 +30,9 @@ from .errors import ToolError
 from .safe_io import validate_paths
 
 if TYPE_CHECKING:
+    from pyxsd.extension_policy import ExtensionPolicy
+    from pyxsd.extensions import Extensions
+
     from .worker_protocol import XsltPreviewOperation
 
 CompiledSchema = Schema | RelaxNGSchema
@@ -117,23 +120,50 @@ def _reject_relaxng_xsd_options(request: CompileRequest) -> None:
         )
 
 
-def compile_schema_ref(request: CompileRequest, policy: InputResourcePolicy) -> CompiledSchema:
+def compile_schema_ref(
+    request: CompileRequest,
+    policy: InputResourcePolicy,
+    *,
+    extensions: "Extensions | None" = None,
+    extension_policy: "ExtensionPolicy | None" = None,
+) -> CompiledSchema:
     """Compile one cache request with the language it explicitly names.
 
     This is the only cached worker compiler dispatch. RELAX NG reads every
     resource through *policy* and receives the cache's fixed budgets; it never
     receives XML parser overrides, custom datatype factories, or the XSD
-    compiler's options.
+    compiler's options. ``extensions`` and ``extension_policy`` are accepted
+    only for uncached trusted compilation; :class:`SchemaCache` never passes
+    them, so cached entries remain standards-only.
     """
     if request.schema_ref.format == "relax-ng":
         _reject_relaxng_xsd_options(request)
+        if extensions is None and extension_policy is None:
+            return relaxng_compiler.compile(
+                "/workspace/" + request.schema_ref.source.path,
+                resource_policy=policy,
+                limits=relaxng_limits_for_mcp(policy.limits),
+            )
         return relaxng_compiler.compile(
             "/workspace/" + request.schema_ref.source.path,
             resource_policy=policy,
             limits=relaxng_limits_for_mcp(policy.limits),
+            extensions=extensions,
+            extension_policy=extension_policy,
         )
     options = request.schema_ref.options
     mode = ParseModes.LAX if options.binding == "lax" else ParseModes.STRICT
+    if extensions is None and extension_policy is None:
+        return Schema.compile(
+            "/workspace/" + request.schema_ref.source.path,
+            mode=mode.replace(namespaces=options.namespaces),
+            xsd_version=options.xsd_version,
+            namespace_schemas={
+                k: "/workspace/" + v.path for k, v in options.namespace_schemas.items()
+            },
+            schema_location_pairs=[(ns, path) for ns, path in request.hints],
+            resource_policy=policy,
+        )
     return Schema.compile(
         "/workspace/" + request.schema_ref.source.path,
         mode=mode.replace(namespaces=options.namespaces),
@@ -141,6 +171,8 @@ def compile_schema_ref(request: CompileRequest, policy: InputResourcePolicy) -> 
         namespace_schemas={k: "/workspace/" + v.path for k, v in options.namespace_schemas.items()},
         schema_location_pairs=[(ns, path) for ns, path in request.hints],
         resource_policy=policy,
+        extensions=extensions,
+        extension_policy=extension_policy,
     )
 
 

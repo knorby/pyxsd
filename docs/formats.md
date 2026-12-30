@@ -27,9 +27,9 @@ remain outside the base `pyxsd` requirements.
 | `DocxImportAdapter` (`pyxsd.formats.docx`) | `xs:base64Binary` atomic or base64 text node | WordprocessingML main part as `xdm-document`; media type `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | `DocxPackageInfo` with `main_part`, `PackageRelationship` tuple, and binary `FormatRef` | Base installation |
 | `EpubImportAdapter` (`pyxsd.formats.epub`) | `xs:base64Binary` atomic or base64 text node | Selected OPF package document as `xdm-document`; media type `application/epub+zip` | `EpubPackageInfo` with metadata, manifest, spine, guide, navigation, and mimetype issues | Base installation |
 | `MxlImportAdapter` (`pyxsd.formats.mxl`) | `xs:base64Binary` atomic or base64 text node | First MusicXML rootfile as `xdm-document`; score media type `application/vnd.recordare.musicxml+xml`; `MXL_FORMAT` | `MxlPackageInfo` with `rootfile`, `root_name`, `mimetype`, and issue codes | Base installation; package media type `application/vnd.recordare.musicxml` |
-| `HtmlImportAdapter` (`pyxsd_catalog.adapters.html5lib`) | Text node or genuine `xs:string`/`xs:untypedAtomic` atomic | Recovered XHTML-namespaced XDM as `xdm-document`; media type `text/html`; `HTML_FORMAT` | `HtmlImportReport` with parser version, encoding evidence, and located `HtmlImportIssue` values | `pyxsd-catalog[html5lib]` (`html5lib>=1.1`) |
+| `HtmlImportAdapter` (`pyxsd_catalog.html.adapters.html5lib`) | Text node or genuine `xs:string`/`xs:untypedAtomic` atomic | Recovered XHTML-namespaced XDM as `xdm-document`; media type `text/html`; `HTML_FORMAT` | `HtmlImportReport` with parser version, encoding evidence, and located `HtmlImportIssue` values | `pyxsd-catalog[html5lib]` (`html5lib>=1.1`) |
 | `YamlImportAdapter` (`pyxsd.pipeline`) | Text node or `xs:string`/`xs:untypedAtomic` atomic | Native YAML value as XDM with `application/yaml` and representation `xdm-sequence` | `YamlDocument` and its source report | `pyxsd[yaml]` (`PyYAML>=6`) |
-| `PandocProvider` → `PandocImportAdapter` / `PandocExportAdapter` (`pyxsd_catalog.adapters.pandoc`) | One text, binary, or XML item for import; validated Pandoc AST map for export | `PANDOC_AST_FORMAT` (`application/vnd.pandoc.ast+json`, representation `xdm-map`) or caller target | Result document provenance and adapter diagnostics | Installed Pandoc 3 or later, explicit `cli` transport |
+| `PandocProvider` → `PandocImportAdapter` / `PandocExportAdapter` / `PandocJsonToXmlAdapter` / `PandocXmlToJsonAdapter` (`pyxsd_catalog.pandoc.adapters`) | One text, binary, or XML item for import; validated Pandoc AST map or XML AST document for export | `PANDOC_AST_FORMAT` (`application/vnd.pandoc.ast+json`, representation `xdm-map`), `PANDOC_XML_AST_FORMAT` (`application/vnd.pandoc.ast+xml`, representation `xdm-document`), or caller target | Result document provenance and adapter diagnostics | Installed Pandoc 3 or later (3.8 with `xml` reader and writer for the XML AST edges), explicit `cli` transport |
 
 Adapter IDs are part of run provenance: `import.docx.xdm`, `import.epub.xdm`,
 `import.musicxml.mxl`, `import.html5.xdm`, `import.yaml.document`, and
@@ -224,7 +224,7 @@ candidate explicitly or pass `source_format=`, as described in {doc}`pipelines`.
 
 Use `pyxsd.formats.xhtml` to inspect an XHTML tree and package it with a
 stylesheet and caller-supplied assets. This works with the base installation;
-no official catalog or renderer is required. Recognition identifies an
+no catalog distribution or renderer is required. Recognition identifies an
 `html` root in the XHTML namespace and reports the head, title, metadata, and
 literal references with available source locations. It does not validate XHTML
 conformance. Parse the input as XML; use the separate HTML5 recovery adapter
@@ -283,18 +283,18 @@ without reading the filesystem or the network.
 
 ## Recover HTML5 through the catalog
 
-`HtmlImportAdapter` in `pyxsd_catalog.adapters.html5lib` is the catalog's
-optional HTML recovery path. Installing the catalog extra
-`pyxsd-catalog[html5lib]` (`html5lib>=1.1`) provides the provider entry point
-`pyxsd_catalog.adapters.html5lib:provider` and capability `parse.html5.xdm`
-described by the official records:
+`HtmlImportAdapter` in `pyxsd_catalog.html.adapters.html5lib` is the
+`pyxsd-catalog` distribution's optional HTML recovery path. Installing the
+extra `pyxsd-catalog[html5lib]` (`html5lib>=1.1`) provides the provider entry
+point `pyxsd_catalog.html.adapters.html5lib:provider` and capability
+`parse.html5.xdm`, described by the installed records:
 
-- `catalog:pyxsd.official/format/html@1` — representation `xdm-document`,
+- `catalog:pyxsd-catalog/format/html@1` — representation `xdm-document`,
   media type `text/html`, extensions `html` and `htm`;
-- `catalog:pyxsd.official/provider/html5lib@adapter-1` — distribution
+- `catalog:pyxsd-catalog/provider/html5lib@1` — distribution
   `pyxsd-catalog`, entry point `html5lib`, capability `parse.html5.xdm`;
-- `catalog:pyxsd.official/requirement/html5lib-python@1` — Python extra
-  `html5lib` on `pyxsd-catalog`, reporting setup remediation as
+- `catalog:pyxsd-catalog/requirement/html5lib-python@1` — Python extra
+  `html5lib` on `pyxsd-catalog`, reporting display-only setup remediation as
   `pyxsd-catalog[html5lib]`.
 
 `HtmlImportAdapter` has adapter ID `import.html5.xdm` and accepts a text node
@@ -323,12 +323,12 @@ naming `pyxsd-catalog[html5lib]` and raises `CapabilityUnavailable` on import.
 The catalog package, adapter module, and provider construct without importing
 html5lib or renderers, and importing them never adds an HTML parser to the
 base installation. The catalog distribution has no base dependencies; its
-optional extras are listed in `catalog/pyproject.toml`.
+optional extras name installable Python backends only.
 
 ```python
 from pyxsd.pipeline import AdapterContext, DocumentProvenance, Occurrence, SourceRef
 from pyxsd.xdm import XdmAtomic
-from pyxsd_catalog.adapters.html5lib import HtmlImportAdapter
+from pyxsd_catalog.html.adapters.html5lib import HtmlImportAdapter
 
 origin = DocumentProvenance(SourceRef("page.html"))
 occurrence = Occurrence(
@@ -341,7 +341,7 @@ occurrence = Occurrence(
 )
 html_outcome = HtmlImportAdapter().import_occurrence(occurrence, AdapterContext("import"))
 assert html_outcome.document.format.media_type == "text/html"
-assert html_outcome.document.tree.root_element.name == ("{http://www.w3.org/1999/xhtml}html")
+assert html_outcome.document.tree.root_element.name == "{http://www.w3.org/1999/xhtml}html"
 assert html_outcome.native.issues
 ```
 
@@ -350,36 +350,50 @@ assert html_outcome.native.issues
 The catalog records describe Pandoc as an executable-backed provider, not a
 Python dependency:
 
-- `catalog:pyxsd.official/format/pandoc-ast@1` — representation `xdm-map`,
-  media type `application/vnd.pandoc.ast+json`;
-- `catalog:pyxsd.official/provider/pandoc@adapter-1` — distribution
+- `catalog:pyxsd-catalog/format/pandoc-ast@1` — the schema-validated XML AST,
+  representation `xdm-document`, media type `application/vnd.pandoc.ast+xml`
+  with an unnamespaced `Pandoc` root and its `api-version` attribute;
+- `catalog:pyxsd-catalog/format/pandoc-json@1` — the JSON AST,
+  representation `xdm-map`, media type `application/vnd.pandoc.ast+json`; the
+  two AST representations are distinct nodes joined only by explicit conversion
+  edges;
+- `catalog:pyxsd-catalog/provider/pandoc@1` — distribution
   `pyxsd-catalog`, entry point `pandoc`, capability `transform.pandoc`;
-- `catalog:pyxsd.official/requirement/pandoc@1` — non-Python requirement for
-  executable `pandoc` version `>=3`, with display-only setup guidance.
+- `catalog:pyxsd-catalog/requirement/pandoc@1` — non-Python requirement for
+  executable `pandoc` version `>=3`, and
+  `catalog:pyxsd-catalog/requirement/pandoc-xml@1` — executable `pandoc`
+  version `>=3.8` with the `xml` reader and writer, both with display-only
+  setup guidance.
 
-The provider entry point is `pyxsd_catalog.adapters.pandoc:provider`, exported
+The provider entry point is `pyxsd_catalog.pandoc.adapters:provider`, exported
 as `PandocProvider`; `PandocProvider`, `PandocLimits`, `PandocImportAdapter`,
-`PandocExportAdapter`, `PANDOC_AST_FORMAT`, and `PANDOC_XML_AST_FORMAT` are its
-public module names.
+`PandocExportAdapter`, `PandocJsonToXmlAdapter`, `PandocXmlToJsonAdapter`,
+`PANDOC_AST_FORMAT`, and `PANDOC_XML_AST_FORMAT` are its public module names.
 `PandocProvider` probes an explicit absolute `paths["pandoc"]` or `pandoc` on
-`PATH` with bounded `--version`, `--list-input-formats`, and
-`--list-output-formats` commands. It requires Pandoc 3 or later and reports
-the observed version plus observed input and output format tokens as
-diagnostics; an observed `pdf` token does not advertise a PDF capability.
-Only the explicit `cli` transport is supported, and the provider is available
-only on POSIX hosts. It never installs Pandoc or falls back to another
-provider. Missing or failed probes return remediation, and transport or
-setting failures are operational errors.
+`PATH` with a bounded observation of its version and supported reader and
+writer tokens. It requires Pandoc 3 or later and reports the observed
+version plus observed input and output format tokens as diagnostics; an
+observed `pdf` token does not advertise a PDF capability. Only the explicit
+`cli` transport is supported, and the provider is available only on POSIX
+hosts. It never installs Pandoc or falls back to another provider. Missing or
+failed probes return remediation, and transport or setting failures are
+operational errors.
 
-Conversion uses only `--sandbox`, `--from=<reader>`, `--to=<writer>`, `-o -`,
-and optional `--standalone`. The child process runs without a shell in a fresh
-temporary working directory with an empty curated environment, and stdin
-receives the source bytes or serialized AST. A JSON AST conversion names
-`json` as exactly one endpoint. Import reads the configured source format and asks
-Pandoc to write `json`, producing an XDM map with `PANDOC_AST_FORMAT` and the
-observed `pandoc-api-version` such as `1.23`. Export requires a Pandoc AST map
-whose API version matches any declared target version, serializes it through
-native JSON conversion, and asks Pandoc to write the caller's target format.
+Each catalog transform edge is one Pandoc invocation: a reader edge turns a
+source format into an AST node and a writer edge turns an AST node into a
+target format, so every declared reader composes with every declared writer
+without authored conversion chains. Conversions use only `--sandbox`,
+`--from=<reader>`, `--to=<writer>`, `-o -`, and optional `--standalone`. The
+child process runs without a shell in a fresh temporary working directory
+with an empty curated environment, and stdin receives the source bytes or
+serialized AST. A JSON AST conversion names `json` as exactly one endpoint.
+Import reads the configured source format and asks Pandoc to write `json`,
+producing an XDM map with `PANDOC_AST_FORMAT` and the observed
+`pandoc-api-version` such as `1.23`. The XML reader and writer edges
+(`requirement/pandoc-xml@1`) instead write and validate the schema-backed
+`PANDOC_XML_AST_FORMAT` document. Export requires a Pandoc AST whose API
+version matches any declared target version, serializes it through native
+JSON conversion, and asks Pandoc to write the caller's target format.
 
 | Target representation | Result |
 | --- | --- |
@@ -391,20 +405,12 @@ native JSON conversion, and asks Pandoc to write the caller's target format.
 Import accepts one text node, string atomic, base64 binary atomic, or XML
 document/element serialized with the existing serializer.
 
-Allowed `TransformRecord.settings` are restricted to:
-
-| Setting | Accepted form |
-| --- | --- |
-| `from` and `to` | Explicit lowercase format tokens `[a-z][a-z0-9_]*`; readers and writers must be observed by the probe |
-| `standalone` | Boolean, default `false`, adding `--standalone` |
-| `extensions` | Tuple/list of `+name` or `-name` tokens, appended to the source reader on import or target writer on export |
-| `limits` | Mapping of `PandocLimits` field names; execution budgets may only lower them |
-| `schema` | Verified validation grammar resource reference for the XML AST path |
-
-Unknown settings, filters, Lua filters, templates, defaults files, includes,
-`extract-media`, resource paths, URLs, extra arguments, non-boolean
-`standalone`, invalid tokens, and `pdf` or `chunkedhtml` writers are rejected
-before a process starts. `PandocLimits` bounds each conversion:
+Allowed `TransformRecord.settings` are restricted to `from` and `to` format
+tokens, `standalone`, `extensions`, `limits`, and the verified `schema`
+resource of the XML AST edges. Filters, Lua filters, templates, defaults files,
+includes, `extract-media`, resource paths, URLs, extra arguments, and `pdf` or
+`chunkedhtml` writers are rejected before a process starts. `PandocLimits`
+bounds each conversion:
 
 | Field | Default | Bound |
 | --- | --- | --- |
@@ -422,42 +428,46 @@ passed to Pandoc, and there is no automatic installation.
 
 ### XHTML to DOCX through a validated XML AST
 
-The `catalog:pyxsd.official/formula/xhtml-docx@1` formula converts XHTML to
-DOCX. Its `catalog:pyxsd.official/implementation/xhtml-docx-pandoc@1`
-implementation uses the sandboxed `cli` transport with
-`catalog:pyxsd.official/requirement/pandoc-xml@1`: Pandoc 3.8 or later with
-both the `xml` reader and writer.
+The `catalog:pyxsd-catalog/formula/xhtml-docx@1` formula declares the goal
+XHTML to DOCX. No chain is authored: the planner discovers the route through
+the two atomic edges that connect `format/xhtml@1` to `format/docx@1` through
+`format/pandoc-ast@1`, and both use the sandboxed `cli` transport with
+`catalog:pyxsd-catalog/requirement/pandoc-xml@1`.
 
-1. `catalog:pyxsd.official/transform/xhtml-to-pandoc-ast@1` reads `html` and
-   writes standalone `xml`. The intermediate
-   `catalog:pyxsd.official/format/pandoc-ast@2` is an `xdm-document`
-   (`application/vnd.pandoc.ast+xml`) with an unnamespaced `Pandoc` root and
-   its original `api-version` attribute.
-2. `catalog:pyxsd.official/transform/pandoc-ast-to-docx@1` reads `xml` and
-   writes `docx`. The result `catalog:pyxsd.official/format/docx@1` is `binary`
+1. `catalog:pyxsd-catalog/transform/xhtml-pandoc-ast@1` reads `html` and
+   writes standalone `xml`.
+2. `catalog:pyxsd-catalog/transform/pandoc-ast-docx@1` reads `xml` and
+   writes `docx`. The result `catalog:pyxsd-catalog/format/docx@1` is `binary`
    (`application/vnd.openxmlformats-officedocument.wordprocessingml.document`).
 
-Both steps validate the AST against
-`catalog:pyxsd.official/resource/pandoc-xml-validation-rnc@1`
+Both edges validate the AST against
+`catalog:pyxsd-catalog/resource/pandoc-xml-validation-rnc@2`
 (`application/relax-ng-compact-syntax`). This grammar adjusts the overlapping
 attribute wildcards in the byte-exact upstream
-`catalog:pyxsd.official/resource/pandoc-xml-rnc@3.8`, which the catalog
-retains for provenance under the same GPL-2.0-or-later license.
-The formula lock records the validation grammar pin. Each step records the
-grammar identity and digest, the Pandoc executable version, and the exact
-root API version in document provenance. `FormatRef.version` holds the
-dot-separated equivalent for the intermediate. Invalid XML, an invalid AST,
-a declared API-version mismatch, or missing XML support fails operationally
-without a JSON fallback.
+`catalog:pyxsd-catalog/resource/pandoc-xml-rnc@3.8`, which the catalog
+retains for provenance under the same GPL-2.0-or-later license. Both grammar
+records are separately distributed components: their archive carries upstream
+attribution, modification notice, and license text, and is never packaged in
+the wheel. A selection lock records the validation grammar pin. Each step
+records the grammar identity and digest, the Pandoc executable version, and
+the exact root API version in document provenance. `FormatRef.version` holds
+the dot-separated equivalent for the intermediate. Invalid XML, an invalid
+AST, a declared API-version mismatch, or missing XML support fails
+operationally without a JSON fallback. Pandoc's PDF writer is not declared as
+an edge; `catalog:pyxsd-catalog/requirement/pandoc-pdf-engine@1` records the
+display-only PDF-engine setup such a writer edge would need, and a missing
+PDF engine never blocks the DOCX, DocBook, LaTeX, or HTML routes.
+
+To inspect the provider without running a conversion:
 
 ```python
 from pyxsd.catalog import CatalogId
 from pyxsd.providers import ProviderContext
-from pyxsd_catalog.adapters.pandoc import PandocProvider
+from pyxsd_catalog.pandoc.adapters import PandocProvider
 
 probe = PandocProvider().probe(
     ProviderContext(
-        CatalogId.parse("catalog:pyxsd.official/provider/pandoc@adapter-1"),
+        CatalogId.parse("catalog:pyxsd-catalog/provider/pandoc@1"),
         {},
         (),
         {},
@@ -483,7 +493,7 @@ else:
 - {doc}`nvdl`: strict NVDL validation and opt-in candidate-local
   `NvdlExtensions.BIND_TRANSFORM` post-actions.
 - {doc}`rendering-examples`: catalog-backed MusicXML, BPMN, CityGML,
-  OpenDRIVE, and XRechnung example families and their `sources.toml` records.
+  OpenDRIVE, and XRechnung applications maintained in the catalog repository.
 - {doc}`pipelines` and {doc}`providers`: format inspection, route selection,
   and provider probes.
 - {doc}`pyxsd.formats API <autoapi/pyxsd/formats/index>`: generated signatures
@@ -494,6 +504,4 @@ else:
 
 ```sh
 uv run --no-sync pytest tests/formats tests/schemaless/test_yaml_documentation.py tests/pipeline/test_yaml_import.py -q
-PYXSD_REQUIRE_HTML5LIB=1 uv run --no-sync pytest tests/catalog/test_html5lib_adapter.py tests/formats/test_html.py -q
-PYXSD_REQUIRE_PANDOC=1 uv run --no-sync pytest tests/catalog/test_pandoc_adapter.py -q
 ```

@@ -93,7 +93,7 @@ def test_legacy_root_dispatch_unchanged():
 def test_pipeline_roots_dispatch_before_xml_parser(tmp_path):
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
+        'catalog_version = 1\nmanifest_id = "test_cli_stubs/1"\nnamespace = "demo"\nmanifest_revision = "1"\n\n'
         "[formats.ubl]\n"
         'revision = "1"\nrepresentation = "xdm-document"\nmedia_type = "application/xml"\n'
         'root_local_names = ["invoice"]\n',

@@ -147,7 +147,7 @@ def remote_catalog(tmp_path: Path, content: bytes = XSD_ROOT_ITEM.encode()):
     """A one-record remote catalog plus an empty verified store."""
     manifest = tmp_path / "catalog.toml"
     manifest.write_text(
-        'catalog_version = 1\nnamespace = "demo"\nmanifest_revision = "1"\n'
+        'catalog_version = 1\nmanifest_id = "nvdl/test_nvdl_policy/1"\nnamespace = "demo"\nmanifest_revision = "1"\n'
         "[resources.root]\n"
         'revision = "1"\n'
         f'url = "{ROOT_URL}"\n'

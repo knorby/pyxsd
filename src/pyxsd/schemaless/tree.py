@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from pyxsd._lexical import LexicalElement, LexicalRevision
 from pyxsd.locations import IssueLocation, PathStep
@@ -15,6 +15,7 @@ from pyxsd.schemaless.types import _PARSE_ERRORS, ScalarAdapter, TypePolicy, _in
 from pyxsd.xsd_data_types import _NCNAME, Integer, qname_context
 
 _STEP = re.compile(rf"/(@)?((?:\{{[^}}]+\}})?{_NCNAME})(?:\[([1-9][0-9]*)\])?")
+_Node = TypeVar("_Node")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,22 +58,35 @@ class _XmlPath:
             )
         )
 
-    def values(
-        self, root: SchemalessElement
-    ) -> Iterator[tuple[SchemalessElement, tuple[PathStep, ...], str | None]]:
-        """Find the matching lexical values and their exact paths in document order."""
+    def elements(
+        self,
+        root: _Node,
+        name_of: Callable[[_Node], str | None],
+        children_of: Callable[[_Node], Iterable[_Node]],
+    ) -> Iterator[tuple[_Node, tuple[PathStep, ...]]]:
+        """Find element occurrences and their exact paths in document order."""
         name, index = self.steps[0]
-        if name != root._name_ or index not in (None, 1):
+        if name != name_of(root) or index not in (None, 1):
             return
-        level: list[tuple[SchemalessElement, tuple[PathStep, ...]]] = [(root, (PathStep(name, 1),))]
+        level: list[tuple[_Node, tuple[PathStep, ...]]] = [(root, (PathStep(name, 1),))]
         for name, index in self.steps[1:]:
             level = [
                 (child, (*path, PathStep(name, position)))
                 for parent, path in level
-                for position, child in enumerate(_named_children(parent, name), start=1)
+                for position, child in enumerate(
+                    (child for child in children_of(parent) if name_of(child) == name), start=1
+                )
                 if index in (None, position)
             ]
-        for node, path in level:
+        yield from level
+
+    def values(
+        self, root: SchemalessElement
+    ) -> Iterator[tuple[SchemalessElement, tuple[PathStep, ...], str | None]]:
+        """Find the matching lexical values and their exact paths in document order."""
+        for node, path in self.elements(
+            root, lambda node: node._name_, lambda node: node._children_
+        ):
             value = _lexical_value(node, self.attribute)
             if self.attribute is None or value is not None:
                 yield node, path, value

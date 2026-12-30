@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("pydantic")
 
 from benchmarks import mcp_workflows as benchmark
-from examples.musicxml.common import sources as musicxml_sources
+from benchmarks import musicxml_schema
 
 from pyxsd.mcp.captures import InputPolicyError
 from pyxsd.mcp.config import Limits
@@ -48,10 +48,10 @@ def test_musicxml_policy_denial_is_an_explicit_unbenchmarked_result(tmp_path, mo
 
 
 def test_musicxml_missing_cache_points_to_existing_downloader(tmp_path, monkeypatch):
-    monkeypatch.setattr(musicxml_sources, "CACHE_ROOT", tmp_path / "empty-cache")
+    monkeypatch.setattr(musicxml_schema, "CACHE", tmp_path / "empty-cache")
     result = benchmark._musicxml_metrics(Limits(enforced=True))
     assert result["available"] is False
-    assert "examples/musicxml/download_sources.py" in result["reason"]
+    assert "tests.conformance.fetch musicxml" in result["reason"]
 
 
 def test_musicxml_cached_schema_is_benchmarked_without_unrelated_files(tmp_path, monkeypatch):
@@ -74,21 +74,16 @@ def test_musicxml_cached_schema_is_benchmarked_without_unrelated_files(tmp_path,
 
 
 def test_musicxml_workdir_uses_verified_materialization(tmp_path, monkeypatch):
-    archive = tmp_path / "archive"
-    (archive / "schema").mkdir(parents=True)
-    (archive / "schema" / "musicxml.xsd").write_text("<xs:schema/>", encoding="utf-8")
-    example = tmp_path / "repo" / "examples" / "musicxml"
-    example.mkdir(parents=True)
-    (example / "instance.xml").write_text("<score>ok</score>", encoding="utf-8")
+    from hashlib import sha256
 
-    @contextmanager
-    def materialize(name):
-        assert name == "musicxml-schema"
-        yield archive / "schema" / "musicxml.xsd"
-
-    monkeypatch.setattr(musicxml_sources, "materialize", materialize)
-    monkeypatch.setattr(benchmark, "ROOT", tmp_path / "repo")
+    (tmp_path / "musicxml.xsd").write_bytes(b"<xs:schema/>")
+    digest = sha256(b"<xs:schema/>").hexdigest()
+    monkeypatch.setattr(musicxml_schema, "CACHE", tmp_path)
+    monkeypatch.setattr(musicxml_schema, "UPSTREAM_DIGESTS", {"musicxml.xsd": digest})
+    monkeypatch.setattr(musicxml_schema, "LOCAL_ENTRY_DIGEST", digest)
     with benchmark._musicxml_workdir() as (root, schema_name):
-        assert root == archive
-        assert (root / "instance.xml").read_text(encoding="utf-8") == "<score>ok</score>"
+        assert root != tmp_path
+        assert (root / "instance.xml").read_bytes() == musicxml_schema.INSTANCE
+        assert (root / schema_name).read_bytes() == b"<xs:schema/>"
         assert schema_name == "schema/musicxml.xsd"
+    assert not root.exists()

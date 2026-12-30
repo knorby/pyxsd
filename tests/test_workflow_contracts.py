@@ -117,11 +117,30 @@ def test_locked_workflows_use_locked_resolution() -> None:
         assert checked > 0, f"{name}: no uv commands found"
 
 
-def test_ci_checks_both_lockfiles() -> None:
+def test_clean_environment_pytest_installs_include_timeout_plugin() -> None:
+    checked = 0
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        workflow = _load_workflow(path.name)
+        for job_name, job in workflow.get("jobs", {}).items():
+            if not isinstance(job, dict):
+                continue
+            for run in _values(job, "run"):
+                for line in run.splitlines():
+                    if "uv pip install" not in line or "pytest" not in line:
+                        continue
+                    assert "pytest-timeout" in line, (
+                        f"{path.name}:{job_name}: clean-env pytest install lacks pytest-timeout: "
+                        f"{line.strip()}"
+                    )
+                    checked += 1
+    assert checked >= 9
+
+
+def test_ci_checks_root_lockfile() -> None:
     lock = _load_workflow("ci.yml")["jobs"]["lock"]
     commands = [line.strip() for run in _values(lock, "run") for line in run.splitlines()]
     assert "uv lock --check" in commands
-    assert "(cd catalog && uv lock --check)" in commands
+    assert not any("catalog" in command for command in commands)
 
 
 def test_current_mypy_is_one_dedicated_job() -> None:

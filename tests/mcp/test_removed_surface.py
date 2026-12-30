@@ -48,6 +48,13 @@ def test_obsolete_modules_and_symbols_are_absent():
         "pydantic",
         "arrow",
         "provider_env",
+        "operations",
+        "extension_validation",
+        "collections",
+        "operation_ids",
+        "rule_ids",
+        "exclude",
+        "extension_grants",
     }
 
 

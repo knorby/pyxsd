@@ -15,12 +15,15 @@ them explicitly without rewriting the lexical stores.
 from __future__ import annotations
 
 import os.path
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, cast
 
 from pyxsd._lexical.xml_writer import serialize_lexical
 from pyxsd.document import Document
 from pyxsd.exceptions import PyXSDError
+from pyxsd.extension_policy import _OFF
+from pyxsd.locations import IssueLocation, NodeLookup
 from pyxsd.schemaless.errors import ScalarTypeError
 from pyxsd.schemaless.profile import DocumentProfile, ProfileLimits, _xml_profile
 from pyxsd.schemaless.tree import SchemalessElement, _pinned_value, _XmlPath
@@ -36,8 +39,13 @@ from pyxsd.xdm.errors import XdmInputError
 from pyxsd.xdm.nodes import XdmDocument
 
 if TYPE_CHECKING:
+    from pyxsd._extension_selection import ExtensionRegistration, ExtensionSnapshot
     from pyxsd.data_conversion.contracts import Fidelity, FormatName, JsonValue
-    from pyxsd.schemaless.nodes import _CompiledNodeMapping
+    from pyxsd.schemaless.nodes import (
+        _CompiledNodeMapping,
+        _SchemalessSelection,
+        _SchemalessXmlSelection,
+    )
     from pyxsd.source_spans import SourceIndex
     from pyxsd.xdm.document import _NodeState
     from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
@@ -54,6 +62,9 @@ class SchemalessDocument(Document):
     ``source_index`` is the byte index for that source (``None`` for a
     caller-built tree). ``report_current`` is true only while the report still
     describes the tree: a lexical edit or a transform wrapper makes it stale.
+    A parse given ``extensions`` retains that frozen ``xml`` selection on
+    revalidation and for document inspection; a transformed result deliberately
+    drops occurrence views until revalidated.
     """
 
     root: SchemalessElement
@@ -72,8 +83,17 @@ class SchemalessDocument(Document):
         xml_limits: XmlLimits | None = None,
         _xdm_baseline: _BoundSnapshot | None = None,
         _node_mapping: _CompiledNodeMapping | None = None,
+        _extension_config: _SchemalessSelection | None = None,
+        _xml_extensions: _SchemalessXmlSelection | None = None,
     ) -> None:
-        super().__init__(schema=None, root=root, source=source, report=report)
+        self._extension_config = _extension_config
+        super().__init__(
+            schema=None,
+            root=root,
+            source=source,
+            report=report,
+            _xml_extensions=_xml_extensions,
+        )
         self.source_index = source_index
         self._capture_source = capture_source
         self._report_current = report_current
@@ -100,6 +120,57 @@ class SchemalessDocument(Document):
         build its XDM view from the serialized lexical tree.
         """
         return cls(root, None, report, _node_mapping=node_mapping)
+
+    @property
+    def extension_snapshot(self) -> ExtensionSnapshot | None:
+        """The frozen XML extension registrations supplied at parse time, if any."""
+        config = self._extension_config
+        return None if config is None else config.snapshot
+
+    @property
+    def unmatched_extensions(self) -> tuple[ExtensionRegistration, ...]:
+        """Optional direct selector registrations that matched no element.
+
+        Direct selectors are ``for_element`` and ``for_node``; required
+        registrations are checked separately at load and never reported here.
+        A transformed result without forwarded occurrence views reports no
+        computed matches until revalidated.
+        """
+        config = self._extension_config
+        selection = self._xml_extensions
+        if config is None or selection is None:
+            return ()
+        matched = selection.matched_indices
+        return tuple(
+            entry
+            for index, entry in enumerate(config.snapshot.registrations)
+            if entry.selector.kind in ("for_element", "for_node")
+            and not entry.selector.required
+            and index not in matched
+        )
+
+    def _extension_freshness(self) -> Callable[[], bool]:
+        root = self.root
+        types = root.revision.types
+        return lambda: self.root is root and self.report_current and root.revision.types is types
+
+    def locate(self, location: IssueLocation) -> NodeLookup:
+        """Resolve an exact element or lexical attribute of the current parse."""
+        from pyxsd.extension_views import _address, lexical_attribute
+
+        if self.report_current and location._owner in (None, self._location_token()):
+            try:
+                view = self.view_at(_address(location.path))
+            except (KeyError, ValueError):
+                pass
+            else:
+                if view.location.source == location.source:
+                    if location.attribute is None:
+                        return NodeLookup(location, view.node, "bound")
+                    value = lexical_attribute(view, location.attribute)
+                    if value is not None:
+                        return NodeLookup(location, value, "attribute")
+        return NodeLookup(location, None, "missing")
 
     @property
     def report_current(self) -> bool:
@@ -203,6 +274,8 @@ class SchemalessDocument(Document):
             xml_limits=self._xml_limits,
             types=self.root.revision.types,
             node_mapping=self._node_mapping,
+            _extension_config=self._extension_config,
+            _extension_policy=getattr(self, "_extension_policy", _OFF),
         )
         again.source = self.source
         return again
@@ -300,7 +373,7 @@ class SchemalessDocument(Document):
         if not isinstance(root, SchemalessElement):
             return root
         unchanged = root is self.root
-        return SchemalessDocument(
+        transformed = SchemalessDocument(
             root,
             cast("str | None", self.source) if unchanged else None,
             self._report,
@@ -311,4 +384,8 @@ class SchemalessDocument(Document):
             xml_limits=self._xml_limits,
             _xdm_baseline=self._xdm_baseline if unchanged else None,
             _node_mapping=self._node_mapping,
+            _extension_config=self._extension_config,
+            _xml_extensions=None,
         )
+        transformed._inherit_stale_validation(self)
+        return transformed

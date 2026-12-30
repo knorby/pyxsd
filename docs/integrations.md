@@ -24,7 +24,7 @@ the Python JSON Schema/OpenAPI workflows. Native schemaless XML, native JSON, an
 base path, while native YAML uses the optional `pyxsd[yaml]` extra
 (`PyYAML>=6`). Packaged DOCX/EPUB/MXL import runs in the base environment;
 catalog HTML recovery and sandboxed Pandoc routes live in the separate
-official catalog and may use `pyxsd-catalog[html5lib]` or an installed Pandoc
+`pyxsd-catalog` distribution and may use `pyxsd-catalog[html5lib]` or an installed Pandoc
 3+ executable as described in {doc}`formats`. The aggregate still does not enable trusted-local transform execution.
 
 The JSON Schema extra also supports checks on JSON text selected from XML in

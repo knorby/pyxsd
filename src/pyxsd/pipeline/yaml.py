@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pyxsd.namespaces import XSD_NS
 from pyxsd.pipeline.adapters import AdapterContext, ImportOutcome
@@ -19,7 +19,7 @@ YAML_FORMAT = FormatRef("application/yaml", representation="xdm-sequence")
 _STRING_ATOMICS = frozenset({f"{{{XSD_NS}}}string", f"{{{XSD_NS}}}untypedAtomic"})
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class YamlImportAdapter:
     """Import a text node or string atomic occurrence as a native YAML document.
 
@@ -28,7 +28,9 @@ class YamlImportAdapter:
     XDM sequence without implicit JSON or TOML conversion. The imported
     pipeline document uses the ``application/yaml`` format with the
     ``xdm-sequence`` representation and provenance whose direct parent is the
-    occurrence origin.
+    occurrence origin. Optional ``extensions`` and ``extension_policy`` freeze
+    a native selection attached only to the retained YAML document; its
+    configuration digest changes with that selection.
 
     :raises TypeError: If the occurrence or context has the wrong type.
     :raises ~pyxsd.pipeline.errors.AdapterExecutionError: If the selected item
@@ -40,8 +42,39 @@ class YamlImportAdapter:
     :raises ~pyxsd.pipeline.errors.CapabilityUnavailable: If PyYAML is missing.
     """
 
-    adapter_id: str = "import.yaml.document"
-    config_digest: str | None = None
+    adapter_id: str
+    config_digest: str | None
+    _extensions: object = field(default=None, repr=False, compare=False)
+
+    def __init__(
+        self,
+        adapter_id: str = "import.yaml.document",
+        config_digest: str | None = None,
+        *,
+        extensions: object = None,
+        extension_policy: object = None,
+    ) -> None:
+        frozen = None
+        choice = None
+        if extensions is not None or extension_policy is not None:
+            from pyxsd.pipeline.adapters import (
+                _extension_choice_digest,
+                _freeze_extension_builder,
+            )
+
+            frozen = _freeze_extension_builder(extensions, extension_policy)
+            choice = _extension_choice_digest(frozen)
+            if config_digest is None:
+                config_digest = choice
+            else:
+                import hashlib
+
+                config_digest = hashlib.sha256(
+                    f"{config_digest}\n{choice}".encode("ascii")
+                ).hexdigest()
+        object.__setattr__(self, "adapter_id", adapter_id)
+        object.__setattr__(self, "config_digest", config_digest)
+        object.__setattr__(self, "_extensions", frozen)
 
     def import_occurrence(self, occurrence: Occurrence, context: AdapterContext) -> ImportOutcome:
         """Import one selected YAML occurrence and retain its native document.
@@ -70,7 +103,12 @@ class YamlImportAdapter:
                 adapter_id=self.adapter_id,
                 reason="shape",
             )
-        native = from_yaml(text)
+        if self._extensions is not None:
+            from typing import Any, cast
+
+            native = from_yaml(text, extensions=cast(Any, self._extensions))
+        else:
+            native = from_yaml(text)
         provenance = DocumentProvenance(
             occurrence.origin.source, (occurrence.origin,), action_id=context.action_id
         )

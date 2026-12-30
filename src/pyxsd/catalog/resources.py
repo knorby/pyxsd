@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import importlib.resources
 import io
+import os
 import posixpath
 import stat
 import zipfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from hashlib import sha256
+from importlib.resources.abc import Traversable
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import IO
+from typing import IO, cast
 from urllib.parse import urlsplit
 
 from pyxsd.catalog.cache import ResourceCache, ResourceLimits, _publish
@@ -25,6 +27,7 @@ from pyxsd.catalog.records import (
     ManifestProvenance,
     PackageLocator,
     ResourceRecord,
+    _package_relative_path,
     _resource_url,
     validate_archive_entry,
 )
@@ -246,7 +249,9 @@ class VerifiedResourceStore:
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record is not file-backed.
-        :raises CatalogDefinitionError: A relative path has no anchor or escapes its base.
+        :raises CatalogDefinitionError: A relative path has no anchor or
+            escapes its base, or a package-backed record declares an
+            absolute path.
         :raises OSError: The path cannot be resolved.
         """
         _check_record(record, provenance)
@@ -269,7 +274,12 @@ class VerifiedResourceStore:
         relative path raises here without opening the file. A package-backed
         path stays lazy and is reported as
         ``package:<anchor>:<directory>/<path>``, or ``package:<anchor>:<path>``
-        when the locator directory is empty.
+        when the locator directory is empty; an absolute path under
+        package-backed evidence raises here, so a package never anchors a host
+        file. Reading a package member resolves it and rejects any symbolic
+        link that leaves the package root, on the final member or an
+        intermediate directory, before opening a host file; a contained
+        symbolic link inside the package is read through its resolved path.
         Direct bytes remain lazy. A selected ZIP member is verified on
         resolution and read again on access. Local and package reads never
         write the cache. When *content* is supplied, verify those bytes
@@ -277,7 +287,9 @@ class VerifiedResourceStore:
 
         :raises TypeError: An argument has the wrong type.
         :raises ValueError: The record declares no ``path``.
-        :raises CatalogDefinitionError: A relative path has no anchor or escapes its base.
+        :raises CatalogDefinitionError: A relative path has no anchor or
+            escapes its base, a package-backed record declares an absolute
+            path, or a package member resolves outside its package root.
         :raises OSError: The source cannot be read.
         :raises ResourceVerificationError: A pin, ZIP check, or byte limit fails.
         """
@@ -596,9 +608,16 @@ def _read_file(path: Path, record: ResourceRecord, limits: ResourceLimits, field
 
 
 def _package_path(path: str, provenance: ManifestProvenance | None) -> PackageLocator | None:
-    if provenance is not None and not Path(path).is_absolute():
-        return provenance.package
-    return None
+    """Return the package anchor of a package-backed path, or ``None`` for a file-backed one.
+
+    A package-backed provenance never anchors a host path: an absolute path
+    under it is a definition error even when the record itself was built
+    without that evidence and a caller supplies it here.
+    """
+    if provenance is None or provenance.package is None:
+        return None
+    _package_relative_path(path, provenance)
+    return provenance.package
 
 
 def _package_source(package: PackageLocator, path: str) -> str:
@@ -642,15 +661,70 @@ def _resolve_file_path(path: Path, provenance: ManifestProvenance | None) -> Pat
     return target
 
 
+def _filesystem_path(member: Traversable) -> Path | None:
+    """Return the filesystem path of *member*, or ``None`` for a virtual member."""
+    if not hasattr(member, "__fspath__"):
+        return None
+    return Path(os.fspath(cast("os.PathLike[str]", member)))
+
+
+def _is_symlink(resource: Traversable) -> bool:
+    """Return whether *resource* reports itself as a symbolic link."""
+    # ZIP paths require an existing archive entry before inspecting its mode.
+    if isinstance(resource, zipfile.Path) and not resource.exists():
+        return False
+    predicate = getattr(resource, "is_symlink", None)
+    return bool(predicate()) if callable(predicate) else False
+
+
+def _contained_package_member(
+    anchor: str, root: Traversable, parts: Sequence[str], label: str
+) -> Traversable:
+    """Return the package member at *parts* after verifying package containment.
+
+    Filesystem-backed members are resolved with every symbolic link on the
+    final member and each intermediate directory expanded, and the resolved
+    member must remain beneath the resolved package root; the resolved path is
+    returned so the read never follows a checked link again. Virtual
+    traversables such as zip-imported packages have no host path to resolve, so
+    a detectable ``is_symlink`` on the root, an intermediate node, or the member
+    is rejected instead. Nothing is opened.
+
+    :raises CatalogDefinitionError: The member resolves outside the package
+        root, or follows a detectable symbolic link on a virtual traversable.
+    """
+    node = root
+    nodes = [root]
+    for part in parts:
+        node = node.joinpath(part)
+        nodes.append(node)
+    root_path = _filesystem_path(root)
+    member_path = _filesystem_path(node)
+    if root_path is not None and member_path is not None:
+        resolved = Path(os.path.realpath(member_path))
+        if not resolved.is_relative_to(Path(os.path.realpath(root_path))):
+            raise CatalogDefinitionError(
+                f"package resource {label} resolves outside package {anchor}", path=("path",)
+            )
+        return resolved
+    if any(_is_symlink(candidate) for candidate in nodes):
+        raise CatalogDefinitionError(
+            f"package resource {label} must not follow a symlink", path=("path",)
+        )
+    return node
+
+
 def _read_package(
     package: PackageLocator,
     path: str,
     limits: ResourceLimits,
 ) -> bytes:
     root = importlib.resources.files(package.anchor)
-    if package.directory:
-        root = root.joinpath(*package.directory.split("/"))
-    member = root.joinpath(*path.split("/"))
+    parts = (
+        (*package.directory.split("/"), *path.split("/")) if package.directory else path.split("/")
+    )
+    joined = posixpath.join(package.directory, path) if package.directory else path
+    member = _contained_package_member(package.anchor, root, parts, f"{package.anchor}:{joined}")
     if not member.is_file():
         raise FileNotFoundError(f"package resource {package.anchor}:{path} is not a file")
     with member.open("rb") as stream:

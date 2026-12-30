@@ -5,7 +5,7 @@ XSD and RELAX NG bindings, Schematron validation, and schema-aware XSLT.
 
 from typing import TYPE_CHECKING
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 __all__ = [
     "XSD_NS",
@@ -13,9 +13,22 @@ __all__ = [
     "Base64Binary",
     "BindingPolicy",
     "Document",
+    "ExtensionInventory",
+    "ExtensionMember",
+    "ExtensionPolicy",
+    "ExtensionRegistration",
+    "ExtensionRule",
+    "ExtensionSelector",
+    "ExtensionSnapshot",
+    "ExtensionValidation",
+    "ExtensionValidationIncompleteError",
     "Extensions",
     "HttpClientTransport",
+    "LexicalValue",
     "NamespaceError",
+    "OperationParameter",
+    "OperationSpec",
+    "OperationType",
     "ParseModes",
     "PyXSDError",
     "PyXSDWarning",
@@ -32,9 +45,13 @@ __all__ = [
     "XPathError",
     "XmlLimits",
     "XmlParserPolicy",
+    "XmlView",
     "__version__",
     "compile",
+    "lexical_attribute",
+    "operation",
     "parse",
+    "validation_rule",
 ]
 
 if TYPE_CHECKING:
@@ -47,9 +64,31 @@ if TYPE_CHECKING:
         ValidationError,
         XPathError,
     )
-    from pyxsd.extensions import Extensions
+    from pyxsd.extension_policy import ExtensionPolicy
+    from pyxsd.extension_validation import (
+        ExtensionRule,
+        ExtensionValidation,
+        ExtensionValidationIncompleteError,
+        validation_rule,
+    )
+    from pyxsd.extension_views import XmlView, lexical_attribute
+    from pyxsd.extensions import (
+        ExtensionRegistration,
+        Extensions,
+        ExtensionSelector,
+        ExtensionSnapshot,
+    )
     from pyxsd.namespaces import XSD_NS
     from pyxsd.nodes import XMLNode
+    from pyxsd.operations import (
+        ExtensionInventory,
+        ExtensionMember,
+        LexicalValue,
+        OperationParameter,
+        OperationSpec,
+        OperationType,
+        operation,
+    )
     from pyxsd.remote import (
         AddressResolver,
         HttpClientTransport,
@@ -90,10 +129,39 @@ def __getattr__(name: str):
         from pyxsd import exceptions
 
         return getattr(exceptions, name)
-    if name == "Extensions":
-        from pyxsd.extensions import Extensions
+    if name in ("ExtensionRegistration", "ExtensionSelector", "ExtensionSnapshot", "Extensions"):
+        from pyxsd import extensions
 
-        return Extensions
+        return getattr(extensions, name)
+    if name == "ExtensionPolicy":
+        from pyxsd.extension_policy import ExtensionPolicy
+
+        return ExtensionPolicy
+    if name in (
+        "ExtensionRule",
+        "ExtensionValidation",
+        "ExtensionValidationIncompleteError",
+        "validation_rule",
+    ):
+        from pyxsd import extension_validation
+
+        return getattr(extension_validation, name)
+    if name in ("XmlView", "lexical_attribute"):
+        from pyxsd import extension_views
+
+        return getattr(extension_views, name)
+    if name in (
+        "ExtensionInventory",
+        "ExtensionMember",
+        "LexicalValue",
+        "OperationParameter",
+        "OperationSpec",
+        "OperationType",
+        "operation",
+    ):
+        from pyxsd import operations
+
+        return getattr(operations, name)
     if name in (
         "AddressResolver",
         "HttpClientTransport",

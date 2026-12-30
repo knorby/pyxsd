@@ -396,7 +396,11 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
             (PackageLocator(anchor), f"package:{anchor}:archive.zip"),
         ):
             provenance = ManifestProvenance(
-                "zip-package", sha256="0" * 64, manifest_revision="1", package=package
+                "zip-package",
+                sha256="0" * 64,
+                manifest_revision="1",
+                manifest_id="demo/archive",
+                package=package,
             )
             record = zip_record(content, url=None, path="archive.zip")
             selected = store.read_local(record, provenance=provenance)
@@ -417,6 +421,53 @@ def test_package_paths_use_traversables_from_a_zip_import(store, tmp_path, monke
     finally:
         sys.modules.pop(anchor, None)
     assert not list((store.cache.root / "members").iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "error", "message"),
+    [
+        ("absent.zip", FileNotFoundError, "is not a file"),
+        pytest.param(
+            "linked.zip",
+            CatalogDefinitionError,
+            "must not follow a symlink",
+            marks=pytest.mark.skipif(sys.version_info < (3, 13), reason="ZIP symlink detection"),
+        ),
+        pytest.param(
+            "dangling.zip",
+            CatalogDefinitionError,
+            "must not follow a symlink",
+            marks=pytest.mark.skipif(sys.version_info < (3, 13), reason="ZIP symlink detection"),
+        ),
+    ],
+)
+def test_zip_package_resource_distinguishes_missing_members_and_symlinks(
+    store, tmp_path, monkeypatch, name, error, message
+):
+    anchor = "_pyxsd_test_zip_links"
+    source = tmp_path / "package.zip"
+    content = zip_bytes([(FIRST, MAIN)])
+    with zipfile.ZipFile(source, "w") as package:
+        package.writestr(f"{anchor}/__init__.py", b"")
+        package.writestr(f"{anchor}/archive.zip", content)
+        for link, target in (("linked.zip", "archive.zip"), ("dangling.zip", "absent.zip")):
+            entry = zipfile.ZipInfo(f"{anchor}/{link}")
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+            package.writestr(entry, target)
+    monkeypatch.syspath_prepend(str(source))
+    provenance = ManifestProvenance(
+        "zip-package",
+        sha256="0" * 64,
+        manifest_revision="1",
+        manifest_id="demo/archive",
+        package=PackageLocator(anchor),
+    )
+    try:
+        with pytest.raises(error, match=message):
+            store.read_local(zip_record(content, url=None, path=name), provenance=provenance)
+    finally:
+        sys.modules.pop(anchor, None)
 
 
 def test_cached_archive_member_reauthorizes_member_and_materialize(store):

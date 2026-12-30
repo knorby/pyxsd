@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import FrozenInstanceError, asdict
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, asdict, replace
 from io import BytesIO
 from itertools import pairwise
 
@@ -66,6 +67,7 @@ from pyxsd.pipeline import (
     ValidatedXdmView,
     ValidationIssue,
     ValidationLocation,
+    ValidationOutcome,
     ValidationReport,
     Validity,
     XmlFileSink,
@@ -86,12 +88,17 @@ from pyxsd.pipeline.presentation import (
     ProviderProbeDTO,
     RemediationDTO,
     RouteDTO,
+    RuleDiagnosticDTO,
+    RuleLocationDTO,
+    SourceSpanDTO,
     SurfaceLimits,
+    ValidationLocationDTO,
     present_error,
     present_inspection,
     present_plan,
     present_result,
     present_routes,
+    present_validation_report,
 )
 from pyxsd.pipeline.routes import RouteCandidate, RoutePlanningError, RouteSet, RouteStep
 from pyxsd.providers.base import ProviderProbe
@@ -365,6 +372,8 @@ def _route(
     *,
     remediation: tuple[Remediation, ...] = (),
     probes: tuple[ProviderProbe, ...] = (),
+    eligibility: str = "eligible",
+    structural_remediation: tuple[Remediation, ...] = (),
 ) -> RouteCandidate:
     return RouteCandidate(
         route_id,
@@ -377,11 +386,230 @@ def _route(
         fidelity_rank=3,
         loss=("style",),
         total_cost=2,
+        step_transports=("in-process",),
+        eligibility=eligibility,  # type: ignore[arg-type]
+        structural_remediation=structural_remediation,
+    )
+
+
+def _ineligible(route_id: str) -> RouteCandidate:
+    structural = Remediation("transform catalog:demo/transform/convert@1 does not preserve lexical")
+    return _route(
+        route_id,
+        "blocked",
+        remediation=(structural,),
+        eligibility="ineligible",
+        structural_remediation=(structural,),
     )
 
 
 def _json(dto: object) -> str:
     return json.dumps(asdict(dto), allow_nan=False, sort_keys=True)
+
+
+def test_pipeline_rule_diagnostic_round_trip_preserves_sibling_locations() -> None:
+    from pyxsd import Extensions, validation_rule
+    from pyxsd.locations import ConstraintInfo
+    from pyxsd.schemaless import parse_xml
+    from pyxsd.validation import IssueSeverity
+    from pyxsd.validation import ValidationIssue as Finding
+
+    extensions = Extensions(collection="demo:svg", revision="2")
+
+    @validation_rule("cycle", requires="lexical")
+    def cycle(doc):
+        first = doc.view_at("/svg/use[1]").location
+        return [
+            Finding(
+                IssueSeverity.ERROR,
+                "svg.circular-use",
+                "Reference cycle",
+                location=doc.view_at("/svg/use[2]").location,
+                location_precision="container",
+                related_locations=(first,),
+                constraint=ConstraintInfo("acyclic", [], ["#a", "#b", "#a"]),
+                details={
+                    "link": "https://example.test/svg#refs",
+                    "guidance": "Change one reference.",
+                    "observed": ["#a", "#b", "#a"],
+                    "expected": "x" * 5000,
+                },
+            ),
+            Finding(IssueSeverity.ERROR, "", "Malformed finding"),
+        ]
+
+    extensions.for_document(cycle)
+    doc = parse_xml(b"<svg><use/><use/></svg>", extensions=extensions)
+    base = doc.report.to_dict()
+    native = doc.validation.report.to_dict()
+    outcome = ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+    assert replace(outcome, native_document=doc).report is outcome.report
+    assert outcome.report.issues[0].location.path[-1].index == 2
+    action = _action("v", report=outcome.report, validations=(doc.validation,))
+    result = _result({"v": action}, report=outcome.report)
+    dto = present_validation_report(outcome.report)
+    payload = json.loads(_json(dto))
+    assert payload == json.loads(_json(present_result(result)))["report"]
+    assert payload == json.loads(_json(present_result(result)))["actions"][0]["report"]
+    assert payload["total_issues"] == 2
+    issue, malformed = payload["issues"]
+    assert issue["code"] == "svg.circular-use"
+    assert issue["location_precision"] == "container"
+    assert issue["location"]["path"][-1] == {"name": "use", "index": 2}
+    assert issue["related_locations"][0]["path"][-1] == {"name": "use", "index": 1}
+    assert issue["details"]["rule"] == "cycle"
+    assert issue["details"]["collection"] == "demo:svg"
+    assert issue["details"]["revision"] == "2"
+    assert issue["details"]["policy"] == "report"
+    assert issue["details"]["link"] == "https://example.test/svg#refs"
+    assert issue["details"]["guidance"] == "Change one reference."
+    assert issue["details"]["expected"] == {"truncated": True}
+    assert issue["details"]["observed"] == ["#a", "#b", "#a"]
+    assert issue["details"]["source_byte_spans"] == [[11, 17], [5, 11]]
+    assert issue["constraint"]["actual"] == ["#a", "#b", "#a"]
+
+    def rebuild_location(raw):
+        return RuleLocationDTO(
+            **{
+                **raw,
+                "path": tuple(PathStepDTO(**step) for step in raw["path"]),
+                "span": None if raw["span"] is None else SourceSpanDTO(**raw["span"]),
+            }
+        )
+
+    rebuilt = RuleDiagnosticDTO(
+        **{
+            **issue,
+            "location": rebuild_location(issue["location"]),
+            "related_locations": tuple(map(rebuild_location, issue["related_locations"])),
+            "constraint": ConstraintInfo(**issue["constraint"]),
+        }
+    )
+    assert rebuilt == dto.issues[0]
+    assert json.loads(_json(rebuilt)) == issue
+    assert malformed["code"] == "extension-rule-error"
+    assert malformed["details"]["status"] == "error"
+    assert doc.report.to_dict() == base
+    assert doc.validation.report.to_dict() == native
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"source": 123}, TypeError, "source"),
+        ({"attribute": []}, TypeError, "attribute"),
+        ({"span": "bad"}, TypeError, "span"),
+        ({"document_index": True}, TypeError, "document_index"),
+        ({"document_index": -1}, ValueError, "document_index"),
+    ],
+)
+def test_rule_location_dto_rejects_malformed_fields(kwargs, error, message) -> None:
+    with pytest.raises(error, match=message):
+        RuleLocationDTO(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"severity": 42}, TypeError, "severity"),
+        ({"severity": "notice"}, ValueError, "severity"),
+        ({"location_precision": "approximate"}, ValueError, "location_precision"),
+        ({"location": ValidationLocationDTO()}, TypeError, "location"),
+        ({"related_locations": ("bad",)}, TypeError, "related_locations"),
+        ({"constraint": "bad"}, TypeError, "constraint"),
+        ({"details": "bad"}, TypeError, "details"),
+        ({"details": {1: "bad"}}, TypeError, "evidence key"),
+        ({"details": {"observed": float("nan")}}, ValueError, "finite"),
+        ({"details": {"observed": object()}}, TypeError, "evidence"),
+    ],
+)
+def test_rule_diagnostic_dto_rejects_malformed_fields(kwargs, error, message) -> None:
+    with pytest.raises(error, match=message):
+        RuleDiagnosticDTO("x", "m", **{"severity": "error", **kwargs})
+
+
+def test_rule_diagnostic_dto_owns_recursively_immutable_evidence() -> None:
+    from pyxsd.locations import ConstraintInfo
+
+    observed = ["a", {"branch": 1, "valid": True, "score": 2.5, "missing": None}]
+    details = {"observed": observed}
+    dto = RuleDiagnosticDTO(
+        "check",
+        "issue",
+        severity="warning",
+        details=details,
+        constraint=ConstraintInfo("cycle", [], observed),
+        location=RuleLocationDTO(
+            source="sample.xml",
+            attribute="href",
+            span=SourceSpanDTO(2, 3, 1, 3, 1, 4),
+        ),
+    )
+    observed[1]["branch"] = 2
+    details["extra"] = "user mutation"
+    assert dto.details["observed"][1]["branch"] == 1
+    assert dto.constraint.actual[1]["branch"] == 1
+    assert "extra" not in dto.details
+    assert deepcopy(dto) == dto
+    with pytest.raises(TypeError, match="immutable"):
+        dto.details["observed"][1]["branch"] = 3
+    with pytest.raises(TypeError, match="immutable"):
+        dto.details.update(observed=[])
+    with pytest.raises(ValueError, match="kind"):
+        RuleDiagnosticDTO("check", "issue", severity="warning", constraint=ConstraintInfo("", []))
+    cyclic = {}
+    cyclic["cycle"] = cyclic
+    with pytest.raises(ValueError, match="cyclic"):
+        RuleDiagnosticDTO("check", "issue", severity="warning", details=cyclic)
+
+
+def test_pipeline_rule_projection_rejects_stale_evidence_and_preserves_unknown_location() -> None:
+    from pyxsd import ExtensionPolicy, Extensions, PyXSDError
+    from pyxsd.schemaless import parse_xml
+
+    doc = parse_xml(
+        b"<rect/>", extensions=Extensions(), extension_policy=ExtensionPolicy(rule_ids=("missing",))
+    )
+    outcome = ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+    issue = json.loads(_json(present_validation_report(outcome.report)))["issues"][0]
+    assert issue["code"] == "extension-rule-unavailable"
+    assert issue["location"] is None
+    assert issue["location_precision"] == "unknown"
+    assert issue["details"]["rule"] == "missing"
+    doc.root.set_attribute("edited", "true")
+    with pytest.raises(PyXSDError, match="stale rule diagnostics"):
+        ValidationOutcome(Validity.VALID, ValidationReport(), validation=doc.validation)
+
+
+def test_pipeline_rule_projection_preserves_native_pointer_and_legacy_shape() -> None:
+    from pyxsd import Extensions, validation_rule
+    from pyxsd.pipeline.presentation import present_validation_report
+    from pyxsd.schemaless import from_yaml, from_yaml_stream
+    from pyxsd.validation import IssueSeverity
+    from pyxsd.validation import ValidationIssue as Finding
+
+    extensions = Extensions()
+
+    @validation_rule("native", requires="lexical")
+    def native(doc):
+        return (
+            Finding(
+                IssueSeverity.WARNING, "example", "Example", location=doc.view_at("/a~1b").location
+            ),
+        )
+
+    extensions.for_document(native)
+    _, doc = tuple(from_yaml_stream("'a/b': 1\n---\n'a/b': 2\n", extensions=extensions))
+    base = ValidationReport([ValidationIssue("old", "", location=ValidationLocation())])
+    outcome = ValidationOutcome(Validity.VALID, base, validation=doc.validation)
+    legacy, selected = json.loads(_json(present_validation_report(outcome.report)))["issues"]
+    assert set(legacy) == {"code", "message", "message_truncated", "location", "native_present"}
+    assert set(legacy["location"]) == {"node_id", "path", "pointer", "native_present"}
+    assert selected["location"]["pointer"] == "/a~1b"
+    assert selected["location"]["document_index"] == 1
+    assert selected["severity"] == "warning"
+    off = ValidationOutcome(Validity.VALID, base, validation=from_yaml("plain: yes").validation)
+    assert off.report is base
 
 
 def _remediation() -> Remediation:
@@ -708,7 +936,7 @@ def test_present_routes_preserves_order_steps_probes_and_remediation() -> None:
     assert blocked_dto.probes[0].remediation is not None
 
 
-def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
+def test_present_routes_omissions_include_planner_and_presentation_caps() -> None:
     routes = RouteSet(
         (_route("route-1"), _route("route-2"), _route("route-3")),
         (_route("route-4", "blocked"),),
@@ -719,7 +947,7 @@ def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
     assert [item.id for item in dto.available] == ["route-1", "route-2"]
     assert dto.total_available == 5
     assert dto.available_truncated is True
-    assert dto.omitted_available == 2
+    assert dto.omitted_available == 3
     assert [item.id for item in dto.blocked] == ["route-4"]
     assert dto.total_blocked == 2
     assert dto.blocked_truncated is True
@@ -729,6 +957,105 @@ def test_present_routes_exact_totals_include_planner_omitted_counts() -> None:
     assert empty.available == () and empty.blocked == ()
     assert empty.total_available == 0 and empty.total_blocked == 0
     assert empty.available_truncated is False and empty.blocked_truncated is False
+
+
+def test_cli_discloses_omitted_routes(capsys) -> None:
+    from pyxsd import pipeline_cli
+
+    payload = asdict(present_routes(RouteSet(omitted_available=2, omitted_blocked=1)))
+    pipeline_cli._routes_human(payload)
+    assert "omitted routes: 2 available, 1 blocked" in capsys.readouterr().out
+
+
+def test_present_routes_projects_structural_eligibility_separately() -> None:
+    ineligible = _ineligible("route-i")
+    blocked = _route("route-b", "blocked", remediation=(_remediation(),))
+    dto = present_routes(RouteSet((_route("route-a"),), (blocked, ineligible)))
+    assert dto.available[0].eligibility == "eligible"
+    assert dto.available[0].structural_remediation == ()
+    assert dto.blocked[0].eligibility == "eligible"
+    assert dto.blocked[0].structural_remediation == ()
+    assert dto.blocked[0].remediation[0].summary == "Install the provider or choose an alternative."
+    assert dto.blocked[1].eligibility == "ineligible"
+    assert dto.blocked[1].status == "blocked"
+    assert [item.summary for item in dto.blocked[1].structural_remediation] == [
+        "transform catalog:demo/transform/convert@1 does not preserve lexical"
+    ]
+    assert _json(dto).count("ineligible") == 1
+    with pytest.raises(ValueError, match="eligibility must be"):
+        RouteDTO("route-x", "blocked", "plan-hash", "v", eligibility="unknown")
+    with pytest.raises(TypeError, match="structural_remediation"):
+        RouteDTO(
+            "route-x",
+            "blocked",
+            "plan-hash",
+            "v",
+            structural_remediation=(Remediation("not a DTO"),),
+        )
+
+
+def test_cli_labels_structural_ineligibility_separately_from_setup_blockers(capsys) -> None:
+    from pyxsd import pipeline_cli
+    from pyxsd.catalog import SetupInstruction, SetupReport, SetupRoute, SetupRouteStep
+
+    structural = Remediation("transform catalog:demo/transform/convert@1 does not preserve lexical")
+    ineligible = _ineligible("route-i")
+    blocked = _route("route-b", "blocked", remediation=(_remediation(),))
+    payload = asdict(present_routes(RouteSet((), (blocked, ineligible))))
+    pipeline_cli._routes_human(payload)
+    out = capsys.readouterr().out
+    assert "blocked routes: 1" in out
+    assert "ineligible routes: 1" in out
+    blocked_section, ineligible_section = out.split("ineligible routes:")
+    assert "route-b" in blocked_section.split("blocked routes:")[1]
+    assert "remediation: Install the provider or choose an alternative." in blocked_section
+    assert "route-i" in ineligible_section
+    assert "remediation:" not in ineligible_section
+    assert f"structural: {structural.summary}" in ineligible_section
+
+    step = SetupRouteStep("t", "in-process", ())
+    report = SetupReport(
+        "f",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (
+            SetupRoute(
+                "route-b",
+                "blocked",
+                (step,),
+                ("format/a@1",),
+                (SetupInstruction(None, "Install the provider."),),
+            ),
+            SetupRoute(
+                "route-i",
+                "ineligible",
+                (step,),
+                ("format/a@1",),
+                (SetupInstruction(None, structural.summary),),
+            ),
+        ),
+    )
+    pipeline_cli._print_setup(report, json_mode=False, checked=True)
+    out = capsys.readouterr().out
+    assert "route-b blocked t" in out
+    assert "remediation: Install the provider." in out
+    assert "route-i ineligible t" in out
+    assert f"structural: {structural.summary}" in out
+    assert "all requirements available" not in out
+    assert pipeline_cli._setup_blocked(report) is True
+    eligible = SetupReport(
+        "f",
+        None,
+        "linux",
+        (),
+        (),
+        (),
+        (SetupRoute("route-b", "declared", (step,)), SetupRoute("route-a", "available", (step,))),
+    )
+    assert pipeline_cli._setup_blocked(eligible) is False
 
 
 # -- plan ------------------------------------------------------------------------

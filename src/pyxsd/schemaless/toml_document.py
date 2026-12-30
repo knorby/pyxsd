@@ -19,8 +19,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import IO, TYPE_CHECKING, Any
 
+from pyxsd.extension_policy import _PolicyInput, _resolve_policy
+from pyxsd.extension_validation import _attach_validation, _ValidationOwner
+from pyxsd.extension_views import (
+    _attach_native_extensions,
+    _native_methods_at,
+    _native_view_at,
+    _snapshot_native_extensions,
+)
 from pyxsd.locations import DataLocation
-from pyxsd.schemaless.data_pointers import pointer_syntax, resolve_pointer
+from pyxsd.schemaless.data_pointers import _pointer_message, pointer_syntax, resolve_pointer
 from pyxsd.schemaless.errors import ScalarTypeError
 from pyxsd.schemaless.json_document import JsonDocument
 from pyxsd.schemaless.toml_projection import TomlJsonProjection, _project_json
@@ -39,6 +47,9 @@ from pyxsd.xdm.values import XdmAtomic, XdmSequence
 from pyxsd.xsd_data_types import qname_context
 
 if TYPE_CHECKING:
+    from pyxsd.extension_views import NativeView, _NativeViewSelection
+    from pyxsd.extensions import Extensions
+    from pyxsd.operations import ExtensionInventory
     from pyxsd.schemaless.document import SchemalessDocument
     from pyxsd.schemaless.mapping import XmlMapping, _ScalarLexical
     from pyxsd.schemaless.nodes import NodeMapping
@@ -67,7 +78,7 @@ class _TomlPointerError(TypeError, ValueError):
         self.code = code
 
 
-class TomlDocument:
+class TomlDocument(_ValidationOwner):
     """One native TOML root table with pointer, data, TOML, and XDM views.
 
     ``source`` is the recorded input name: a stream's string ``name``, or
@@ -77,6 +88,7 @@ class TomlDocument:
     """
 
     _value: dict[str, NativeTomlValue]
+    _native_extensions: _NativeViewSelection | None = None
     _types: TypePolicy
     source: str
 
@@ -170,6 +182,20 @@ class TomlDocument:
         if isinstance(selected, (dict, list)):
             return _copy_member(selected)
         return selected
+
+    def view_at(self, pointer: str) -> NativeView:
+        """Return the read-only view for an exact RFC 6901 pointer.
+
+        Invalid or unresolved pointers raise the same errors as :meth:`value_at`.
+        """
+        return _native_view_at(self, pointer)
+
+    def methods_at(self, pointer: str) -> ExtensionInventory:
+        """Describe winning view members and operations without executing them.
+
+        Pointer lookup and errors are the same as for :meth:`view_at`.
+        """
+        return _native_methods_at(self, pointer)
 
     def to_data(self) -> dict[str, NativeTomlValue]:
         """Return an independent copy of the native root table.
@@ -421,26 +447,13 @@ class TomlDocument:
             selected: NativeTomlValue = resolve_pointer(self._value, pointer)
         except TypeError as exc:
             raise _TomlPointerError(
-                _toml_pointer_message(exc, pointer), code="invalid-toml-pointer"
+                _pointer_message(exc, pointer, "TOML"), code="invalid-toml-pointer"
             ) from exc
         except ValueError as exc:
             reason = pointer_syntax(pointer)
             code = "invalid-toml-pointer" if reason else "unknown-toml-pointer"
-            raise _TomlPointerError(_toml_pointer_message(exc, pointer), code=code) from exc
+            raise _TomlPointerError(_pointer_message(exc, pointer, "TOML"), code=code) from exc
         return selected
-
-
-def _toml_pointer_message(error: Exception, pointer: str) -> str:
-    """Re-word one shared pointer failure as a TOML diagnostic.
-
-    The shared RFC 6901 mechanics keep their JSON wording so JSON diagnostics
-    stay stable. A TOML document's public message names TOML instead, and the
-    original text stays reachable as the exception's cause.
-    """
-    message = str(error)
-    if message.startswith(("the JSON Pointer ", "a JSON Pointer ")):
-        return message.replace("JSON Pointer", "TOML pointer", 1)
-    return f"the TOML pointer {pointer!r}: {message}"
 
 
 def _copy_member(value: dict[str, NativeTomlValue] | list[NativeTomlValue]) -> NativeTomlValue:
@@ -457,6 +470,8 @@ def from_toml(
     *,
     limits: TomlLimits | None = None,
     types: TypePolicy | None = None,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> TomlDocument:
     """Decode TOML text, bytes, or a stream into a new native TOML document.
 
@@ -474,14 +489,29 @@ def from_toml(
     :meth:`~pyxsd.schemaless.types.TypePolicy.native`, which preserves every
     native TOML kind.
 
+    *extensions* freezes the TOML selection before reading input and binds
+    mixins to exact pointers on :meth:`TomlDocument.view_at`. An absent required
+    pointer raises :class:`~pyxsd.PyXSDError` at load.
+    *extension_policy* controls published operations and additive validation.
+    A TOML document has no base schema verdict.
+
     :raises TomlParseError: The text is malformed, has a duplicate key or an
         integer outside the signed 64-bit range, or is not UTF-8.
     :raises TomlLimitError: The input exceeds a byte, depth, or value budget,
         or is too deeply nested for the host parser.
     """
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "toml")
     source_name = _source_name(source)
     value = _decode_toml(source, limits, source_name)
-    return TomlDocument._from_owned(value, source=source_name, types=types)
+    document = TomlDocument._from_owned(value, source=source_name, types=types)
+    _attach_native_extensions(document, selection)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+    )
+    return document
 
 
 def from_toml_data(
@@ -489,6 +519,8 @@ def from_toml_data(
     *,
     limits: TomlLimits | None = None,
     types: TypePolicy | None = None,
+    extensions: Extensions | None = None,
+    extension_policy: _PolicyInput = None,
 ) -> TomlDocument:
     """Copy host data into a new native TOML document.
 
@@ -498,12 +530,22 @@ def from_toml_data(
     The document's :attr:`~TomlDocument.source` is ``"<memory>"``.
 
     *types* is the document's scalar policy; the default is
-    :meth:`~pyxsd.schemaless.types.TypePolicy.native`.
+    :meth:`~pyxsd.schemaless.types.TypePolicy.native`. See :func:`from_toml`
+    for the pointer view option.
 
     :raises TomlParseError: A value is outside the native TOML model.
     :raises TomlLimitError: The data exceeds ``max_depth`` or ``max_values``.
     """
-    return TomlDocument(value, limits=limits, types=types)
+    policy = _resolve_policy(extension_policy, builder=extensions)
+    selection = _snapshot_native_extensions(extensions, "toml")
+    document = TomlDocument(value, limits=limits, types=types)
+    _attach_native_extensions(document, selection)
+    _attach_validation(
+        document,
+        None if selection is None else selection.snapshot,
+        policy,
+    )
+    return document
 
 
 __all__ = ["TomlDocument", "from_toml", "from_toml_data"]
