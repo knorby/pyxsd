@@ -211,6 +211,33 @@ def test_local_index_unique_occurrences_and_aliases():
     assert LocalIndex(root, ids=("id",)).resolve("#new").target is first
 
 
+def test_xsd_simple_content_occurrences_are_indexable():
+    from pyxsd.xlink import LocalIndex, analyze_expansions, attributes
+    from pyxsd.xsd_data_types import Double
+
+    schema = pyxsd.Schema.compile(
+        StringIO(
+            f'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:l="{NS}">'
+            '<xs:element name="r"><xs:complexType><xs:sequence>'
+            '<xs:element name="number" type="xs:double"/>'
+            '<xs:element name="use"><xs:complexType><xs:attribute ref="l:href"/>'
+            "</xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>"
+        )
+    )
+    doc = schema.parse(
+        StringIO(f'<r xmlns:l="{NS}"><number>0</number><use l:href="#missing"/></r>')
+    )
+    number = doc.view_at("/r/number").node
+    assert isinstance(number, Double)
+    assert attributes(number) is None
+    assert attributes(doc.view_at("/r/number")) is None
+    assert LocalIndex(doc.root).resolve("#missing").kind == "unresolved"
+    report = analyze_expansions(doc, element_names=("number", "use"))
+    assert [item.fragment for item in report.unresolved] == ["missing"]
+    with pytest.raises(TypeError, match="XML element"):
+        attributes(Double("0"))
+
+
 def test_local_index_selector_and_depth():
     from pyxsd.xlink import LocalIndex
 
