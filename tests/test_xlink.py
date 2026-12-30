@@ -7,7 +7,11 @@ from io import StringIO
 import pytest
 
 import pyxsd
+from pyxsd.relaxng import compile as compile_rng
 from pyxsd.relaxng import uris
+from pyxsd.schemaless import parse_xml
+
+NS = "http://www.w3.org/1999/xlink"
 
 
 def test_vocabulary_and_escape_compatibility():
@@ -61,3 +65,120 @@ def test_existing_attribute_refs_without_import(name):
 )
 def test_xlink_import_orders(script):
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_attributes_and_selection():
+    from pyxsd import xlink
+
+    doc = parse_xml(
+        f'<r xmlns:l="{NS}" l:href="#a" l:type="simple" l:role=" r "'
+        ' l:arcrole="arc" l:title="" l:show="embed" l:actuate="onLoad" href=""/>'.encode()
+    )
+    view = doc.view_at("/r")
+    assert (
+        xlink.attributes(view)
+        == xlink.attributes(doc.root)
+        == xlink.LinkAttributes("#a", "simple", " r ", "arc", "", "embed", "onLoad")
+    )
+    assert xlink.select_href(view) == (xlink.XLINK_HREF, "#a")
+    assert xlink.select_href(view, href_attributes=("href", xlink.XLINK_HREF)) == ("href", "")
+    doc.root.set_attribute(xlink.XLINK_HREF, "")
+    with pytest.raises(pyxsd.PyXSDError, match="stale XML view"):
+        xlink.attributes(view)
+    assert xlink.attributes(doc.root).href == ""
+    plain = parse_xml(b'<r xmlns:f="urn:foreign" f:href="#foreign" href="#a"/>').root
+    assert xlink.attributes(plain) is None and xlink.select_href(plain) is None
+    with pytest.raises(TypeError):
+        xlink.attributes(object())
+    plain._attribs_[xlink.XLINK_HREF] = None
+    with pytest.raises(pyxsd.PyXSDError, match=r"lexical.*unavailable"):
+        xlink.attributes(plain)
+
+
+@pytest.mark.parametrize(
+    ("link_type", "href", "v10", "v11"),
+    [
+        ("simple", None, True, True),
+        (None, "#a", False, True),
+        (None, "", False, True),
+        (None, None, False, False),
+        *(
+            (kind, "#a", False, False)
+            for kind in ("", "none", "locator", "extended", "arc", "resource", "title", "unknown")
+        ),
+    ],
+)
+def test_simple_recognition(link_type, href, v10, v11):
+    from pyxsd.xlink import LinkAttributes
+
+    link = LinkAttributes(href, link_type, "role", None, None, None, None)
+    assert link.is_simple("1.0") is v10
+    assert link.is_simple() is v11
+    with pytest.raises(ValueError, match="version"):
+        link.is_simple("2.0")
+
+
+@pytest.mark.parametrize(
+    ("raw", "kind", "fragment"),
+    [
+        (None, "absent", None),
+        ("", "malformed", None),
+        ("   ", "malformed", None),
+        ("#", "malformed", None),
+        ("#a b", "malformed", None),
+        ("#a#b", "malformed", None),
+        (" #ok ", "local", "ok"),
+        ("#a%20b", "local", "a%20b"),
+        ("other.xml#id", "external", None),
+        ("//example.test/a", "external", None),
+        ("file:///a", "external", None),
+        ("https://example.test/a", "external", None),
+    ],
+)
+def test_reference_spelling(raw, kind, fragment):
+    from pyxsd.xlink import classify_reference, local_fragment
+
+    assert (classify_reference(raw), local_fragment(raw)) == (kind, fragment)
+
+
+@pytest.mark.parametrize(
+    ("names", "error"),
+    [
+        ("href", TypeError),
+        (None, TypeError),
+        (("href", 1), TypeError),
+        ((), ValueError),
+        (("href", " "), ValueError),
+    ],
+)
+def test_href_selection_validates_all_names(names, error):
+    from pyxsd.xlink import select_href
+
+    with pytest.raises(error):
+        select_href(parse_xml(b'<r href="#a"/>').root, href_attributes=names)
+
+
+def test_xml_bindings_preserve_lexical_xlink():
+    from pyxsd.xlink import LinkAttributes, attributes
+
+    rng = compile_rng(
+        StringIO(
+            f'<element xmlns="http://relaxng.org/ns/structure/1.0" name="r" xmlns:x="{NS}">'
+            '<attribute name="x:href"/><empty/></element>'
+        )
+    )
+    rng_doc = rng.parse(StringIO(f'<r xmlns:l="{NS}" l:href=" #a "/>'))
+    xsd = pyxsd.Schema.compile(
+        StringIO(
+            f'<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:x="{NS}">'
+            '<xs:element name="r"><xs:complexType><xs:attribute ref="x:type" default="simple"/>'
+            '<xs:attribute ref="x:href"/></xs:complexType></xs:element></xs:schema>'
+        )
+    )
+    assert attributes(xsd.parse(StringIO("<r/>")).root) is None
+    xsd_doc = xsd.parse(StringIO(f'<r xmlns:l="{NS}" l:href=" #a "/>'))
+    for document in (rng_doc, xsd_doc):
+        assert not document.report.has_errors
+        assert attributes(document.view_at("/r")) == LinkAttributes(
+            " #a ", None, None, None, None, None, None
+        )
