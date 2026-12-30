@@ -13,6 +13,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- [Simple XLink inspection and local references](https://pyxsd.knorby.com/api.html#xlink):
+  `pyxsd.xlink` reads lexical link attributes, resolves unique same-document
+  targets, and reports exact locations for selected subtree-expansion cycles
+  in XSD, RELAX NG, and schemaless XML documents.
 - [Cross-binding extensions and explainable validation](https://pyxsd.knorby.com/extensions.html):
   compose immutable `Extensions` selections across XSD, RELAX NG, schemaless
   XML, JSON, YAML, and TOML bindings with `ExtensionPolicy` floors and

@@ -112,6 +112,9 @@ makes validation errors fail the command; a bare run does not write XML.
 
 - [Validate and diagnose XML](https://pyxsd.knorby.com/validation.html): inspect
   issue codes, phases, and exact source occurrences.
+- [Inspect XLink and resolve local targets](https://pyxsd.knorby.com/api.html#xlink):
+  read Simple XLink attributes, find unique IDs, and locate expansion cycles
+  with `pyxsd.xlink`.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Extend schemas with trusted vocabulary libraries](https://pyxsd.knorby.com/extensions.html):

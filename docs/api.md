@@ -546,6 +546,43 @@ the local part. `pyxsd.nodes.index_by_id(root, *, attribute="id")` groups
 matching nodes in document order, preserving duplicates and ignoring blank
 values. These helpers do not implement XML ID typing, XLink, or XInclude.
 
+(xlink)=
+## XLink inspection and local references
+
+Use `pyxsd.xlink` on an existing XSD, RELAX NG, or schemaless XML tree.
+`attributes` reads the seven Simple XLink attributes as stored, and
+`LinkAttributes.is_simple` recognizes explicit and implied simple links
+under the chosen XLink edition. `select_href` lets a vocabulary choose its
+preferred attribute by expanded name, distinguishing empty from absent.
+
+```python
+from pyxsd.schemaless import parse_xml
+from pyxsd.xlink import LocalIndex, analyze_expansions, attributes
+
+doc = parse_xml(
+    b'<root xmlns:x="http://www.w3.org/1999/xlink"><shape id="box"/><use x:href="#box"/></root>'
+)
+link = attributes(doc.view_at("/root/use"))
+assert link is not None and link.is_simple("1.1")
+index = LocalIndex(doc.root, ids=("id",))
+assert index.resolve(link.href).target is doc.view_at("/root/shape").node
+
+report = analyze_expansions(doc, element_names=("use",), ids=("id",))
+assert report.cycles == report.unresolved == ()
+```
+
+The index selects `xml:id` by default. Pass the vocabulary's expanded ID
+attributes or a selector if you have schema typing evidence. An index is a
+snapshot that keeps the target elements; rebuild it after editing. A
+duplicate ID yields ambiguity without a preferred target. Local fragments
+match literal IDs without decoding escapes or interpreting base URIs.
+
+Only select elements whose links expand subtrees when asking for cycle
+analysis. The detached report records exact occurrences, and the caller
+chooses how to treat them. These Python operations never open referenced
+resources. See the [generated XLink reference](autoapi/pyxsd/xlink/index)
+for signatures and result types.
+
 ## Errors
 
 `PyXSDError` signals fatal input problems, such as unreadable or malformed
