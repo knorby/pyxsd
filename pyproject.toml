@@ -203,6 +203,8 @@ module = [
     "pyxsd.xsi",
     "pyxsd.compositors",
     "pyxsd.nodes",
+    "pyxsd.xlink",
+    "pyxsd.xlink.*",
     "pyxsd.xsd_data_types",
     "pyxsd.identity",
     "pyxsd.xml_policy",

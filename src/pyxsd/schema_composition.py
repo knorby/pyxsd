@@ -54,6 +54,7 @@ from pyxsd.schema_context import SchemaContext
 from pyxsd.validation import CompileContextProtocol, ValidationReport
 from pyxsd.version_gates import check_xsd10_vocabulary
 from pyxsd.versioning import PROCESSOR_VERSION, apply_conditional_inclusion
+from pyxsd.xlink._vocabulary import BUILTIN_NAMES
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 logger = logging.getLogger(__name__)
@@ -97,26 +98,6 @@ _XSI_BUILTIN_ATTRIBUTES = (
     ("nil", "boolean"),
     ("schemaLocation", "anyURI"),
     ("noNamespaceSchemaLocation", "anyURI"),
-)
-
-#: The built-in attribute declarations of the XLink 1.0 namespace
-#: (http://www.w3.org/1999/xlink). XSD 1.1 §4.2.3 resolves a
-#: namespace name to the schema for that namespace; the XLink
-#: vocabulary is available without retrieving ``xlink.xsd``. The
-#: declarations are typed as strings, a safe under-approximation of
-#: the canonical schema's token/anyURI/NCName restrictions (the xml
-#: built-in attributes are typed the same way).
-_XLINK_BUILTIN_ATTRIBUTES = (
-    "type",
-    "href",
-    "role",
-    "arcrole",
-    "title",
-    "show",
-    "actuate",
-    "label",
-    "from",
-    "to",
 )
 
 #: QName-valued schema attributes that chameleon pre-processing
@@ -1898,7 +1879,7 @@ def inject_xlink_namespace_attributes(ctx: CompositionContext, schemaRoot: Any) 
     ordinary legality checks); only these injected components are
     recorded as built-ins.
     """
-    for local in _XLINK_BUILTIN_ATTRIBUTES:
+    for local in BUILTIN_NAMES:
         attributeElement = ET.Element(
             clark(XSD_NS, "attribute"),
             {"name": local, "type": clark(XSD_NS, "string")},

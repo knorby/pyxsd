@@ -14,41 +14,14 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
+from pyxsd.xlink._vocabulary import xlink_escape
+
 __all__ = ["is_uri_reference", "normalize_uri_reference", "xlink_escape"]
 
-#: Characters XLink 1.0 section 5.4 converts to UTF-8 percent escapes.
-_XLINK_ESCAPED_ASCII = frozenset(
-    [chr(code) for code in range(0x20)]
-    + [" ", "<", ">", '"', "{", "}", "|", "\\", "^", "`", "\x7f"]
-)
 _ANYURI_PATH = re.compile(r"^(?:[A-Za-z0-9\-_.!~*'():@&=+$,;]|/|%[0-9A-Fa-f]{2})*$")
 _ANYURI_URIC = re.compile(r"^(?:[A-Za-z0-9\-_.!~*'();/?:@&=+$,\[\]]|%[0-9A-Fa-f]{2})*$")
 _ANYURI_AUTHORITY = re.compile(r"^(?:[A-Za-z0-9\-_.!~*'()$+,;:@&=]|%[0-9A-Fa-f]{2}|\[|\])+$")
 _ANYURI_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-
-
-def _is_xml_char(code: int) -> bool:
-    """Whether *code* is an XML 1.0 Char (XSD 1.0 lexical space)."""
-    return (
-        code in (0x9, 0xA, 0xD)
-        or 0x20 <= code <= 0xD7FF
-        or 0xE000 <= code <= 0xFFFD
-        or 0x10000 <= code <= 0x10FFFF
-    )
-
-
-def xlink_escape(text: str) -> str:
-    """Apply the XLink 1.0 section 5.4 escaping procedure to *text*."""
-    escaped: list[str] = []
-    for char in text:
-        code = ord(char)
-        if code > 0x7F or char in _XLINK_ESCAPED_ASCII:
-            if not _is_xml_char(code):
-                raise TypeError(f"anyURI contains a non-XML character U+{code:04X}")
-            escaped.extend(f"%{byte:02X}" for byte in char.encode("utf-8"))
-        else:
-            escaped.append(char)
-    return "".join(escaped)
 
 
 def _check_anyuri_authority(netloc: str) -> None:

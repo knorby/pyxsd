@@ -16,6 +16,7 @@ from pyxsd.schemaless.json_values import NativeJsonValue, _pointer_token, resolv
 from pyxsd.schemaless.json_xdm import escape_pointer_segment
 from pyxsd.schemaless.mapping import MappingRule, _check_local_name
 from pyxsd.validation import ValidationReport
+from pyxsd.xlink._vocabulary import ESCAPED_ASCII as _NS_FORBIDDEN_ASCII
 
 if TYPE_CHECKING:
     from referencing.jsonschema import SchemaRegistry
@@ -60,13 +61,6 @@ _SINGLE_SCHEMAS = (
 )
 _SCHEMA_SEQUENCES = ("allOf", "anyOf", "oneOf", "prefixItems")
 _SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "dependentSchemas")
-
-#: ASCII characters that cannot appear literally in a namespace name because a
-#: URI reference must percent-encode them. Mirrors the shared mapping policy.
-_NS_FORBIDDEN_ASCII = frozenset(
-    [chr(code) for code in range(0x20)]
-    + [" ", "<", ">", '"', "{", "}", "|", "\\", "^", "`", "\x7f"]
-)
 
 
 @dataclass(frozen=True, slots=True)
