@@ -75,6 +75,12 @@ def _select_href(node_or_view: object, names: tuple[str, ...]) -> tuple[str, str
     return None
 
 
+def _validate_href_attributes(names: tuple[str, ...]) -> None:
+    if not isinstance(names, tuple):
+        raise TypeError("href_attributes must be a tuple of names")
+    _validate_names(names, "href_attributes")
+
+
 def select_href(
     node_or_view: object, *, href_attributes: tuple[str, ...] = (XLINK_HREF,)
 ) -> tuple[str, str] | None:
@@ -88,9 +94,7 @@ def select_href(
     :raises ValueError: The tuple is empty or contains a blank name.
     :raises ~pyxsd.PyXSDError: The view is stale or lexical evidence is unavailable.
     """
-    if not isinstance(href_attributes, tuple):
-        raise TypeError("href_attributes must be a tuple of names")
-    _validate_names(href_attributes, "href_attributes")
+    _validate_href_attributes(href_attributes)
     return _select_href(node_or_view, href_attributes)
 
 

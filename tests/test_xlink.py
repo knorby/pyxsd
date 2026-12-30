@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import weakref
 from io import StringIO
 
 import pytest
 
 import pyxsd
+from pyxsd.locations import PathStep
 from pyxsd.relaxng import compile as compile_rng
 from pyxsd.relaxng import uris
 from pyxsd.schemaless import parse_xml
@@ -254,3 +256,125 @@ def test_local_index_selector_and_depth():
         parent.append_child(child)
         parent = child
     assert LocalIndex(flat, ids=("id",)).resolve("#last").target is parent
+
+
+def test_nested_expansion_witness():
+    from pyxsd.xlink import XLINK_HREF, analyze_expansions
+
+    doc = parse_xml(
+        (
+            f'<r xmlns:l="{NS}"><g id="a"><g id="inner"><use id="u1" l:href="#b"/></g></g>'
+            '<g id="b"><use id="u2" l:href="#a"/></g>'
+            '<g id="c"><use l:href="#c"/></g>'
+            '<use l:href="#a"/><use l:href="#a"/><a id="navigation" l:href="#navigation"/></r>'
+        ).encode()
+    )
+    cycle, self_cycle = analyze_expansions(doc, element_names=("use",), ids=("id",)).cycles
+    assert cycle.chain == ("#a", "#b", "#a") and cycle.sequence == 4
+    assert doc.locate(cycle.primary_location).bound == "#a"
+    assert [doc.locate(p).bound for p in cycle.related_locations] == ["#b"]
+    assert cycle.primary_location.path == (PathStep("r", 1), PathStep("g", 2), PathStep("use", 1))
+    assert cycle.primary_location.attribute == XLINK_HREF
+    assert cycle.primary_location.span is None
+    assert self_cycle.chain == ("#c", "#c") and self_cycle.sequence == 8
+    assert self_cycle.related_locations == ()
+
+
+def test_unowned_and_ambiguous_expansions():
+    from types import SimpleNamespace
+
+    from pyxsd.xlink import XLINK_HREF, ReferenceAnalysis, analyze_expansions
+
+    doc = parse_xml(
+        (
+            f'<r xmlns:l="{NS}" xmlns:f="urn:foreign"><use href="#missing" l:href="#dup"/>'
+            '<use l:href="#dup"/><use l:href="##a"/><use l:href=" file:///a "/>'
+            '<use l:href="#target"/><use/><f:use l:href="#ignored"/>'
+            '<a xml:id="dup"/><a xml:id="dup"/><b xml:id="target"/></r>'
+        ).encode()
+    )
+    result = analyze_expansions(doc, element_names=("use",), href_attributes=("href", XLINK_HREF))
+    assert not result.cycles
+    assert [r.kind for r in result.unresolved] == [
+        "unresolved",
+        "ambiguous",
+        "malformed",
+        "external",
+    ]
+    assert [r.fragment for r in result.unresolved] == ["missing", "dup", "##a", " file:///a "]
+    assert result.unresolved[0].location.attribute == "href"
+    assert [p.path[-1].index for p in result.unresolved[1].related_locations] == [1, 2]
+    assert all(doc.locate(r.location).status == "attribute" for r in result.unresolved)
+    assert analyze_expansions(SimpleNamespace(root=None), element_names=("use",)) == (
+        ReferenceAnalysis((), ())
+    )
+    for names, error in (
+        ("use", TypeError),
+        ((1,), TypeError),
+        ((), ValueError),
+        ((" ",), ValueError),
+    ):
+        with pytest.raises(error):
+            analyze_expansions(doc, element_names=names)
+    with pytest.raises(TypeError):
+        analyze_expansions(doc, element_names=("use",), href_attributes="href")
+
+
+def test_expansion_occurrences_with_aliases():
+    from pyxsd.xlink import analyze_expansions
+
+    doc = parse_xml(
+        f'<r xmlns:l="{NS}"><use id="first" alias="alias" l:href="#alias"/></r>'.encode()
+    )
+    seen = []
+
+    def ids(node):
+        seen.append(node)
+        return node.attributes.values() if node is doc.root else ("first", "alias", "alias")
+
+    (cycle,) = analyze_expansions(doc, element_names=("use",), ids=ids).cycles
+    assert cycle.chain == ("#alias", "#alias")
+    assert seen == [doc.root, doc.root.children[0]]
+
+
+def test_analysis_depth_lifetime_and_no_io(monkeypatch):
+    import builtins
+    import socket
+
+    from pyxsd.xlink import analyze_expansions, attributes
+
+    count = sys.getrecursionlimit() + 1
+    body = "".join(f'<use id="n{i}" l:href="#n{(i + 1) % count}"/>' for i in range(count))
+    doc = parse_xml(f'<r xmlns:l="{NS}">{body}</r>'.encode())
+    (cycle,) = analyze_expansions(doc, element_names=("use",), ids=("id",)).cycles
+    assert len(cycle.chain) == count + 1 and cycle.chain[0] == cycle.chain[-1] == "#n0"
+    assert doc.locate(cycle.primary_location).bound == "#n0"
+
+    deep = parse_xml(
+        f'<r xmlns:l="{NS}" id="root">'.encode() + b"<g/>" * count + b'<use l:href="#root"/></r>'
+    )
+    parent = deep.root.children[0]
+    for child in tuple(deep.root.children[1:]):
+        deep.root.remove_child(child)
+        parent.append_child(child)
+        parent = child
+    (cycle,) = analyze_expansions(deep, element_names=("use",), ids=("id",)).cycles
+    assert len(cycle.primary_location.path) == count + 2
+
+    doc = parse_xml(
+        f'<r xmlns:l="{NS}" xml:base="https://example.test/" l:href="other" l:actuate="onLoad"/>'.encode()
+    )
+    document_ref = weakref.ref(doc)
+
+    def deny(*args, **kwargs):
+        pytest.fail("unexpected I/O")
+
+    with monkeypatch.context() as context:
+        context.setattr(builtins, "open", deny)
+        context.setattr(socket, "getaddrinfo", deny)
+        link = attributes(doc.root)
+        report = analyze_expansions(doc, element_names=("r",))
+    del doc
+    assert link.actuate == "onLoad"
+    assert report.unresolved[0].kind == "external"
+    assert document_ref() is None

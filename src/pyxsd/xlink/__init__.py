@@ -1,5 +1,11 @@
 """Inspect XLink attributes and same-document references in XML bindings."""
 
+from pyxsd.xlink._analysis import (
+    ReferenceAnalysis,
+    ReferenceCycle,
+    UnresolvedReference,
+    analyze_expansions,
+)
 from pyxsd.xlink._index import LocalIndex, Resolution
 from pyxsd.xlink._links import (
     LinkAttributes,
@@ -15,7 +21,11 @@ __all__ = [
     "XLINK_NS",
     "LinkAttributes",
     "LocalIndex",
+    "ReferenceAnalysis",
+    "ReferenceCycle",
     "Resolution",
+    "UnresolvedReference",
+    "analyze_expansions",
     "attributes",
     "classify_reference",
     "local_fragment",
