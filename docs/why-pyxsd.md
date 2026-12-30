@@ -105,12 +105,10 @@ not lossless XML codecs or substitutes for full XML validation. See
 
 ## Use it in Python, pipelines, and agent tools
 
-The base library is pure Python with two dependencies, `elementpath` and
-`defusedxml`; it needs no compiled extension. Optional integrations bring
-their own dependencies. The CLI exposes validation, transforms, and stub
-emission, while the optional local MCP server adds schema exploration,
-source-linked diagnostics, queries, and exports for agent clients. See
-{doc}`cli` and {doc}`mcp`.
+The base library is pure Python and needs no compiled extension. Use {doc}`cli`
+for validation, transforms, and stub generation, or {doc}`mcp` to explore
+schemas, query documents, and inspect source-linked diagnostics from an agent
+client.
 
 Use {doc}`pipelines` in Python to check one document against several schemas,
 keep the native evidence, and decide when a transform can run and write.

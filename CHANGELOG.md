@@ -11,271 +11,83 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
 ### Added
 
-- [Simple XLink inspection and local references](https://pyxsd.knorby.com/api.html#xlink):
-  `pyxsd.xlink` reads lexical link attributes, resolves unique same-document
-  targets, and reports exact locations for selected subtree-expansion cycles
-  in XSD, RELAX NG, and schemaless XML documents.
-- [Cross-binding extensions and explainable validation](https://pyxsd.knorby.com/extensions.html):
-  compose immutable `Extensions` selections across XSD, RELAX NG, schemaless
-  XML, JSON, YAML, and TOML bindings with `ExtensionPolicy` floors and
-  independent `operations` and `extension_validation` modes. Publish checked
-  operation contracts and additive validation rules once, and discover and
-  call them through `pyxsd.operation_service` (`describe_operations` and
-  `call_operation`) or catalog `pyxsd.bindings` collections with explicit host
-  grants. `doc.validation` (`ExtensionValidation`) separates `base_valid`,
-  `rules_valid`, and `effective_valid` from grammar reports. The CLI adds
-  `pyxsd operations describe`, `pyxsd operations call`, and catalog-aware
-  `pyxsd validate --target`; MCP adds `pyxsd_describe_operations` and
-  `pyxsd_call_operation` plus catalog `target` and policy narrowing on
-  `pyxsd_validate_document` and `pyxsd_validate_documents`, including native
-  JSON/YAML/TOML targets. Nonempty rule findings — including warnings-only
-  findings on grammar-valid documents — stay paged and retained in full
-  findings reports explainable by `pyxsd_explain_issue` after workspace release
-  without reloading suppliers, and queryable by exact `location` through
-  `pyxsd_query_document`. Pipeline results preserve `details` and
-  `location_precision` and expose rule stage summaries. Plain clean validation
-  keeps `report: null` and no report artifact; standalone Schematron remains in
-  its dedicated API, CLI, and MCP tools.
-- [Typed processing routes and providers](https://pyxsd.knorby.com/pipelines.html):
-  inspect a source without executing it, select its format explicitly,
-  enumerate ranked available and blocked routes to a typed target, and run
-  one selected route or an exact ordered transform chain — through Python,
-  the `pyxsd pipeline` CLI, or the MCP pipeline tools, with the same route
-  identities and remediation. Select a catalog formula to plan under its
-  ports, profile, bindings, resources, guarantees, and requirements; the
-  planner then runs the same bounded graph search as ordinary discovery and
-  returns every direct and indirect candidate, each with discovered transform
-  IDs and per-step transports, and ranking never removes one. No format is a
-  privileged hub and no implementation selector exists. A trailing gate in an
-  input profile declares the checks required before the first transform that
-  consumes the profile's document. The CLI accepts explicit
-  `--max-source-bytes` and `--max-member-bytes` overrides
-  for verified resource budgets, plus explicit `--max-response-bytes`
-  budgets and repeatable `--allow-origin` origins for remote retrieval. MCP
-  runs built-in XSLT in clean workers and external providers under
-  trusted-local execution.
-- [Coordinated processing pipelines](https://pyxsd.knorby.com/pipelines.html):
-  run XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan.
-  Keep native reports and named bindings, gate transforms on validity, and
-  deliver results to caller-chosen destinations.
-- [Strict NVDL validation](https://pyxsd.knorby.com/nvdl.html): compile
-  ISO/IEC 19757-4 scripts once, dispatch sections of a compound document to
-  XSD, RELAX NG, Schematron, predefined, or nested NVDL adapters, and keep
-  native reports mapped to the original document. Strict mode remains the
-  default; opt-in `NvdlExtensions.BIND_TRANSFORM` accepts the narrow
-  `urn:pyxsd:nvdl:extensions:1` grammar for candidate-local bindings and
-  catalog-transform post-actions gated on candidate validity, publishing named
-  results and provenance diagnostics without replacing either document or
-  adding sinks, downloads, or automatic installs.
+- [Processing pipelines and typed routes](https://pyxsd.knorby.com/pipelines.html):
+  combine XSD, RELAX NG, Schematron, NVDL, and JSON Schema checks, retain
+  their native reports, and pass named bindings to transforms once required
+  checks pass. Inspect formats and discover ranked direct and indirect
+  routes, including blocked candidates, from Python, the CLI, or MCP. Run an
+  explicitly selected route or ordered chain and choose where results go.
 - [Catalog records and verified resources](https://pyxsd.knorby.com/catalog.html):
-  declare schemas, formats, profiles, atomic transform edges, goal formulas,
-  requirements, and providers in TOML. Transforms own their modes,
-  requirements, named resources, and guarantees; formulas declare route-wide
-  constraints and never author a chain. Portable `lock_version = 1` locks pin
-  the selected formula and its ordered discovered transforms, record
-  selections and verified resources, and bundles let you move that content
-  offline. `resolve_cache_root` resolves the verified cache location from
-  catalog settings and an explicit override with one shared fallback. Complete
-  OASIS XML Catalogs 1.1 URI, system, and public resolution supports rewrite,
-  suffix, delegate, `prefer`, `xml:base`, groups, and `nextCatalog` entries
-  with `ResolutionStep` evidence, canonical cycle diagnostics, and no DTD
-  validation. The separate [pyxsd-catalog](https://github.com/knorby/pyxsd-catalog)
-  distribution ships family-owned manifests, package-embedded assets, and
-  family-local provider adapters, including verified MusicXML, BPMN, CityGML,
-  OpenDRIVE, and XRechnung resources consumed by their example families.
-- [Version-1 manifests, recursive package sources, and external modules](https://pyxsd.knorby.com/catalog.html):
-  `catalog_version = 1` with a required clean logical `manifest_id` is the
-  only manifest grammar and `lock_version = 1` the only lock grammar; earlier
-  development grammars, implementation records and selectors, and flat
-  manifest aliases are rejected rather than read. `PackageCatalogSource`
-  gains an explicit `recursive=True` mode that enumerates only
-  `manifests/**/*.toml` in POSIX codepoint order through `Traversable`
-  (including zip importers) with bounded depth and count, and installed
-  provenance records
-  `installed:{distribution}:{entry_point}:{manifest_id}`. A separately
-  distributed catalog module registers in the `pyxsd.catalog` entry-point
-  group and composes with installed records by canonical ID; duplicate IDs
-  fail closed, and an explicit local `FileCatalogSource(overrides=(...))`
-  replacement is confined to one `Catalog`, is rechecked against dependent
-  contracts, and never inherits the replaced record's supplier grant. Explicit
-  local sources and exact-ID overrides are accepted by Python, the `pyxsd
-  catalog`/`pipeline` CLI (`--catalog`, `--catalog-override`), and MCP
-  (`catalog_manifests`, `catalog_overrides`) without persistent preferences,
-  so a private manifest composes with installed records by canonical ID.
-- [Declarative schema sources](https://pyxsd.knorby.com/catalog.html):
-  `[schemas.*]` records declare `closure`, `binding`, `acquisition`,
-  `resolver`, and `extensions` directly. `Catalog.schema_source(...)` returns
-  an immutable `SchemaSource` for inspection without I/O, explicit `fetch()`
-  of the declared closure, and offline `compile()` for XSD, RELAX NG, and
-  compact RELAX NG that is grammar-only by default, opts into the declared
-  selection with `extensions="declared"` under a host grant, and forces
-  grammar-only compilation with `extension_policy="off"`. Compilation never
-  downloads implicitly, and successful compilations are cached per process
-  under an identity that includes the resolver and extension selection. The
-  same source drives the catalog `validate` and `operations` CLI commands and
-  the MCP validation and operation tools.
-- [XML identity helpers](https://pyxsd.knorby.com/api.html):
-  `pyxsd.nodes.expanded_name` returns an element's Clark-notation name across
-  namespaced and legacy binding modes, and `pyxsd.nodes.index_by_id` indexes a
-  subtree by an ID attribute in document order while preserving duplicates.
-  They do not implement XML ID typing, XLink, or XInclude.
-- [Provider capability probes](https://pyxsd.knorby.com/providers.html): discover
-  installed provider entry points lazily, inspect declared and observed
-  capabilities, and read remediation for absent or broken adapters without
-  installing anything or executing a document.
-- [Policy-gated document associations](https://pyxsd.knorby.com/associations.html):
-  discover `xml-model`, XSD instance-hint, stylesheet, and OASIS catalog
-  associations without resolving them, then compile an immutable program
-  under an explicit hint mode. The default inspect mode fetches nothing;
-  resolving modes reauthorize every read through the caller's resource
-  policy, load document catalogs only on opt-in, deduplicate exact resolved
-  identities, and append validations without replacing an authoritative
-  profile. No stylesheet is executed and no route is selected.
-- [Native TOML documents](https://pyxsd.knorby.com/schemaless-data.html):
-  parse TOML with `tomllib`, retain native scalar kinds, address values with
-  RFC 6901 pointers, inspect XDM and profiles, emit deterministic semantic
-  TOML, project explicitly into XML or JSON, and validate the projected JSON
-  against Draft 2020-12.
-- [Native YAML documents](https://pyxsd.knorby.com/schemaless-data.html):
-  optional lazy `pyxsd[yaml]` (`PyYAML>=6`) adds safe YAML 1.1 documents and
-  streams through a local SafeLoader subclass, RFC 6901 reads, owned
-  alias-preserving copies, XDM conversion, explicit `YamlJsonProjection` JSON
-  projection with located `yaml-json-projection` diagnostics, and
-  `YamlImportAdapter` (`application/yaml`, `xdm-sequence`). YAML has no
-  schema validation, rejects complex keys, sets, merge keys, unsafe tags, and
-  recursive aliases, and missing PyYAML raises `CapabilityUnavailable` with
-  remediation naming the extra.
-- [Packaged document formats](https://pyxsd.knorby.com/formats.html): a
-  bounded read-only `PackageContents` reader (`PackageLimits` budgets)
-  backs `DocxImportAdapter`, `EpubImportAdapter`, and `MxlImportAdapter` for
-  DOCX, EPUB, and compressed MusicXML. Imports keep primary XDM and every
-  original part as immutable resources, report metadata and mimetype evidence,
-  use `package-member` central-directory evidence for explicit format
-  detection, and never extract archives, fetch resources, execute scripts, or
-  process DTDs.
-- [Catalog HTML and Pandoc adapters](https://pyxsd.knorby.com/formats.html):
-  the optional `pyxsd-catalog[html5lib]` extra adds `HtmlImportAdapter` and
-  `Html5libProvider` (`parse.html5.xdm`, `format/html@1`) for recovered XHTML
-  XDM with parser version, encoding, and located issue evidence; missing
-  html5lib carries remediation naming the extra. `PandocProvider`,
-  `PandocImportAdapter`, `PandocExportAdapter`, `PandocJsonToXmlAdapter`,
-  `PandocXmlToJsonAdapter`, and `PandocLimits` expose
-  `transform.pandoc` over only the explicit `cli` transport and the
-  allowlisted `--sandbox` CLI. Atomic reader and writer edges compose around
-  the JSON AST (`application/vnd.pandoc.ast+json`, `xdm-map`) and the
-  schema-validated XML AST (`application/vnd.pandoc.ast+xml`, `xdm-document`)
-  with bounded time and byte streams and without PDF or `chunkedhtml`
-  output, network, or automatic installation; PDF-engine setup is
-  display-only guidance.
-- [General XHTML publication](https://pyxsd.knorby.com/formats.html):
-  `pyxsd.formats.xhtml` composes and inspects XHTML resource packages with
-  caller-selected member names, logical base URIs, stylesheets, and nested
-  assets, while `pyxsd.xslt.serialize_xdm` and `encode_xdm` expose supported
-  arbitrary-XDM serialization. The pyxsd-catalog distribution declares the
-  `format/xhtml-package@1` node with atomic `transform/xhtml-resources@1`
-  composition and `transform/xhtml-pdf@1` rendering edges, and its
-  in-process, confined CLI, prepared-runner, and MCP paths consume the same
-  inspected package bytes and resource policy.
+  declare schemas, formats, profiles, transforms, and conversion formulas in
+  version-1 TOML manifests. Formulas constrain the routes the planner
+  discovers. Fetch schema dependencies explicitly and compile offline.
+  Version-1 locks pin selected routes and verified resources for reuse or
+  offline transfer in bundles. Compose installed catalogs with private
+  manifests and explicit local overrides.
+- [OASIS XML Catalogs 1.1](https://pyxsd.knorby.com/catalog.html) resolves
+  URI, system, and public identifiers, with a trace of the catalog rules
+  applied. [Provider probes](https://pyxsd.knorby.com/providers.html) report
+  capabilities and missing prerequisites before you run a route.
+- [Vocabulary extensions](https://pyxsd.knorby.com/extensions.html): publish
+  callable operations and additive validation rules for XSD, RELAX NG,
+  schemaless XML, JSON, YAML, and TOML. Enable operations and rules
+  independently, and inspect separate grammar, rule, and effective verdicts
+  in Python, the CLI, and MCP. MCP can explain retained rule findings after
+  the input workspace closes.
+- [Strict NVDL validation](https://pyxsd.knorby.com/nvdl.html): compile
+  ISO/IEC 19757-4 scripts to dispatch XML sections by namespace and map
+  diagnostics to the original document. Opt in to candidate-local bindings
+  and gated transforms with `NvdlExtensions.BIND_TRANSFORM`.
+- [Document associations](https://pyxsd.knorby.com/associations.html):
+  discover `xml-model`, XSD hints, stylesheet, and OASIS catalog references
+  without fetching them. Resolve approved references under an explicit
+  policy while preserving the authoritative validation profile.
+- [Native TOML and YAML documents](https://pyxsd.knorby.com/schemaless-data.html):
+  retain native scalar types, query by JSON Pointer, convert to XDM, and
+  project explicitly to JSON. TOML also supports semantic serialization and
+  XML projection; YAML streams use the optional `pyxsd[yaml]` extra.
+- [Packaged formats and publication](https://pyxsd.knorby.com/formats.html):
+  import DOCX, EPUB, and compressed MusicXML with their original parts intact,
+  and compose XHTML packages with stylesheets and nested assets. Catalog
+  providers add HTML5 recovery, sandboxed Pandoc JSON and validated XML
+  abstract syntax tree routes, and XHTML-to-PDF rendering. Use public
+  `serialize_xdm` and `encode_xdm` to serialize supported XDM values.
+- [Simple XLink and XML identity helpers](https://pyxsd.knorby.com/api.html#xlink):
+  inspect link attributes, resolve unique same-document targets, and locate
+  selected subtree-expansion cycles. Use `expanded_name` or `index_by_id`
+  to inspect names and ID occurrences directly.
 
 ### Changed
 
-- Refreshed runtime, optional-integration, documentation, and CI tooling
-  dependencies to current allowed resolutions, including PyArrow 26, Pydantic
-  2.14, MCP 2.3, mypy 2.5.0, Ruff 0.17.7, pytest 9.2.0, and Sphinx 9.x. The
-  catalog's `reportlab` extra now requires ReportLab 5 and its `weasyprint`
-  extra requires WeasyPrint 70, closing the reported WeasyPrint advisories;
-  its only other extra is `html5lib`, and format- or vocabulary-named extras
-  are gone. The root `uv.lock` is tracked, the obsolete in-tree catalog
-  snapshot and its path dependency are removed so core development is
-  independent of the separate `pyxsd-catalog` repository, CI runs locked
-  installs, and external GitHub Actions are pinned to immutable commit SHAs.
-- The MusicXML, BPMN, CityGML, and OpenDRIVE example families now select
-  pinned `pyxsd-catalog` resources through `sources.toml` and thin verified
-  source adapters rather than family-local downloaders or cache layouts.
-  `download_sources.py` performs explicit catalog fetch/verification only;
-  OASIS mappings and verified archive members preserve compiled schema and
-  sample bytes. XRechnung also uses the same catalog-backed source path.
+- The optional [pyxsd-catalog companion](https://github.com/knorby/pyxsd-catalog)
+  owns the MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung catalogs and
+  application workflows. Core examples use verified catalog resources in
+  place of family-specific downloaders. pyxsd does not install the companion.
+- Track `uv.lock`, use locked installs in CI, and pin external GitHub Actions
+  to immutable revisions. Refresh dependencies, including MCP 2.4 and PyArrow
+  27. Documentation builds now require Python 3.13 or newer and use Docutils
+  0.23.2. The library still supports Python 3.11 and newer.
 
 ### Fixed
 
-- Selected formula locks, bundles, preflight, and runtime now share the
-  selected route's resource closure, including stylesheet and CSS resources
-  that only transform settings name while excluding resources reached only
-  through alternative routes or transforms. The closure carries every declared
-  closure member of the validating schemas rather than only their entry
-  resources, so route planning, `catalog check`, lock verification, bundle
-  building and import, and the runtime recheck all block on a missing or
-  corrupt include while unrelated routes stay available, and offline
-  compilation fails closed without touching the network. A lock whose
-  recorded resources
-  or transforms no longer match fails verification closed and is not rewritten
-  silently; refresh it explicitly with `CatalogLock.update(...,
-  resources=views)`.
-- A resource declared by a package-backed (installed) manifest must use a
-  package-relative `path`: an absolute path in any platform's spelling,
-  including Windows drive, UNC, drive-relative, and rooted forms, is rejected
-  when the manifest is read, before any host file can be opened, so an
-  installed manifest never resolves a file outside its package. Package
-  resource reads, schema-source fetches and compiles, catalog fetches,
-  bundles, and release indices resolve each member and reject any symbolic
-  link on the final member or an intermediate directory that leaves the
-  resolved package root before opening a host file; virtual traversables such
-  as zip-imported packages reject a detectable symbolic link. Local file
-  manifests and records built in code keep their absolute host paths.
-- Executing a selected route never fetches a resource, even under an
-  `ON_DEMAND` policy: missing verified bytes block the candidate with the
-  explicit fetch remediation, and a caller provisions the selected closure
-  deliberately with `Catalog.fetch`, `SchemaSource.fetch`, or an offline
-  bundle import before running offline.
-- Offline catalog resource resolution now reads a declared resource after
-  resolving a relative reference against a remote base, and reads a location
-  resolver candidate that names a catalog resource or declared URL through the
-  same policy, including OASIS catalog mappings. Relative candidates resolve
-  against the current location without re-entering the resolver, while origin
-  and verification denials, archive-member binding, and undeclared offline
-  failures keep their existing behavior.
-- The XSLT conformance assertion harness now reports an adapter gap for
-  zero-argument context-dependent functions such as `data()` and
-  `generate-id()` when a result-variable assertion has no context item,
-  while explicit-argument calls such as `data($result)` continue to evaluate.
-- A conformance case-budget alarm raised while evaluating a result assertion
-  now remains a harness timeout instead of being reported as an assertion
-  failure.
-- `fn:element-with-id()` no longer returns a document element whose own
-  typed value is an ID: element-borne IDs select only their parent element,
-  while `fn:id()`, ID-valued attributes, and parent elements of ID-bearing
-  children keep their results.
-- `resolve-uri()` resolves root-relative and network-path references such as
-  `/g` and `//g` against the active static base URI instead of returning them
-  unresolved, while keeping explicit bases, empty sequences, and URI error
-  codes unchanged.
-- Cross-tree ordering for document- and element-rooted trees now uses one
-  invocation-local tree identity, so tied trees cannot reorder with operand
-  order and concurrent transformations do not share ordering state.
-- A detached deep copy resolves an element's relative `xml:base` against the
-  copy construction site, while copied elements without `xml:base` keep their
-  source base URI.
-- XSLT keys now apply backwards-compatible string comparison key-wide when any
-  non-composite declaration has XSLT 1.0 behavior, compare `xs:untypedAtomic`
-  key operands as strings, and resolve datatype-less built-in atomics
-  consistently.
-- Execution-time `xsl:import-schema` root and dependency reads, including
-  local files and a resource policy's returned payloads, now charge each actual
-  read once to the active `max_resource_bytes` budget. Top-level compilation,
-  inline schema content, and compiled-artifact cache hits stay uncharged.
-- XSLT source parsing now applies the processor's `xml_policy` and `xml_limits`
-  snapshot to initial inputs and runtime `document()`/`xsl:source-document`
-  resources, including typed and cached paths. Parser policy and structural
-  rejections stay `ResourcePolicyError`, malformed XML keeps its existing
-  mapping, validation codes are unchanged, and each source still charges
-  `max_resource_bytes` once.
-- Direct XPath calls to stylesheet functions now resume with their original XDM
-  sequence when the call is in tail position, so map, array, node, atomic, and
-  function-item results keep their values, order, and identity instead of
-  failing as outside the scheduler bridge. Declared result coercion and
-  non-tail operand conversion keep their existing behavior.
+- Apply XSLT XML parser policies and limits consistently to initial and runtime
+  sources. Charge each execution-time schema import read to the resource
+  budget once.
+- Correct XSLT and XPath behavior for `element-with-id()`, relative URI
+  resolution, cross-tree ordering, copied `xml:base`, and key comparison.
+  Preserve XDM values and identity when a tail-position stylesheet function
+  returns to XPath.
+- Check the same resource closure when planning, locking, bundling, or running
+  a route. Include declared schema dependencies and assets named in transform
+  settings; leave unrelated routes available when a resource is missing.
+  Resolve relative references to verified resources offline and require
+  explicit fetching before execution.
+- Restrict installed catalog resources to their package and reject absolute
+  paths or symlinks that escape it.
 
 ## [1.5.0] - 2026-12-04
 

@@ -19,16 +19,14 @@ schema-aware XSLT 2.0/3.0. Schematron adds rule-based validation with native
 reports and SVRL; XSLT 1.0/2.0/3.0 and Python callables transform documents.
 Compile once, then query, edit, revalidate, or export many documents.
 
-The document APIs also import and export five XML/JSON conventions, load XML
-without a schema, and retain native JSON numbers and native TOML values,
-including temporal kinds and exact float identity, without precision loss.
-Native YAML documents use the lazy `pyxsd[yaml]` extra for safe YAML 1.1
-streams, XDM conversion, and explicit JSON projection. A bounded package
-reader imports DOCX, EPUB, and compressed MusicXML while preserving every
-original part; optional catalog providers recover HTML5 through html5lib and
-run sandboxed Pandoc AST conversion. Optional Pydantic and Arrow/Parquet
-adapters project the schema model into application models and analytical
-records.
+Use Python, the CLI, or a local Model Context Protocol (MCP) client to inspect
+schemas, diagnose exact validation failures, and run transformations. A
+processing pipeline can validate JSON against JSON Schema before passing the
+data to XSLT.
+
+The optional [pyxsd-catalog companion](https://github.com/knorby/pyxsd-catalog)
+supplies verified schemas, reusable vocabulary operations and validation
+rules, and conversion formulas and providers for specific formats.
 
 ## Install
 
@@ -38,15 +36,11 @@ Requires Python 3.11 or newer:
 pip install pyxsd
 ```
 
+Native XML/JSON/TOML processing needs no integration extra.
+
 For the MCP server, `pip install 'pyxsd[mcp]'` provides the `pyxsd-mcp`
 command, or configure your client to launch the server with `uvx`. Install
 `pyxsd[mcp-all]` instead for Pydantic, Arrow, and JSON Schema integrations.
-Native XML/JSON/TOML processing needs no integration extra. Native YAML uses
-`pyxsd[yaml]` (`PyYAML>=6`); catalog HTML recovery uses
-`pyxsd-catalog[html5lib]` (`html5lib>=1.1`); and Pandoc routes require an
-installed Pandoc 3 or later executable on the explicit `cli` transport. None
-of these optional tools is installed automatically. Trusted-local Python
-transformation execution remains disabled by default; clean XSLT previews still run.
 
 ```json
 {
@@ -118,56 +112,33 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Extend schemas with trusted vocabulary libraries](https://pyxsd.knorby.com/extensions.html):
-  publish operations and additive validation rules once through `Extensions`
-  or catalog `pyxsd.bindings` collections. Use them in Python
-  (`pyxsd.operation_service`, `doc.validation`), with `pyxsd operations` and
-  `pyxsd validate --target` on the CLI, in processing pipelines, and through
-  MCP discovery, calls, validation, and explanation with separate grammar and
-  rule verdicts.
+  publish operations and additive validation rules for XML, JSON, YAML, and
+  TOML. Call them from Python, the CLI, or MCP; keep grammar and rule verdicts
+  separate.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
   standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
   `pyxsd schematron`, or validate captured inputs with
   `pyxsd_schematron_validate` and `pyxsd_schematron_validate_documents`.
   Completed validations produce native reports, SVRL, or JSON.
 - [Coordinate processing pipelines](https://pyxsd.knorby.com/pipelines.html):
-  check one document with several validators, pass named bindings to gated
-  transforms, inspect and select a source format explicitly, enumerate
-  ranked typed routes to a target, run one selected route or an exact
-  ordered transform chain, and write through explicit sinks — from Python,
-  the `pyxsd pipeline` CLI, or the MCP pipeline tools.
+  combine validators, inspect input formats, discover typed routes to a
+  target, and run the route you select. Pass named bindings to transforms
+  only after the required checks pass, then choose where to write results.
 - [Discover document associations](https://pyxsd.knorby.com/associations.html):
-  inspect a document's `xml-model`, XSD instance-hint, stylesheet, and OASIS
-  catalog associations without resolving them, then compile an immutable,
-  policy-gated program under an explicit hint mode. Discovery fetches
-  nothing by default, executes no stylesheet, and never replaces an
-  authoritative profile.
+  inspect `xml-model`, XSD instance hints, stylesheets, and OASIS catalog
+  references before deciding which resources to resolve.
 - [Import packaged formats and run sandboxed conversions](https://pyxsd.knorby.com/formats.html):
-  import DOCX, EPUB, and compressed MusicXML through a bounded read-only ZIP
-  package reader that preserves all original parts as immutable resources; an
-  explicit `package-member` evidence path supports format detection without
-  reading member payloads. Optional catalog adapters recover HTML5 through
-  html5lib (`parse.html5.xdm`, lazy `pyxsd-catalog[html5lib]`) and convert
-  Pandoc AST JSON over the explicit `cli` transport (`transform.pandoc`,
-  `--sandbox`, allowlisted settings, bounded time and bytes, no PDF output).
+  import DOCX, EPUB, and compressed MusicXML while retaining the original
+  package parts. Catalog adapters recover HTML5, convert Pandoc JSON and
+  schema-validated XML abstract syntax trees, and publish XHTML to PDF.
 - [Validate compound documents with NVDL](https://pyxsd.knorby.com/nvdl.html):
-  compile a strict NVDL script once, dispatch each document by section, and
-  validate every candidate with XSD, RELAX NG, Schematron, predefined, or
-  nested NVDL schemas while the original document stays authoritative. Strict
-  mode is the default; opt-in `NvdlExtensions.BIND_TRANSFORM` accepts the
-  narrow `urn:pyxsd:nvdl:extensions:1` grammar for candidate-local bindings
-  and catalog-transform post-actions gated on candidate validity, without
-  implicit sinks, downloads, or automatic installs.
+  dispatch sections by namespace to XSD, RELAX NG, Schematron, predefined,
+  or nested NVDL validation. Opt in to candidate-local bindings and
+  transforms when you need them.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
-  formats, validation profiles, declarative schema sources, atomic transform
-  edges, and goal formulas in TOML. Discover every direct and indirect route
-  for a goal and select one explicitly, compile declared schemas offline after
-  explicit fetch, and reuse verified resources offline with portable
-  version-1 locks. Complete OASIS XML Catalogs 1.1 URI, system, and public
-  resolution includes rewrite, suffix, delegate, preference, `xml:base`,
-  groups, and `nextCatalog` entries with `ResolutionStep` evidence and no DTD
-  validation. See the
-  [pyxsd-catalog README](https://github.com/knorby/pyxsd-catalog) for the
-  records and adapters that distribution ships.
+  define formats, schemas, profiles, transforms, and formulas in TOML. Use
+  OASIS XML Catalogs 1.1 to resolve URI, system, and public identifiers, and
+  use locks and bundles to reuse verified resources offline.
 - [Probe installed providers](https://pyxsd.knorby.com/providers.html): discover
   provider entry points lazily, inspect declared and observed capabilities, and
   read remediation for absent or broken adapters.
@@ -182,13 +153,8 @@ makes validation errors fail the command; a bare run does not write XML.
   `pyxsd`, and `pyxsd-json` formats, and generate JSON Schema. `pyxsd-json`
   uses the schema for value types and tags ambiguous alternatives.
 - [Work without an XML schema](https://pyxsd.knorby.com/schemaless-data.html):
-  edit lexical XML trees, work with native JSON or TOML, project JSON or TOML
-  into XML with explicit mappings, project TOML explicitly into JSON, and use
-  JSON Schema/OpenAPI guidance for JSON documents. Native YAML documents add
-  the lazy `pyxsd[yaml]` extra (`PyYAML>=6`) with safe YAML 1.1 streams,
-  RFC 6901 reads, XDM conversion, explicit JSON projection, and
-  `YamlImportAdapter`; YAML has no schema validation and never stringifies
-  non-string scalar keys.
+  edit lexical XML trees, keep native JSON, YAML, and TOML types, and make
+  explicit projections between formats.
 - [Write transforms](https://pyxsd.knorby.com/transforms/writing.html): apply
   Python functions or reusable transform classes to the bound tree.
 - [Process multiple documents](https://pyxsd.knorby.com/batch.html): reuse a
@@ -196,19 +162,9 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Connect Pydantic and Arrow](https://pyxsd.knorby.com/integrations.html):
   generate access models or schema-derived tables and Parquet with optional extras.
 - [Use MCP tools](https://pyxsd.knorby.com/mcp.html): explore schemas and inspect
-  XML diagnostics through a local stdio server. With a trusted catalog launch
-  configuration, discover and call published operations
-  (`pyxsd_describe_operations`, `pyxsd_call_operation`) and run explainable
-  extended validation on XML or native catalog targets through
-  `pyxsd_validate_document` and `pyxsd_validate_documents`: base grammar,
-  rule, and effective verdicts stay separate, nonempty rule findings are
-  retained and pageable even when grammar validation succeeds, and
-  `pyxsd_explain_issue` explains retained rule guidance, spec links and
-  locations after workspace release. Plain clean validation still returns
-  `report: null` with no report artifact; Schematron stays in its dedicated
-  tools. Trusted-local Python execution is disabled by default; clean XSLT
-  previews still run, and trusted-local previews or active extension rules
-  require explicit opt-in.
+  XML diagnostics through a local stdio server. Inspect routes, preview XSLT,
+  and, with a trusted catalog configuration, call vocabulary operations or
+  explain retained rule findings.
 
 For runnable applications, browse the [examples](examples/README.md): GPX
 statistics, DOCX conversion, healthcare conversion and diagnosis,
@@ -224,10 +180,9 @@ Python-native XSLT 1.0/2.0/3.0 with schema-aware XSLT 2.0 and 3.0 profiles.
 [Processing pipelines](https://pyxsd.knorby.com/pipelines.html) combine validators
 and transforms in one Python plan, with typed routes to explicit targets
 across XSD, RELAX NG, Schematron, NVDL, and JSON Schema documents.
-The XSLT capability matrix identifies the measured profiles and selected-case
-results; streaming is outside the declared profiles. Schematron support is
-standalone and evidence-backed for the documented XSLT query-binding profiles;
-it does not claim ISO certification or add a format to generic MCP validation.
+See the [XSLT capability matrix](https://pyxsd.knorby.com/xslt.html) for
+measured profiles and the [Schematron guide](https://pyxsd.knorby.com/schematron.html)
+for supported query bindings.
 Packaged DOCX/EPUB/MXL import and package inspection use the base environment;
 native YAML needs `pyxsd[yaml]`; catalog HTML recovery needs
 `pyxsd-catalog[html5lib]`; and Pandoc routes need an installed Pandoc 3 or

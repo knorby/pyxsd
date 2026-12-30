@@ -13,7 +13,9 @@ summarizes XSD coverage, the RELAX NG and Schematron profiles, and the XSLT
 evidence boundary.
 
 Python {doc}`processing pipelines <pipelines>` combine XSD, RELAX NG,
-Schematron, and JSON Schema checks with named bindings and gated transforms.
+Schematron, NVDL, and JSON Schema checks with named bindings and gated
+transforms. Use {doc}`catalog` to discover typed routes and {doc}`formats`
+for package import, HTML recovery, Pandoc conversion, and XHTML publication.
 
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.

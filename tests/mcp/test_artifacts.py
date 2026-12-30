@@ -316,10 +316,11 @@ def test_spilled_list_keeps_cursor_in_envelope_page(tmp_path):
     from pyxsd.mcp.config import Limits
 
     async def scenario():
-        async with connected(tmp_path, limits=Limits(enforced=True, result_bytes=2 * 2**10)) as (
+        async with connected(tmp_path, limits=Limits(enforced=True, result_bytes=3 * 2**10)) as (
             client,
             services,
         ):
+            first_page_size = 10
             refs = [
                 await services.outputs.put_bytes(
                     str(index).encode(),
@@ -327,22 +328,25 @@ def test_spilled_list_keeps_cursor_in_envelope_page(tmp_path):
                     media_type="text/plain",
                     kind="result",
                 )
-                for index in range(6)
+                for index in range(first_page_size + 1)
             ]
-            # Five entries exceed the budget even with short Linux temp paths.
-            first = structured(await client.call_tool("pyxsd_list_artifacts", {"limit": 5}))
+            # Overflow the first page even with short paths, while leaving room
+            # for two entries whose paths include a pytest worker directory.
+            first = structured(
+                await client.call_tool("pyxsd_list_artifacts", {"limit": first_page_size})
+            )
             assert "summary" in first["data"]
             assert "next_cursor" not in first["data"]
             cursor = first["page"]["next_cursor"]
             assert cursor
-            assert first["page"]["returned"] == 5
+            assert first["page"]["returned"] == first_page_size
             assert first["page"]["truncated"] is True
             second = structured(
                 await client.call_tool("pyxsd_list_artifacts", {"limit": 2, "cursor": cursor})
             )
             # The spill result itself is also a retained artifact and follows
-            # the original third entry in the second page.
-            assert second["data"]["artifacts"][0]["id"] == refs[5].id
+            # the last original entry on the second page.
+            assert second["data"]["artifacts"][0]["id"] == refs[-1].id
             assert len(second["data"]["artifacts"]) == 2
             assert second["page"]["next_cursor"] is None
             assert "next_cursor" not in second["data"]

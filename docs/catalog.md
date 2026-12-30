@@ -12,6 +12,11 @@ what a conversion promises, and which discovered routes can deliver that
 result. Share these definitions across projects, lock the records and resources
 you select, and reuse verified content offline.
 
+Use [pyxsd-catalog](https://github.com/knorby/pyxsd-catalog) for ready-made
+vocabulary libraries: verified schemas, conversion formulas and providers,
+and reusable operations and validation rules. You can also compose those
+records with a private catalog for your own formats.
+
 ## How catalog records fit together
 
 A **format** describes a document or artifact: its representation, how to

@@ -543,7 +543,7 @@ def test_index_readme_and_changelog_register_routes():
     assert "formula" in readme
     changelog = _normalized(_read("CHANGELOG.md"))
     assert "typed" in changelog and "route" in changelog
-    assert "formula" in changelog and "implementation" in changelog
+    assert "formula" in changelog and "direct and indirect" in changelog
 
 
 def test_inspection_surface_is_lazy_in_a_fresh_interpreter():

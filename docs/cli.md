@@ -9,13 +9,10 @@ pyxsd [options]
 `pyxsd` is the console script installed by the package (equivalent to
 `python -m pyxsd`).
 
-The command does not run coordinated processing plans; use the
-{doc}`pyxsd.pipeline Python API <pipelines>` for that workflow. Catalog-backed
-plans and routes use the separate `pyxsd pipeline`, `pyxsd catalog`, and
-`pyxsd providers` command tree; its shared catalog, cache, network, and
-resource-budget options, including `--max-source-bytes`,
-`--max-member-bytes`, `--max-response-bytes`, and `--allow-origin`, are
-documented in {doc}`pipelines`.
+Use `pyxsd pipeline`, `pyxsd catalog`, and `pyxsd providers` for catalog-backed
+plans, routes, and provider probes. The {doc}`pipelines` guide covers their
+shared catalog, cache, network, and byte-limit options. To compose a plan that
+uses your own Python adapters or sinks, use the Python pipeline API.
 
 ## Catalog discovery and overrides
 

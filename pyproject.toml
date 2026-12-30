@@ -46,6 +46,7 @@ Repository = "https://github.com/knorby/pyxsd"
 Documentation = "https://pyxsd.knorby.com/"
 Issues = "https://github.com/knorby/pyxsd/issues"
 Changelog = "https://github.com/knorby/pyxsd/blob/develop/CHANGELOG.md"
+"Companion catalog" = "https://github.com/knorby/pyxsd-catalog"
 
 [project.scripts]
 pyxsd = "pyxsd.__main__:main"
@@ -65,7 +66,7 @@ dev = [
     "pytest-cov>=7",
     "hypothesis>=6.140",
     "mypy>=1.18",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "pre-commit>=4.6",
     # Independent XSD oracle. The CI workflow runs it as a required
     # job (PYXSD_RUN_ORACLE=1); locally it is env-gated.
@@ -83,7 +84,8 @@ dev = [
     "backports.zstd>=1.9,<2; python_version < '3.14'",
 ]
 docs = [
-    "sphinx>=8.2",
+    "sphinx>=9.2",
+    "docutils>=0.23.2",
     "myst-parser>=4.1",
     "furo>=2025.7",
     "sphinx-copybutton>=0.5.2",
@@ -94,6 +96,11 @@ docs = [
 # published extras and must never be installed by library users implicitly.
 examples-duckdb = ["duckdb>=1.4,<2"]
 examples-polars = ["polars>=1.32,<2"]
+
+[tool.uv.dependency-groups]
+# Sphinx releases for older Python versions require vulnerable Docutils versions.
+docs = { requires-python = ">=3.13" }
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/pyxsd"]
 
