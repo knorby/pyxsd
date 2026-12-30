@@ -48,6 +48,7 @@ from pyxsd.schemaless.toml_xdm import _TomlScalar
 from pyxsd.schemaless.tree import SchemalessElement
 from pyxsd.schemaless.types import _PARSE_ERRORS, ScalarAdapter, TypePolicy, TypeRef
 from pyxsd.validation import ValidationReport
+from pyxsd.xlink._vocabulary import ESCAPED_ASCII as _NS_FORBIDDEN_ASCII
 
 if TYPE_CHECKING:
     from referencing.jsonschema import SchemaRegistry
@@ -67,14 +68,6 @@ _NativeScalar: TypeAlias = _Scalar | _TomlScalar
 #: One value of either native data model the projector walks: a JSON value, or
 #: a native TOML value with its temporal kinds.
 _NativeValue: TypeAlias = NativeJsonValue | NativeTomlValue
-
-#: ASCII characters XLink 1.0 section 5.4 percent-escapes. A namespace name is
-#: a literal identifier, never an escaped ``xs:anyURI`` value, so these cannot
-#: appear in one; legal non-ASCII IRI characters remain allowed.
-_NS_FORBIDDEN_ASCII = frozenset(
-    [chr(code) for code in range(0x20)]
-    + [" ", "<", ">", '"', "{", "}", "|", "\\", "^", "`", "\x7f"]
-)
 
 
 @dataclass(frozen=True, slots=True)

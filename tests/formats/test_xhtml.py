@@ -378,6 +378,25 @@ def test_directory_reference_does_not_match_a_member(href):
     assert caught.value.member_path == "figure.svg/"
 
 
+@pytest.mark.parametrize("name", ["image", "use"])
+def test_svg_asset_inspection_checks_both_hrefs(name):
+    document = _document(
+        (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head/>'
+            '<body xmlns:s="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink">'
+            f'<s:svg><s:{name} href="#shape" l:href="../../../outside.svg"/></s:svg></body></html>'
+        ).encode()
+    )
+    assert [ref.href for ref in inspect_xhtml(document).references] == [
+        "#shape",
+        "../../../outside.svg",
+    ]
+    package = compose_xhtml(document, document_uri=_MEMBER, stylesheet=_resource(_STYLE))
+    with pytest.raises(XhtmlPackageError, match="unsafe reference") as caught:
+        inspect_xhtml_package(package)
+    assert caught.value.location.attribute == "{http://www.w3.org/1999/xlink}href"
+
+
 def test_reference_inspection_distinguishes_fragments_and_external_missing_members():
     document = _document(
         b'<html xmlns="http://www.w3.org/1999/xhtml"><head><link/>'

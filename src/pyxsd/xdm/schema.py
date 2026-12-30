@@ -22,7 +22,7 @@ from types import MappingProxyType
 from typing import Any, Literal, cast
 
 from pyxsd import xsd_data_types as xsd
-from pyxsd.namespaces import XML_NS, XSD_NS, XSI_NS, clark, local_name, namespace_of
+from pyxsd.namespaces import XLINK_NS, XML_NS, XSD_NS, XSI_NS, clark, local_name, namespace_of
 from pyxsd.xdm.annotations import (
     builtin_type_classes,
     id_kind_for,
@@ -42,7 +42,7 @@ __all__ = [
 ]
 
 _XSD_VERSION_NAMES = frozenset({"1.0", "1.1"})
-_INJECTED_NAMESPACES = frozenset({XML_NS, XSI_NS, "http://www.w3.org/1999/xlink"})
+_INJECTED_NAMESPACES = frozenset({XML_NS, XSI_NS, XLINK_NS})
 _ELEMENT_KINDS = frozenset({"Element"})
 _TYPE_KINDS = frozenset({"SimpleType", "ComplexType"})
 _ATTRIBUTE_KINDS = frozenset({"Attribute"})

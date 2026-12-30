@@ -21,6 +21,7 @@ from pyxsd.pipeline.errors import ResourceUriError
 from pyxsd.pipeline.resources import PipelineResource, ResourceBag
 from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xlink import XLINK_HREF
 from pyxsd.xml_policy import XmlParserPolicy
 from pyxsd.xslt import SerializationParameters, XsltSerializationError, encode_xdm
 from pyxsd.xslt.runtime.builder import ResultBuilder
@@ -43,7 +44,6 @@ XHTML_PACKAGE_FORMAT = FormatRef(
 
 _XHTML = "{http://www.w3.org/1999/xhtml}"
 _SVG = "{http://www.w3.org/2000/svg}"
-_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 _PACKAGE_ORIGIN = "https://pyxsd.invalid/"
 _SERIALIZATION = SerializationParameters(
     method="xhtml",
@@ -63,8 +63,8 @@ _ASSET_ATTRIBUTES = {
     _XHTML + "object": ("data",),
     _XHTML + "input": ("src",),
     _XHTML + "link": ("href",),
-    _SVG + "image": ("href", _XLINK_HREF),
-    _SVG + "use": ("href", _XLINK_HREF),
+    _SVG + "image": ("href", XLINK_HREF),
+    _SVG + "use": ("href", XLINK_HREF),
 }
 _URL_CONTROL = re.compile(r"[\x00-\x20\x7f\\]")
 # Match comments and strings before URLs so examples inside them are inert.

@@ -170,7 +170,8 @@ def lexical_attribute(receiver: object, name: str) -> str | None:
 
     Accepts an XSD, RELAX NG or schemaless XML element, or an :class:`XmlView`.
     Returns ``None`` for an absent attribute and ``""`` for a present empty
-    one. On XSD, this reads the bound tree's lexical attribute store and
+    one. On XSD, this reads the lexical attribute store on complex and
+    simple-typed elements and
     excludes unapplied lexical values such as a schema default on an absent
     attribute.
 
@@ -180,10 +181,13 @@ def lexical_attribute(receiver: object, name: str) -> str | None:
     node = cast(object, receiver.node) if isinstance(receiver, XmlView) else receiver
     attributes: object = None
     schema_base_module = _sys_modules.get("pyxsd.schema_base")
+    datatype = getattr(_sys_modules.get("pyxsd.xsd_data_types"), "XsdDataType", ())
     if isinstance(node, LexicalElement):
         attributes = node._attribs_
         key = name
-    elif schema_base_module is not None and isinstance(node, schema_base_module.SchemaBase):
+    elif (schema_base_module is not None and isinstance(node, schema_base_module.SchemaBase)) or (
+        isinstance(node, datatype) and hasattr(node, "_name_")
+    ):
         attributes = getattr(node, "_attribs_", None)
         key = name
         if isinstance(attributes, Mapping) and name not in attributes:
