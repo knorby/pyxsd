@@ -347,6 +347,43 @@ def test_unowned_and_ambiguous_expansions():
         analyze_expansions(doc, element_names=("use",), href_attributes="href")
 
 
+def test_expansion_locations_keep_original_xsd_sibling_indices():
+    from pyxsd.xlink import analyze_expansions
+
+    schema = pyxsd.Schema.compile(
+        StringIO(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:element name="r"><xs:complexType><xs:sequence>'
+            '<xs:element name="use" type="xs:anyType" maxOccurs="unbounded"/>'
+            "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+        )
+    )
+    doc = schema.parse(
+        StringIO(
+            f'<r xmlns:l="{NS}" xmlns:xs="http://www.w3.org/2001/XMLSchema"'
+            ' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+            '<use xsi:type="xs:integer" l:href="#discarded">invalid</use>'
+            '<use l:href="#missing"/><use xml:id="cycle" l:href="#cycle"/>'
+            '<use l:href="#dup"/><use xml:id="dup" mark="first"/>'
+            '<use xml:id="dup" mark="second"/></r>'
+        )
+    )
+    result = analyze_expansions(doc, element_names=("use",))
+    missing, ambiguous = result.unresolved
+    (cycle,) = result.cycles
+    assert [doc.locate(finding.location).bound for finding in result.unresolved] == [
+        "#missing",
+        "#dup",
+    ]
+    assert missing.location.path[-1].index == 2
+    assert doc.locate(cycle.primary_location).bound == "#cycle"
+    assert cycle.primary_location.span is None
+    assert [location.path[-1].index for location in ambiguous.related_locations] == [5, 6]
+    assert [
+        doc.locate(location).bound._attribs_["mark"] for location in ambiguous.related_locations
+    ] == ["first", "second"]
+
+
 def test_expansion_occurrences_with_aliases():
     from pyxsd.xlink import analyze_expansions
 

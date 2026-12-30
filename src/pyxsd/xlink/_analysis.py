@@ -148,13 +148,16 @@ def analyze_expansions(
 
     def location(sequence: int, attribute: str | None = None) -> IssueLocation:
         occurrence = occurrences[sequence]
-        steps = [occurrence.step]
-        parent = occurrence.parent
-        while parent is not None:
-            ancestor = occurrences[parent]
-            steps.append(ancestor.step)
-            parent = ancestor.parent
-        result = _xml_location(document, occurrence.node, tuple(reversed(steps)))
+        provenance = document._provenance
+        result = None if provenance is None else provenance.bound_location(occurrence.node)
+        if result is None:
+            steps = [occurrence.step]
+            parent = occurrence.parent
+            while parent is not None:
+                ancestor = occurrences[parent]
+                steps.append(ancestor.step)
+                parent = ancestor.parent
+            result = _xml_location(document, occurrence.node, tuple(reversed(steps)))
         return replace(result, attribute=attribute, span=None) if attribute is not None else result
 
     unresolved: list[UnresolvedReference] = []
