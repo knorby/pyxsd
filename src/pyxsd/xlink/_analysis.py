@@ -58,8 +58,23 @@ class ReferenceAnalysis:
 @dataclass(frozen=True, slots=True)
 class _Occurrence:
     node: XMLNode
-    parent: int | None
+    parent: _Occurrence | None
     step: PathStep
+    nearest_owner: int | None  # The closest ID-bearing occurrence, including this one.
+
+    def location(self, document: Document, attribute: str | None = None) -> IssueLocation:
+        from pyxsd.extension_views import _xml_location
+
+        provenance = document._provenance
+        result = None if provenance is None else provenance.bound_location(self.node)
+        if result is None:
+            steps = [self.step]
+            ancestor = self.parent
+            while ancestor is not None:
+                steps.append(ancestor.step)
+                ancestor = ancestor.parent
+            result = _xml_location(document, self.node, tuple(reversed(steps)))
+        return replace(result, attribute=attribute, span=None) if attribute is not None else result
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +130,7 @@ def analyze_expansions(
     :raises ValueError: A name selection is empty or contains a blank name.
     :raises ~pyxsd.PyXSDError: Lexical evidence is unavailable.
     """
-    from pyxsd.extension_views import _name, _xml_location
+    from pyxsd.extension_views import _name
 
     _validate_names(element_names, "element_names")
     names = frozenset(element_names)
@@ -124,48 +139,34 @@ def analyze_expansions(
 
     occurrences: dict[int, _Occurrence] = {}
     siblings: dict[tuple[int | None, str], int] = {}
-    nearest_scope: dict[int | None, int | None] = {None: None}
-    enclosing_scope: dict[int, int | None] = {}
     targets: dict[str, list[int]] = {}
     graph: dict[int, list[_Edge]] = {}
     references: list[tuple[int, str, str]] = []
-    for sequence, parent, node in _walk(document.root):
+    for sequence, parent_sequence, node in _walk(document.root):
         name = _name(document, node)
-        key = (parent, name)
+        key = (parent_sequence, name)
         sibling = siblings.get(key, 0) + 1
         siblings[key] = sibling
-        occurrences[sequence] = _Occurrence(node, parent, PathStep(name, sibling))
-        scope = nearest_scope[parent]
+        parent = None if parent_sequence is None else occurrences[parent_sequence]
+        owner = None if parent is None else parent.nearest_owner
         values = _ids_for(node, ids)
         if values:
             _add_targets(targets, values, sequence)
-            enclosing_scope[sequence] = scope
-            scope = sequence
+            owner = sequence
             graph[sequence] = []
-        nearest_scope[sequence] = scope
+        occurrences[sequence] = _Occurrence(node, parent, PathStep(name, sibling), owner)
         if name in names and (selected := _select_href(node, href_attributes)) is not None:
             references.append((sequence, *selected))
 
-    def location(sequence: int, attribute: str | None = None) -> IssueLocation:
-        occurrence = occurrences[sequence]
-        provenance = document._provenance
-        result = None if provenance is None else provenance.bound_location(occurrence.node)
-        if result is None:
-            steps = [occurrence.step]
-            parent = occurrence.parent
-            while parent is not None:
-                ancestor = occurrences[parent]
-                steps.append(ancestor.step)
-                parent = ancestor.parent
-            result = _xml_location(document, occurrence.node, tuple(reversed(steps)))
-        return replace(result, attribute=attribute, span=None) if attribute is not None else result
-
     unresolved: list[UnresolvedReference] = []
     for sequence, attribute, href in references:
+        occurrence = occurrences[sequence]
         kind, fragment = _reference(href)
         if kind in ("malformed", "external"):
             unresolved.append(
-                UnresolvedReference(kind, href, location(sequence, attribute), (), sequence)
+                UnresolvedReference(
+                    kind, href, occurrence.location(document, attribute), (), sequence
+                )
             )
             continue
         candidates = targets.get(fragment, ())
@@ -174,17 +175,18 @@ def analyze_expansions(
                 UnresolvedReference(
                     "ambiguous" if candidates else "unresolved",
                     fragment,
-                    location(sequence, attribute),
-                    tuple(location(candidate) for candidate in candidates),
+                    occurrence.location(document, attribute),
+                    tuple(occurrences[candidate].location(document) for candidate in candidates),
                     sequence,
                 )
             )
             continue
         edge = _Edge(candidates[0], fragment, sequence, attribute)
-        owner = nearest_scope[sequence]
+        owner = occurrence.nearest_owner
         while owner is not None:
             graph[owner].append(edge)
-            owner = enclosing_scope[owner]
+            parent = occurrences[owner].parent
+            owner = None if parent is None else parent.nearest_owner
 
     cycles = []
     for edges in _witnesses(graph):
@@ -192,8 +194,11 @@ def analyze_expansions(
         cycles.append(
             ReferenceCycle(
                 (f"#{closing.fragment}", *(f"#{edge.fragment}" for edge in edges)),
-                location(closing.sequence, closing.attribute),
-                tuple(location(edge.sequence, edge.attribute) for edge in edges[:-1]),
+                occurrences[closing.sequence].location(document, closing.attribute),
+                tuple(
+                    occurrences[edge.sequence].location(document, edge.attribute)
+                    for edge in edges[:-1]
+                ),
                 min(edge.sequence for edge in edges),
             )
         )
