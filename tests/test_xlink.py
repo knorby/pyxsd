@@ -182,3 +182,75 @@ def test_xml_bindings_preserve_lexical_xlink():
         assert attributes(document.view_at("/r")) == LinkAttributes(
             " #a ", None, None, None, None, None, None
         )
+
+
+def test_local_index_unique_occurrences_and_aliases():
+    from pyxsd.xlink import LocalIndex, Resolution
+
+    root = parse_xml(
+        b'<r xmlns:g="urn:g"><a xml:id="one" id="alias" g:id="one"/>'
+        b'<a id="dup"/><a id="dup"/><a id="a%20b"/><a id=" "/><a id=" exact "/></r>'
+    ).root
+    first = root.children[0]
+    assert LocalIndex(root).resolve("#one").target is first
+    assert LocalIndex(root, ids=("id",)).resolve("#one").kind == "unresolved"
+    index = LocalIndex(root, ids=("{http://www.w3.org/XML/1998/namespace}id", "{urn:g}id", "id"))
+    assert index.resolve("#one").target is first
+    assert index.resolve("#alias").target is first
+    assert index.resolve("#dup") == Resolution("ambiguous", "dup", None)
+    assert index.resolve("#a%20b").target is root.children[3]
+    assert index.resolve("#exact").kind == "unresolved"
+    assert LocalIndex(None).resolve("#x") == Resolution("unresolved", "x", None)
+    assert index.resolve("other#one") == Resolution("external", None, None)
+    assert index.resolve("#") == Resolution("malformed", None, None)
+    assert index.resolve(None) == Resolution("absent", None, None)
+    first.set_attribute("id", "new")
+    assert index.resolve("#alias").target is first
+    assert LocalIndex(root, ids=("id",)).resolve("#new").target is first
+
+
+def test_local_index_selector_and_depth():
+    from pyxsd.xlink import LocalIndex
+
+    schema = pyxsd.Schema.compile(
+        StringIO(
+            '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r">'
+            '<xs:complexType><xs:sequence><xs:element name="a" maxOccurs="unbounded">'
+            '<xs:complexType><xs:attribute name="key" type="xs:ID"/></xs:complexType>'
+            "</xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>"
+        )
+    )
+    root = schema.parse(StringIO('<r><a key="one"/><a key="two"/></r>')).root
+    calls = []
+
+    def ids(node):
+        calls.append(node)
+        key = pyxsd.lexical_attribute(node, "key")
+        return () if key is None else (key, key)
+
+    index = LocalIndex(root, ids=ids)
+    assert calls == [root, *root._children_]
+    assert index.resolve("#two").target is calls[-1]
+    error = RuntimeError("selection failed")
+
+    def fail(node):
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        LocalIndex(root, ids=fail)
+    assert caught.value is error
+    for selector in (lambda node: "id", lambda node: (1,)):
+        with pytest.raises(TypeError):
+            LocalIndex(root, ids=selector)
+    with pytest.raises(TypeError):
+        LocalIndex(None, ids="id")
+    with pytest.raises(ValueError):
+        LocalIndex(None, ids=())
+
+    flat = parse_xml(b"<r>" + b"<a/>" * sys.getrecursionlimit() + b'<a id="last"/></r>').root
+    parent = flat.children[0]
+    for child in tuple(flat.children[1:]):
+        flat.remove_child(child)
+        parent.append_child(child)
+        parent = child
+    assert LocalIndex(flat, ids=("id",)).resolve("#last").target is parent
