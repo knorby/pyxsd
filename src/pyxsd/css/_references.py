@@ -36,23 +36,16 @@ def _import_target(prelude: list[Any]) -> tuple[Reference, int] | None:
     return None
 
 
-def _walk_tokens(
+def _walk_references(
     tokens: list[Any],
     references: list[Reference],
-    issues: list[CssIssue],
     *,
     skip_index: int | None = None,
 ) -> None:
     for index, token in enumerate(tokens):
-        if index == skip_index:
+        if index == skip_index or token.type in _TRIVIA:
             continue
-        if token.type in _TRIVIA:
-            continue
-        if token.type == "error":
-            issues.append(
-                CssIssue(token.kind, token.message, token.source_line, token.source_column)
-            )
-        elif token.type == "url":
+        if token.type == "url":
             references.append(Reference("url", token.value, token.source_line, token.source_column))
         elif token.type == "function":
             if token.lower_name == "url":
@@ -62,9 +55,24 @@ def _walk_tokens(
                         Reference("url", string.value, string.source_line, string.source_column)
                     )
                     continue
-            _walk_tokens(token.arguments, references, issues)
+            _walk_references(token.arguments, references)
         elif token.type.endswith(" block"):
-            _walk_tokens(token.content, references, issues)
+            _walk_references(token.content, references)
+
+
+def token_issues(tokens: list[Any]) -> list[CssIssue]:
+    """Collect component-value parser errors recursively from tokens."""
+    issues: list[CssIssue] = []
+    for token in tokens:
+        if token.type == "error":
+            issues.append(
+                CssIssue(token.kind, token.message, token.source_line, token.source_column)
+            )
+        elif token.type == "function":
+            issues.extend(token_issues(token.arguments))
+        elif token.type.endswith(" block"):
+            issues.extend(token_issues(token.content))
+    return issues
 
 
 def references_for_rule(
@@ -79,13 +87,12 @@ def references_for_rule(
     ``"import"`` and skipped during general ``url`` token traversal.
     """
     references: list[Reference] = []
-    issues: list[CssIssue] = []
     skip_index: int | None = None
     if is_import:
         target = _import_target(prelude)
         if target is not None:
             ref, skip_index = target
             references.append(ref)
-    _walk_tokens(prelude, references, issues, skip_index=skip_index)
-    _walk_tokens(content, references, issues)
-    return references, issues
+    _walk_references(prelude, references, skip_index=skip_index)
+    _walk_references(content, references)
+    return references, token_issues(prelude) + token_issues(content)

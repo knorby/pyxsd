@@ -43,6 +43,27 @@ def test_unexpected_rule_kinds_and_positions():
     assert result.issues[1].message
 
 
+def test_nested_value_token_errors_reported_alongside_declarations():
+    from pyxsd import css
+
+    bad_url = css.inspect_declarations("fill:url(bad value); stroke:red")
+    assert [d.name for d in bad_url.declarations] == ["fill", "stroke"]
+    assert bad_url.declarations[1].value == "red"
+    assert [(i.code, i.line, i.column) for i in bad_url.issues] == [("bad-url", 1, 6)]
+    assert bad_url.issues[0].message
+
+    mixed = css.inspect_declarations("fill: var(--x, url(bad value)); bad;\nstroke: red")
+    assert [d.name for d in mixed.declarations] == ["fill", "stroke"]
+    assert [(i.code, i.line, i.column) for i in mixed.issues] == [
+        ("bad-url", 1, 16),
+        ("invalid", 1, 36),
+    ]
+
+    nested_block = css.inspect_declarations("transform: translate([a=url(bad value)]); opacity: 1")
+    assert [d.name for d in nested_block.declarations] == ["transform", "opacity"]
+    assert [(i.code, i.line, i.column) for i in nested_block.issues] == [("bad-url", 1, 25)]
+
+
 def test_value_whitespace_and_important_preserved():
     from pyxsd import css
 

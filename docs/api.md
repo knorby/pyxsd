@@ -708,12 +708,18 @@ The returned `DeclarationList` holds the exact input `source`,
   properties such as `--ThemeColor` and `FILL` are distinguished from
   `fill`), `value` (serialized CSS component values without `!important`;
   token spelling and spacing can be normalized, such as a leading space
-  after the colon), `important` (`bool`), and one-based `line` and `column`
-  of the property name. Declaration order and duplicates are preserved.
-- Each `CssIssue` has `code`, `message`, `line`, and `column`. Malformed
-  declarations are reported alongside usable ones, and at-rules or qualified
-  rules found inside a declaration list produce code `"unexpected-rule"`.
-  tinycss2 error-recovery codes such as `"invalid"` are passed through.
+  after the colon, and malformed tokens serialize with tinycss2 placeholders
+  such as `url([bad url])`), `important` (`bool`), and one-based `line` and
+  `column` of the property name. Declaration order and duplicates are
+  preserved.
+- Each `CssIssue` has `code`, `message`, `line`, and `column`. `issues` are
+  sorted by source position and include both malformed list items and
+  component-value token errors nested inside kept declarations' values (for
+  example `bad-url` in `fill:url(bad value)` or `var(--x, url(bad value))` —
+  the declaration is still returned alongside its diagnostic). At-rules or
+  qualified rules found inside a declaration list produce code
+  `"unexpected-rule"`, and tinycss2 error-recovery codes such as `"invalid"`
+  and `"bad-url"` are passed through.
 
 ```python
 from pyxsd import css

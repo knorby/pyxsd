@@ -38,7 +38,9 @@ class DeclarationList:
     """Result of inspecting a CSS declaration list.
 
     ``source`` is the exact input string, kept unmodified alongside parsed
-    ``declarations`` (duplicates preserved, in order) and ``issues``.
+    ``declarations`` (duplicates preserved, in order) and ``issues`` sorted by
+    source position. ``issues`` includes both unrecoverable list items and
+    component-value token errors nested inside kept declarations' values.
     """
 
     source: str
