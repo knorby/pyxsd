@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,4 +43,54 @@ class DeclarationList:
 
     source: str
     declarations: tuple[Declaration, ...]
+    issues: tuple[CssIssue, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """One top-level CSS stylesheet rule.
+
+    ``name`` is the lowercased at-rule keyword (without ``@``) for at-rules
+    and ``None`` for qualified rules. ``prelude`` is the serialized prelude
+    tokens. ``content`` is the serialized interior of the ``{}`` block, or
+    ``None`` for an at-rule without a block; an empty block serializes to
+    ``""``. ``line`` and ``column`` are one-based positions of the rule.
+    """
+
+    kind: Literal["qualified-rule", "at-rule"]
+    name: str | None
+    prelude: str
+    content: str | None
+    line: int
+    column: int
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    """A literal ``@import`` target or ``url(...)`` value in a stylesheet.
+
+    ``href`` is the CSS-decoded value as written, without base-URL
+    resolution. ``line`` and ``column`` point to the URL or string token.
+    """
+
+    kind: Literal["import", "url"]
+    href: str
+    line: int
+    column: int
+
+
+@dataclass(frozen=True, slots=True)
+class Stylesheet:
+    """Result of inspecting a CSS stylesheet.
+
+    ``source`` is the exact input (text or bytes). ``encoding`` is the web
+    encoding name chosen for byte input, or ``None`` for text input.
+    ``references`` are reported in document order without deduplication;
+    ``issues`` are reported in source-position order.
+    """
+
+    source: str | bytes
+    encoding: str | None
+    rules: tuple[Rule, ...]
+    references: tuple[Reference, ...]
     issues: tuple[CssIssue, ...]

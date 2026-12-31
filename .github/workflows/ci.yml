@@ -67,6 +67,9 @@ jobs:
           doc = schema.parse(io.StringIO("<root>installed</root>"))
           assert doc.is_valid
           assert doc.querySelector("root") is doc.root
+          from pyxsd import css
+          assert css.inspect_declarations("fill:red").declarations[0].value == "red"
+          assert css.inspect_stylesheet(b"p{}").encoding == "utf-8"
           assert {skill.name for skill in list_skills()} == {
               "pyxsd-cli",
               "pyxsd-development",
