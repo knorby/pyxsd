@@ -784,8 +784,8 @@ such as `@media` remain in their parent rule's serialized `content`.
 deduplication, including references inside nested blocks and selector-free
 preludes:
 
-- `kind="import"`: the literal target string or `url(...)` of a top-level or
-  nested `@import` rule (its first non-whitespace, non-comment token). The
+- `kind="import"`: the literal target string or `url(...)` of a top-level
+  `@import` rule (its first non-whitespace, non-comment token). The
   `@import` target is counted once as `"import"`, not a second time as
   `"url"`. A `@import` whose first token is not a literal string or literal
   `url(...)` produces no `"import"` reference.
