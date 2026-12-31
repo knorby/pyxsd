@@ -76,7 +76,7 @@ schema also provides `stub`, `from_data`, `from_json`, `json_schema`,
 `projection`, `projection_classes`, `dependencies`, `require_valid`, and
 `iter_parse`. The document provides `to_dict`, `to_data`, `to_json`,
 `annotations`, `revalidate`, `locate`, `write`, `to_string`, `to_xdm`, `xpath`,
-`walk`, and `transform`.
+`querySelector`, `querySelectorAll`, `walk`, and `transform`.
 
 Scalar alternatives use `AlternativeValue`; correlated list assignments use
 `ListInterpretation`; pattern capture returns `NodeAnnotations`. Datatype
@@ -281,6 +281,8 @@ Common document entry points; full signatures and contracts are in the
    ~pyxsd.document.Document.find
    ~pyxsd.document.Document.findall
    ~pyxsd.document.Document.xpath
+   ~pyxsd.document.Document.querySelector
+   ~pyxsd.document.Document.querySelectorAll
    ~pyxsd.document.Document.to_dict
    ~pyxsd.document.Document.to_data
    ~pyxsd.document.Document.to_json
@@ -296,8 +298,11 @@ Common document entry points; full signatures and contracts are in the
 `findall(...)` returns a list. Both use ElementTree paths relative to the
 document root. `xpath(expr, *, namespaces=None)` returns original bound
 nodes for node results and passes scalar results through. Absolute XPath
-paths include the root name. See {doc}`data-model` for whitespace, namespace,
-and source-fidelity limits, and {doc}`quickstart` for runnable queries.
+paths include the root name. `querySelector(selector, *, namespaces=None)`
+returns the first matching bound element or `None`, and `querySelectorAll(...)`
+returns a static list of matching bound elements using CSS selectors (see
+{ref}`css`). See {doc}`data-model` for whitespace, namespace, and
+source-fidelity limits, and {doc}`quickstart` for runnable queries.
 
 ## JSON data conversion
 
@@ -582,6 +587,241 @@ analysis. The detached report records exact occurrences, and the caller
 chooses how to treat them. These Python operations never open referenced
 resources. See the [generated XLink reference](autoapi/pyxsd/xlink/index)
 for signatures and result types.
+
+(css)=
+## CSS selection and inspection
+
+Select elements with CSS selectors and inspect CSS declarations and
+stylesheets from Python on XSD, RELAX NG, and schemaless XML documents.
+Selector matching uses [cssselect2](https://github.com/Kozea/cssselect2) in
+XML mode; CSS syntax parsing uses
+[tinycss2](https://github.com/Kozea/tinycss2). Both are pure-Python base
+dependencies, and CSS modules import them lazily.
+
+### Selecting bound XML elements
+
+`Document.querySelector(selector, *, namespaces=None)` returns the first
+matching bound element or `None`. `Document.querySelectorAll(selector, *,
+namespaces=None)` returns a static `list` of matching bound elements in
+document order (possibly empty). Both are inherited by XSD `Document`,
+`pyxsd.relaxng.RelaxNGDocument`, and schemaless XML documents. Each match is
+the original bound Python object, so its XSD types, RELAX NG bindings,
+extension methods, and identity are preserved. `None` is returned for no
+match; test with `is not None` rather than truthiness, because some typed
+XSD values compare equal to zero.
+
+```python
+from pyxsd import css, lexical_attribute
+from pyxsd.schemaless import parse_xml
+
+doc = parse_xml(
+    b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:z="http://www.w3.org/1999/xlink">'
+    b'<g id="shapes"><rect id="a" width="10" style="fill: red; stroke-width: 2"/></g>'
+    b'<use z:href="#a"/></svg>'
+)
+ns = {"s": "http://www.w3.org/2000/svg", "x": "http://www.w3.org/1999/xlink"}
+
+rect = doc.querySelector("s|g > s|rect", namespaces=ns)
+assert rect is not None
+assert rect is doc.querySelectorAll("s|rect", namespaces=ns)[0]
+uses = doc.querySelectorAll("s|use[x|href]", namespaces=ns)
+assert len(uses) == 1
+assert lexical_attribute(uses[0], "{http://www.w3.org/1999/xlink}href") == "#a"
+assert doc.querySelector("s|missing", namespaces=ns) is None
+
+style = lexical_attribute(rect, "style")
+assert style is not None
+decls = css.inspect_declarations(style)
+assert [(d.name, d.important) for d in decls.declarations] == [
+    ("fill", False),
+    ("stroke-width", False),
+]
+```
+
+Matching observes the current bound tree, including committed mutations,
+and builds a fresh projection for each call; the returned list is a snapshot,
+while the element objects themselves stay live. A comma-separated selector
+list is one query, and an element matched by several branches appears once per
+occurrence. The document element is a candidate. Two equal-valued sibling
+occurrences stay distinct results. A document without a root element raises
+`PyXSDError`.
+
+Namespace and name rules in XML mode:
+
+- Selector prefixes come from the `namespaces` mapping, not from prefixes in
+  the XML source. In `namespaces={"x": "http://www.w3.org/1999/xlink"}`,
+  `x|href` matches an attribute in the XLink namespace whether the source
+  spelled it `xlink:href` or `z:href`.
+- An unprefixed type selector such as `rect` matches any namespace unless
+  `namespaces` contains a `None` key, which sets the default namespace for
+  unprefixed type selectors. Write `s|rect` for one namespace, `|rect` for
+  elements in no namespace, and `*|rect` or unprefixed `rect` for any
+  namespace.
+- Unprefixed attribute selectors such as `[width]` match unqualified
+  attributes only. Use a namespace prefix for namespaced attributes, as in
+  `[x|href]` above.
+- Element and attribute names are case-sensitive. `#id` and `.cls` match
+  literal unqualified `id` and `class` attributes; `#id` does not match
+  `xml:id`. For `xml:id`, pass the XML namespace URI in `namespaces` and use
+  an attribute selector such as `[xml|id="box"]`. Duplicate IDs match each
+  occurrence; use {ref}`xlink` `LocalIndex` when you need uniqueness checks
+  and reference resolution.
+
+Only document-level query methods are provided. Element-scoped CSS queries
+are not methods on bound elements, avoiding schema attribute name
+collisions and the ancestry, sibling-position, and language-inheritance
+differences of element-scoped selectors. Matching is static over elements:
+pseudo-classes that require an interactive browser state (such as `:hover`)
+or pseudo-elements (such as `::before`) do not select tree elements, and
+selectors do not compute styles.
+
+Selectors are passed to cssselect2 without pyxsd-specific rewrites or feature
+guards. Invalid syntax, unsupported selector forms, and cssselect2 syntax
+errors raise `pyxsd.css.SelectorError`, a `PyXSDError` subclass with
+`message` and optional one-based `line` and `column` (populated when
+cssselect2 reports an offending token, otherwise `None`; `__cause__` holds
+the upstream exception):
+
+```python
+from pyxsd import PyXSDError, css
+from pyxsd.schemaless import parse_xml
+
+doc = parse_xml(b"<root><item/></root>")
+try:
+    doc.querySelector("item::unknown")
+except css.SelectorError as exc:
+    assert isinstance(exc, PyXSDError)
+    assert exc.line == 1 and exc.column is not None and exc.column > 1
+else:
+    raise AssertionError("expected SelectorError")
+```
+
+### Inspecting inline CSS declarations
+`css.inspect_declarations(text)` parses a Unicode declaration list, such as a
+`style` attribute obtained with `pyxsd.lexical_attribute`. Pass decoded text,
+never raw document bytes or re-encoded XML attribute values.
+
+The returned `DeclarationList` holds the exact input `source`,
+`declarations`, and `issues`:
+
+- Each `Declaration` has `name` (original spelling and case, so custom
+  properties such as `--ThemeColor` and `FILL` are distinguished from
+  `fill`), `value` (serialized CSS component values without `!important`;
+  token spelling and spacing can be normalized, such as a leading space
+  after the colon, and malformed tokens serialize with tinycss2 placeholders
+  such as `url([bad url])`), `important` (`bool`), and one-based `line` and
+  `column` of the property name. Declaration order and duplicates are
+  preserved.
+- Each `CssIssue` has `code`, `message`, `line`, and `column`. `issues` are
+  sorted by source position and include both malformed list items and
+  component-value token errors nested inside kept declarations' values (for
+  example `bad-url` in `fill:url(bad value)` or `var(--x, url(bad value))` —
+  the declaration is still returned alongside its diagnostic). At-rules or
+  qualified rules found inside a declaration list produce code
+  `"unexpected-rule"`, and tinycss2 error-recovery codes such as `"invalid"`
+  and `"bad-url"` are passed through.
+
+```python
+from pyxsd import css
+
+parsed = css.inspect_declarations("fill: red; fill: blue !important; --MiX: 4")
+assert [d.name for d in parsed.declarations] == ["fill", "fill", "--MiX"]
+assert parsed.declarations[1].important is True
+assert parsed.source == "fill: red; fill: blue !important; --MiX: 4"
+assert parsed.issues == ()
+```
+
+Inspection parses CSS syntax only. It does not validate property values
+against SVG or CSS property grammars, compute specificity, apply inheritance,
+or evaluate custom-property `var()` references.
+
+### Inspecting stylesheets and web encodings
+
+`css.inspect_stylesheet(source, *, protocol_encoding=None)` accepts Unicode
+`str` or `bytes` and returns a `Stylesheet` with `source`, `encoding`,
+`rules`, `references`, and `issues`. It never reads files, opens network
+connections, resolves base URLs, or applies rules.
+
+```python
+from pyxsd import css
+
+sheet = css.inspect_stylesheet(
+    b'@charset "ISO-8859-1"; @import "theme.css"; rect { fill: url(grad.svg#red); }'
+)
+assert sheet.encoding == "windows-1252"
+assert [(r.kind, r.name) for r in sheet.rules] == [
+    ("at-rule", "charset"),
+    ("at-rule", "import"),
+    ("qualified-rule", None),
+]
+assert [(r.kind, r.href) for r in sheet.references] == [
+    ("import", "theme.css"),
+    ("url", "grad.svg#red"),
+]
+assert sheet.issues == ()
+```
+
+For `bytes`, encoding follows CSS byte-stream precedence: a byte-order mark,
+then a recognized `protocol_encoding` label, then a leading `@charset` rule,
+then UTF-8. Encoding labels follow WHATWG rules via webencodings, so
+`ISO-8859-1` selects `windows-1252` (where byte `0x80` decodes as `€`, not a
+control character) and unrecognized labels fall through to the next source.
+An unknown encoding label in `@charset` falls back the same way, and malformed
+byte sequences decode with replacement characters. `encoding` reports the
+chosen encoding's canonical web name. For `str` input, `encoding` is `None`
+and `protocol_encoding` is ignored: XML encoding declarations and HTTP
+headers for XML documents are handled by XML parsers, not CSS byte decoding.
+
+`rules` contains top-level rules in source order. A `Rule` has `kind`
+(`"qualified-rule"` or `"at-rule"`), `name` (the lowercased at-rule keyword
+without `@`, or `None` for a qualified rule), `prelude` (serialized prelude
+tokens), `content` (the serialized interior of a `{...}` block without the
+braces, `""` for an empty block, or `None` for a rule with no block), and
+one-based `line` and `column`. Nested rules inside conditional group rules
+such as `@media` remain in their parent rule's serialized `content`.
+
+`references` lists literal external references in document order, without
+deduplication, including references inside nested blocks and selector-free
+preludes:
+
+- `kind="import"`: the literal target string or `url(...)` of a top-level
+  `@import` rule (its first non-whitespace, non-comment token). The
+  `@import` target is counted once as `"import"`, not a second time as
+  `"url"`. A `@import` whose first token is not a literal string or literal
+  `url(...)` produces no `"import"` reference.
+- `kind="url"`: literal `url(...)` tokens (including quoted `url("...")`
+  function forms), with CSS escapes decoded and surrounding whitespace
+  stripped.
+
+Each `Reference` records `href` (the CSS-decoded URL text, not resolved
+against a base URL and not checked for safety), `line`, and `column` of the
+URL or string token. Dynamic URLs (for example `var(--icon-url)` or computed
+`attr()` values) are not resolved, and plain strings inside CSS values (such
+as `content: "https://..."`) are not reported as references. `issues`
+combines top-level parser errors and nested token errors in source-position
+order as `CssIssue` records.
+
+A literal URL inventory is an inspection aid, not a security verdict. It
+cannot enumerate every URL an engine might compute, and parsing CSS never
+certifies that a document or stylesheet is safe to render.
+
+### Where CSS selection runs
+
+CSS selection and `pyxsd.css` inspection are Python API features on bound XML
+documents. They are not part of the formula language, XDM snapshots, or
+non-XML JSON, TOML, and YAML documents. General CSS selector strings are not
+CLI query flags or `pyxsd_query_document` parameters (`pyxsd_query_document`
+accepts `xpath` or `location`).
+
+Published XML vocabulary operations can use `querySelector` and
+`querySelectorAll` inside their Python methods and return ordinary
+serializable results, exposing CSS-driven logic through authorized CLI and
+MCP operation calls without adding a general CSS query parameter to those
+surfaces. See {doc}`extensions` and {doc}`xml-security` for authorization and
+resource-use boundaries.
+
+See the [generated CSS reference](autoapi/pyxsd/css/index) for all result
+record fields and signatures.
 
 ## Errors
 

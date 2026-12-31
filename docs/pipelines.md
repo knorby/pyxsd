@@ -4,24 +4,18 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Coordinate XSD, RELAX NG, Schematron, and JSON Schema checks in one Python plan, then gate transforms and write to explicit destinations.
+   :description: Coordinate document validation, discover typed routes, and run selected transforms from Python, the CLI, or MCP.
 ```
 
-## What coordinated plans enable
+Validate a document with several schema languages and keep each validator's
+native report and independent view. Give transforms named bindings and use
+validation results to decide when they can run. A sink writes the result to
+a destination you choose.
 
-Validate one untouched document with several schema languages and keep each
-validator's native report and independent view. A transform can read named
-bindings, and explicit gates use the recorded validity to decide whether it
-runs. You can check JSON embedded in selected XML nodes and trace each JSON
-Pointer back to its source occurrence. A sink delivers the result to a
-destination you choose.
-
-Coordinated processing also selects routes, not just plans. Inspect a source
-without executing it, choose its format explicitly, enumerate ranked
-available and blocked typed routes to a target, then run one selected route
-or one exact ordered transform chain. The same selection, route identity,
-diagnostics, and remediation apply from Python, the `pyxsd pipeline` CLI,
-and the MCP pipeline tools.
+For catalog-backed conversions, inspect the source format and list ranked
+routes to your target, including blocked candidates and their prerequisites.
+Run the route or ordered chain you select from Python, the `pyxsd pipeline`
+CLI, or the MCP pipeline tools.
 
 Two plans with the same structure, adapter kinds, and configuration digests
 have the same {py:attr}`~pyxsd.pipeline.ProcessingPlan.identity`.

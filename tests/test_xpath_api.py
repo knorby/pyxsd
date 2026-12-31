@@ -83,3 +83,18 @@ def test_no_root_raises():
         doc.xpath("/root/item")
     with pytest.raises(pyxsd.PyXSDError):
         doc.findall("item")
+
+
+def test_xpath_projection_keeps_attribute_and_comment_defaults():
+    from pyxsd.xpath_api import project
+
+    doc = _doc(
+        instance='<root xsi:nil="true" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        "<item>1</item></root>"
+    )
+    et_root, _ = project(doc.root)
+    assert et_root.attrib == {"xsi:nil": "true"}
+
+    doc.root._name_ = None
+    with pytest.raises(ValueError, match="element node"):
+        project(doc.root)

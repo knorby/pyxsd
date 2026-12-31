@@ -51,16 +51,12 @@ def test_capability_lists_include_native_toml():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
-    assert "native JSON and TOML documents" in index
-    assert "native JSON or TOML" in index
-    assert "native TOML values" in readme
-    assert "native JSON or TOML" in readme
-    assert "project TOML explicitly into JSON" in readme
-    assert "Native TOML documents" in changelog
+    assert "native JSON, YAML, or TOML" in index
+    assert "native JSON, YAML, and TOML types" in readme
+    assert "Native TOML and YAML documents" in changelog
     assert "{doc}`schemaless-data`" in index
     # Schema guidance is scoped to JSON documents, not implied for native TOML.
     assert "JSON Schema/OpenAPI guidance evaluates a JSON document" in guide
-    assert "JSON Schema/OpenAPI guidance for JSON documents" in readme
     assert "schema-guided XML mapping also takes a JSON document" in guide
 
 

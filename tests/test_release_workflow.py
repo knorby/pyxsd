@@ -232,7 +232,8 @@ def test_distribution_checks_run_the_offline_xslt_install_test(filename):
         command = pinned[0]["run"]
         assert "uv sync --locked --extra mcp" in command
         assert (
-            "uv pip install --python .venv/bin/python --reinstall defusedxml elementpath" in command
+            "uv pip install --python .venv/bin/python --reinstall defusedxml elementpath packaging cssselect2 tinycss2 webencodings"
+            in command
         ), "cold uv caches must contain runtime packages for the offline archive probes"
 
 

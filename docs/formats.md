@@ -4,16 +4,15 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Import DOCX, EPUB, and compressed MusicXML packages, recover HTML5 through the catalog, run sandboxed Pandoc AST routes, and import native YAML documents without extraction or implicit I/O.
+   :description: Import DOCX, EPUB, compressed MusicXML, and YAML; recover HTML5, convert Pandoc syntax trees, and prepare XHTML packages for publication.
 ```
 
-pyxsd's input layer turns selected document values into XDM without an XML
-schema or an implicit file system operation. A bounded package reader covers
-DOCX, EPUB, compressed MusicXML, and generic ZIP metadata; catalog adapters
-add lazy HTML5 recovery and sandboxed Pandoc conversion; and the native YAML
-path imports safe YAML 1.1 documents and streams. Every path keeps the
-original package parts or native value as inspectable evidence and reports
-operational failures separately from schema validation.
+Import DOCX, EPUB, or compressed MusicXML into the XPath Data Model (XDM)
+while retaining the original package parts. You can also import YAML
+documents and streams, or assemble an XHTML publication package with its
+stylesheets and assets. The optional
+[pyxsd-catalog companion](https://github.com/knorby/pyxsd-catalog) supplies
+routes for HTML5 recovery, sandboxed Pandoc conversion, and XHTML-to-PDF rendering.
 
 These capabilities do not install optional dependencies, launch an executable
 without an explicit request, fetch referenced resources, execute scripts, or

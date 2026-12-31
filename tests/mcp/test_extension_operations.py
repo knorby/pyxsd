@@ -29,6 +29,7 @@ JSON_TARGET = "catalog:demo/format/data@1"
 OVERRIDE_TARGET = "catalog:demo/schema/override@1"
 SPOOF_TARGET = "catalog:spoof/schema/shapes@1"
 OP = "demo:shapes@1#operation:direct:scaled"
+CSS_OP = "demo:shapes@1#operation:view:count_rectangles"
 NEW_OP = "demo:shapes@1#operation:direct:doubled"
 NATIVE_OP = "demo:data@1#operation:view:label"
 OVERRIDE_OP = "demo:override@1#operation:direct:doubled"
@@ -102,9 +103,18 @@ class Label:
         return 1
 
 
+class DrawingView:
+    __slots__ = ()
+
+    @operation
+    def count_rectangles(self) -> int:
+        return len(self.document.querySelectorAll("drawing > rect[width]"))
+
+
 def shapes():
     extensions = Extensions(collection="demo:shapes", revision="1")
     extensions.for_type("Rectangle", mixin=Rectangle)
+    extensions.for_occurrence("/drawing", mixin=DrawingView)
 
     @validation_rule("too-wide", requires="lexical")
     def check_width(document):
@@ -783,6 +793,68 @@ def test_new_declaration_needs_no_tool_registration(tmp_path, installed_catalog)
             assert fault["code"] == "extension_blocked"
             assert trusted.calls
             assert HIDDEN_CALLS == []
+
+    anyio.run(scenario)
+
+
+def test_css_view_operation(tmp_path, installed_catalog):
+    _package, marker = installed_catalog
+    drawing = _drawing()
+
+    async def scenario():
+        # Metadata-only discovery and an ungranted call never import the supplier.
+        async with connected(tmp_path / "css-ungranted", execution_backend="trusted-local") as (
+            client,
+            services,
+        ):
+            _install_operations(services)
+            workspace = await create_workspace(client)
+            described = await _ok(
+                client,
+                "pyxsd_describe_operations",
+                {"workspace_id": workspace, "target": XML},
+            )
+            ids = {op["operation_id"] for op in described["data"]["operations"]}
+            assert CSS_OP in ids
+            assert not marker.exists()
+            await _upload(client, workspace, {"drawing.xml": drawing})
+            fault = await _fault(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": XML,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing",
+                    "operation_id": CSS_OP,
+                    "arguments": {},
+                },
+            )
+            assert fault["code"] == "extension_blocked"
+            assert not marker.exists()
+
+        async with connected(
+            tmp_path / "css-granted",
+            execution_backend="trusted-local",
+            extension_grants={"demo:shapes@1": f"{PACKAGE}.bindings:shapes"},
+        ) as (client, services):
+            _install_operations(services)
+            workspace = await create_workspace(client)
+            await _upload(client, workspace, {"drawing.xml": drawing})
+            called = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": XML,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing",
+                    "operation_id": CSS_OP,
+                    "arguments": {},
+                },
+            )
+            assert called["data"]["complete"]
+            assert [item["value"] for item in called["data"]["items"]] == [2]
 
     anyio.run(scenario)
 
@@ -1836,8 +1908,8 @@ resource = "resource/s@1"
                 cursor = page["page"]["next_cursor"]
                 if cursor is None:
                     break
-            assert len(pages) == 3
-            assert sum(len(page) for page in pages) == 3
+            assert len(pages) == 4
+            assert sum(len(page) for page in pages) == 4
             bad = await _fault(
                 client,
                 "pyxsd_describe_operations",

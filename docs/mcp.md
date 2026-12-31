@@ -751,6 +751,10 @@ A missing path, attribute, or non-matching `source` returns `results: []`,
 `page.total: 0`, and `location_status: "missing"`. `result: "subtree"` on an
 element location returns exact original source bytes as usual; `location`
 requires a complete schema and a bound document root (`unbindable` otherwise).
+`pyxsd_query_document` does not take CSS selectors; CSS selector selection and
+`pyxsd.css` inspection are available in Python ({ref}`css`) and inside trusted
+published XML operations called with `pyxsd_call_operation` (see
+{doc}`extensions`).
 For native pointers use native selection through `pyxsd_describe_operations`
 or `pyxsd_call_operation` rather than XML XPath.
 

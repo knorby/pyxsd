@@ -397,6 +397,14 @@ and do not accept data setters. If a sibling or root is replaced or lexical
 content changes, a held `XmlView` raises `PyXSDError` on access; look it up
 again to get a fresh view.
 
+An occurrence method on an `XmlView` can also call `self.document.querySelector(...)`
+or `self.document.querySelectorAll(...)` (see {ref}`css`) to find related
+elements anywhere in the owning XML document with CSS selectors, or inspect
+`style` attributes and stylesheets with `pyxsd.css`. Pass `self.node` when a
+bound node method expects the real element rather than the view. Operation
+results exposed through `call_operation`, the CLI, and MCP must be JSON-serializable
+values such as counts, strings, or booleans rather than bound element objects.
+
 Native `NativeView` exposes `.document`, `.location` (`NativeLocation`, with
 `document_index` for YAML stream members), `.pointer`, `.value()` (and
 `.value(typed=True)` on JSON and TOML; YAML raises `TypeError` for typed reads),
@@ -576,6 +584,10 @@ In every surface, static metadata and discovery never execute suppliers or
 acquire resources; active rule execution and supplier-backed calls require
 explicit authorization (`trusted-local` and launch grants on MCP). Schematron
 is a separate processor and never runs inside generic XML validation tools.
+
+CSS selectors and `pyxsd.css` inspection inside published operations run
+under these same supplier trust and operation authorization controls. They do
+not add a general CSS selector query parameter to CLI or MCP requests.
 
 ## What extensions are not
 

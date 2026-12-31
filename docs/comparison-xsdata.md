@@ -33,6 +33,7 @@ two scores on one validator benchmark.
 | XSD versions | XSD 1.1 by default; explicit XSD 1.0 mode | Generator input includes XSD 1.0 and 1.1; see its documentation for supported constructs |
 | Validation | Direct schema and instance validation with a `ValidationReport`, stable issue codes, phases, and optional occurrence locations | Data binding and generation are the primary APIs; its native W3C harness delegates output validation to xmlschema |
 | Parsing | Bind against the compiled schema without a generated application module | Bind to a target class or discover one through the model context; native and lxml handlers are available |
+| Queries | XPath, ElementTree paths, and CSS `querySelector`/`querySelectorAll` returning bound XML elements; `pyxsd.css` CSS inspection | Attribute traversal over generated dataclass trees and handler hooks during parsing |
 | XML output | Write an existing bound tree; call `revalidate()` explicitly after edits | Serialize objects with namespace, wrapper, and mixed-content controls; native and lxml writers are available |
 | JSON | `Document.to_data()` / `to_json()` and `Schema.from_data()` / `from_json()` convert five schema-bound formats in both directions | JSON parsers and serializers bind generated models in both directions |
 | Binding schemas | XSD and native RELAX NG XML/compact syntax | Generator inputs include XSD, DTD, WSDL 1.1/SOAP 1.1, XML, and JSON |

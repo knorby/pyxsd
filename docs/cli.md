@@ -9,13 +9,10 @@ pyxsd [options]
 `pyxsd` is the console script installed by the package (equivalent to
 `python -m pyxsd`).
 
-The command does not run coordinated processing plans; use the
-{doc}`pyxsd.pipeline Python API <pipelines>` for that workflow. Catalog-backed
-plans and routes use the separate `pyxsd pipeline`, `pyxsd catalog`, and
-`pyxsd providers` command tree; its shared catalog, cache, network, and
-resource-budget options, including `--max-source-bytes`,
-`--max-member-bytes`, `--max-response-bytes`, and `--allow-origin`, are
-documented in {doc}`pipelines`.
+Use `pyxsd pipeline`, `pyxsd catalog`, and `pyxsd providers` for catalog-backed
+plans, routes, and provider probes. The {doc}`pipelines` guide covers their
+shared catalog, cache, network, and byte-limit options. To compose a plan that
+uses your own Python adapters or sinks, use the Python pipeline API.
 
 ## Catalog discovery and overrides
 
@@ -106,6 +103,13 @@ unavailable required rule is a setup failure (exit 3). Metadata inspection
 lists advertised descriptions without `--trust-extension` and loads no
 supplier. `--json` returns structured inventories, batches, verdicts, and
 errors in the same modes.
+
+Published XML operations can use `Document.querySelector()` /
+`querySelectorAll()` and `pyxsd.css` internally and return their results
+through `pyxsd operations call` under the same `--trust-extension` rules
+({ref}`css`). General CSS selector strings are not CLI query flags;
+`operations call --select` takes Clark-name occurrence paths, not CSS
+selectors.
 
 `pyxsd --emit-stubs --target REF` compiles a catalog schema with the selected
 policy and emits extension member signatures without requiring an instance. The

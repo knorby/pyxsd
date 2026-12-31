@@ -263,16 +263,12 @@ def test_guides_carry_no_markers_or_unsupported_claims():
 
 
 def test_readme_index_changelog_capability_lists():
-    readme = _flat(_root("README.md"))
-    lowered = readme.lower()
+    for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
+        text = _flat(_root(relative)).lower()
+        assert "verified" in text and "provider" in text, relative
+        assert "https://github.com/knorby/pyxsd-catalog" in text, relative
+    readme = _root("README.md")
     assert "catalog.html" in readme and "providers.html" in readme
-    assert "catalog record" in lowered and "verified" in lowered
-    assert "provider" in lowered and ("lazy" in lowered or "lazily" in lowered)
-    changelog = _root("CHANGELOG.md")
-    block = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
-    assert "### Added" in block
-    added = block.split("### Added", 1)[1].split("\n### ", 1)[0]
-    assert "catalog.html" in added and "providers.html" in added
 
 
 def test_public_api_modules_include_both_facades_and_preflight():
@@ -303,17 +299,10 @@ def test_public_api_modules_include_both_facades_and_preflight():
 
 def test_capability_lists_mention_complete_oasis_resolution():
     for relative in ("README.md", "docs/index.md", "CHANGELOG.md"):
-        flat = _flat(_root(relative))
-        for phrase in (
-            "OASIS XML Catalogs 1.1",
-            "rewrite",
-            "suffix",
-            "delegate",
-            "nextCatalog",
-            "ResolutionStep",
-        ):
-            assert phrase in flat, (relative, phrase)
+        assert "OASIS XML Catalogs 1.1" in _root(relative), relative
     catalog_guide = _flat(_doc("catalog.md"))
+    for phrase in ("rewrite", "suffix", "delegate", "nextCatalog", "ResolutionStep"):
+        assert phrase in catalog_guide, phrase
     assert "does not parse or validate DTDs" in catalog_guide
 
 

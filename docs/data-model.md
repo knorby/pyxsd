@@ -165,6 +165,21 @@ text, so a text-valued query such as `string(/a)` includes it. Parsing
 does not preserve comment nodes, and an element with `_value_ is None`
 projects `text=None`.
 
+`Document.querySelector()` and `querySelectorAll()` build a fresh ElementTree
+projection per query through the same iterative builder and map matches back
+to the original bound nodes. The CSS projection omits internal transform
+comment placeholders (merging their tails into projected character data)
+while keeping real elements named `_comment_`, exposes the built-in XSI
+attributes (`xsi:type`, `xsi:nil`, `xsi:schemaLocation`,
+`xsi:noNamespaceSchemaLocation`) under their expanded namespace names, and
+keeps stored attributes only: unapplied schema defaults are not invented.
+XSD, RELAX NG, and schemaless XML bindings use the same rules; committed
+mutations appear in subsequent queries, and returned lists are static
+snapshots of live objects. Projecting a tree takes time and memory
+proportional to the current element tree (a first-match query stops scanning
+matches once one is found, after building that projection); projections are
+not cached.
+
 The Arrow/Pydantic dataset integrations are a different, value-oriented
 boundary: their row text projection (`integrations/_values.py`) reads
 `_value_` only, so it does not include child `_tail_` values for mixed

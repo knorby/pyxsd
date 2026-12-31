@@ -37,7 +37,7 @@ jobs:
           # A pyproject change gives setup-uv a cold cache. uv run can install
           # without retaining every registry artifact, so warm both runtime
           # packages explicitly before the tests disable network access.
-          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath
+          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath packaging cssselect2 tinycss2 webencodings
           uv run --locked --extra mcp pytest tests/test_distributions.py tests/xslt/test_distribution.py -q
         env:
           PYXSD_DIST_DIR: dist
@@ -64,7 +64,12 @@ jobs:
           from pyxsd.skills import list_skills
           assert importlib.metadata.version("pyxsd") == pyxsd.__version__
           schema = pyxsd.compile(io.StringIO('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="root" type="xs:string"/></xs:schema>'))
-          assert schema.parse(io.StringIO("<root>installed</root>")).is_valid
+          doc = schema.parse(io.StringIO("<root>installed</root>"))
+          assert doc.is_valid
+          assert doc.querySelector("root") is doc.root
+          from pyxsd import css
+          assert css.inspect_declarations("fill:red").declarations[0].value == "red"
+          assert css.inspect_stylesheet(b"p{}").encoding == "utf-8"
           assert {skill.name for skill in list_skills()} == {
               "pyxsd-cli",
               "pyxsd-development",
@@ -147,10 +152,10 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Ruff lint
-        run: uvx ruff@0.17.7 check .
+        run: uvx ruff@0.17.8 check .
 
       - name: Ruff format check
-        run: uvx ruff@0.17.7 format --check .
+        run: uvx ruff@0.17.8 format --check .
 
   test:
     runs-on: ubuntu-latest
@@ -293,7 +298,7 @@ jobs:
           uv run --locked coverage report --show-missing
 
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml
@@ -404,7 +409,7 @@ jobs:
           PYXSD_RUN_ORACLE: "1"
 
       - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml

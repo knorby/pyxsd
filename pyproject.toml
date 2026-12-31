@@ -15,7 +15,13 @@ requires-python = ">=3.11"
 # Minimal, pure-Python base dependencies; optional extras may contain compiled packages. elementpath
 # supplies the XSD regular-expression translator used to enforce the
 # xs:pattern facet.
-dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6", "packaging>=24,<27"]
+dependencies = [
+    "cssselect2>=0.10.1,<1",
+    "defusedxml>=0.7.1,<1",
+    "elementpath>=4.7,<6",
+    "packaging>=24,<27",
+    "tinycss2>=1.5.1,<2",
+]
 keywords = ["xml", "xsd", "relaxng", "schematron", "xslt", "schema", "validation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -46,6 +52,7 @@ Repository = "https://github.com/knorby/pyxsd"
 Documentation = "https://pyxsd.knorby.com/"
 Issues = "https://github.com/knorby/pyxsd/issues"
 Changelog = "https://github.com/knorby/pyxsd/blob/develop/CHANGELOG.md"
+"Companion catalog" = "https://github.com/knorby/pyxsd-catalog"
 
 [project.scripts]
 pyxsd = "pyxsd.__main__:main"
@@ -65,7 +72,7 @@ dev = [
     "pytest-cov>=7",
     "hypothesis>=6.140",
     "mypy>=1.18",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "pre-commit>=4.6",
     # Independent XSD oracle. The CI workflow runs it as a required
     # job (PYXSD_RUN_ORACLE=1); locally it is env-gated.
@@ -83,7 +90,8 @@ dev = [
     "backports.zstd>=1.9,<2; python_version < '3.14'",
 ]
 docs = [
-    "sphinx>=8.2",
+    "sphinx>=9.2",
+    "docutils>=0.23.2",
     "myst-parser>=4.1",
     "furo>=2025.7",
     "sphinx-copybutton>=0.5.2",
@@ -94,6 +102,11 @@ docs = [
 # published extras and must never be installed by library users implicitly.
 examples-duckdb = ["duckdb>=1.4,<2"]
 examples-polars = ["polars>=1.32,<2"]
+
+[tool.uv.dependency-groups]
+# Sphinx releases for older Python versions require vulnerable Docutils versions.
+docs = { requires-python = ">=3.13" }
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/pyxsd"]
 
@@ -198,6 +211,8 @@ module = [
     "pyxsd.version_gates",
     "pyxsd.xpath_api",
     "pyxsd.xpath.*",
+    "pyxsd.css",
+    "pyxsd.css.*",
     "pyxsd.xslt.*",
     "pyxsd.exceptions",
     "pyxsd.xsi",
@@ -222,9 +237,23 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 
 [[tool.mypy.overrides]]
-# PyArrow does not ship typing metadata; Pydantic is absent in base-only
-# environments. This affects third-party imports, not our own module checks.
-module = ["pyarrow", "pyarrow.*", "pydantic", "pydantic.*", "anyio", "anyio.*"]
+# PyArrow and the CSS libraries do not ship typing metadata; Pydantic is
+# absent in base-only environments. This affects third-party imports, not
+# our own module checks.
+module = [
+    "pyarrow",
+    "pyarrow.*",
+    "pydantic",
+    "pydantic.*",
+    "anyio",
+    "anyio.*",
+    "cssselect2",
+    "cssselect2.*",
+    "tinycss2",
+    "tinycss2.*",
+    "webencodings",
+    "webencodings.*",
+]
 ignore_missing_imports = true
 
 [tool.coverage.run]

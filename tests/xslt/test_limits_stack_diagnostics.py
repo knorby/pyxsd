@@ -94,8 +94,15 @@ print(json.dumps([sys.getrecursionlimit(), results]))
 )
 def test_python_stack_diagnostic_names_the_configured_frame_budget(limits):
     compiled, source = deep_stylesheet("static-path")
-    with pytest.raises(XsltDynamicError) as caught:
-        compiled.transform(source, delivery="raw", limits=limits)
+    # Keep the XPath deeper than the stack budget regardless of pytest's stack.
+    original_limit = sys.getrecursionlimit()
+    recursion_limit = 300
+    try:
+        sys.setrecursionlimit(recursion_limit)
+        with pytest.raises(XsltDynamicError) as caught:
+            compiled.transform(source, delivery="raw", limits=limits)
+    finally:
+        sys.setrecursionlimit(original_limit)
     error = caught.value
     assert type(error) is XsltDynamicError
     assert error.code == "PYXSD-XSLT-001"
@@ -107,7 +114,7 @@ def test_python_stack_diagnostic_names_the_configured_frame_budget(limits):
     )
     assert error.args[0] == (
         f"the transformation exceeded the Python recursion limit: "
-        f"Python recursion limit={sys.getrecursionlimit()}, {budget}, frame depth=2"
+        f"Python recursion limit={recursion_limit}, {budget}, frame depth=2"
     )
 
 

@@ -28,8 +28,8 @@ uv run pytest tests/test_schema_api.py -q  # narrow feedback while editing
 uv run python scripts/test_suite.py core -- -n auto --dist loadfile  # affected suite
 uv run python scripts/test_suite.py all -- -n auto --dist loadfile --cov --cov-branch --cov-report=term-missing  # pre-PR gate
 uv run coverage report --show-missing     # inspect combined pre-PR coverage
-uvx ruff@0.17.7 check .      # lint
-uvx ruff@0.17.7 format --check .
+uvx ruff@0.17.8 check .      # lint
+uvx ruff@0.17.8 format --check .
 uv run mypy src/pyxsd        # type check
 uv run python tests/report_conformance.py  # suite-inspired conformance report
 uv run python -m tests.conformance.run     # real-schema conformance + benchmarks
@@ -135,11 +135,12 @@ branches, including failure paths, and assert the resulting behavior.
 
 ### Documentation checks
 
-Install both groups so the same environment can build the site and run its
-tests. From the repository root:
+The docs toolchain requires Python 3.13 or newer. Use Python 3.14 to match CI,
+and install both groups to build and test the site in the same environment.
+From the repository root:
 
 ```bash
-uv sync --group dev --group docs
+uv sync --python 3.14 --group dev --group docs
 uv run --no-sync sphinx-build -n -W --keep-going -b html docs docs/_build/html
 uv run --no-sync python -m tests.docs_site docs/_build/html --base-url https://pyxsd.knorby.com/
 PYXSD_DOCS_BUILD=docs/_build/html uv run --no-sync pytest tests/test_sphinx_site.py tests/test_docs_site.py

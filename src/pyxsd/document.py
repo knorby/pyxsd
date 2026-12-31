@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os.path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from io import StringIO
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -470,3 +470,55 @@ class Document(_ValidationOwner):
 
         et_root, mapping = project(self.root)
         return [mapping.get(element, element) for element in et_root.findall(path, namespaces)]
+
+    def querySelector(
+        self,
+        selector: str,
+        *,
+        namespaces: Mapping[str | None, str] | None = None,
+    ) -> Any | None:
+        """Return the first element matching a CSS *selector*, or ``None``.
+
+        Returns the original bound node (an XSD, RELAX NG, or schemaless XML
+        element) so its methods, extensions, and identity are preserved.
+        Matching runs in XML mode over a projection of the current bound
+        tree, so committed mutations are visible; internal transform
+        comment placeholders and unapplied schema defaults stay absent.
+        A comma-separated selector
+        list is one query; the document element itself is a candidate.
+
+        *namespaces* maps selector prefixes to namespace URIs, with ``None``
+        as the key for the default namespace; prefixes in the selector are
+        independent of prefixes in the source XML. Unprefixed type selectors
+        match any namespace unless ``None`` binds a default, while
+        unprefixed attribute selectors match unqualified attributes.
+
+        :raises ~pyxsd.PyXSDError: If the document has no root element.
+        :raises pyxsd.css.SelectorError: If *selector* is invalid or uses an
+            unsupported selector feature.
+        """
+        if self.root is None:
+            raise PyXSDError("the document has no root to query")
+        from pyxsd.css._selectors import iter_matches
+
+        return next(iter_matches(self.root, selector, namespaces), None)
+
+    def querySelectorAll(
+        self,
+        selector: str,
+        *,
+        namespaces: Mapping[str | None, str] | None = None,
+    ) -> list[Any]:
+        """Return a static list of elements matching a CSS *selector*.
+
+        Like :meth:`querySelector`, but returns every matching bound node
+        once in document order (possibly an empty list). The returned list
+        is a snapshot of matches; the nodes themselves remain live, and a
+        later query projects the tree again. See :meth:`querySelector` for
+        namespace and error rules.
+        """
+        if self.root is None:
+            raise PyXSDError("the document has no root to query")
+        from pyxsd.css._selectors import iter_matches
+
+        return list(iter_matches(self.root, selector, namespaces))

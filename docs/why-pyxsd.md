@@ -71,8 +71,13 @@ is not filled with guessed line numbers. See {doc}`validation`.
 ## Query and extend the objects you already have
 
 `find()`, `findall()`, and `xpath()` return the original bound nodes for
-element results. You can select an inventory item, read its typed quantity,
-and pass that object to ordinary Python functions. Callable transforms work
+element results, and CSS selector queries with `querySelector()` and
+`querySelectorAll()` do the same (returning the first match or `None`, and a
+list of matches). You can select an inventory item with XPath, ElementTree
+paths, or CSS, read its typed quantity, and pass that object to ordinary
+Python functions. `pyxsd.css` also inspects inline CSS declarations and
+stylesheets—rules, web encodings, and literal URL references—without fetching
+anything. Callable transforms work
 on the same model; after editing, `revalidate()` returns a freshly checked
 document for writing. The {doc}`quickstart` walks through that complete path.
 
@@ -105,12 +110,10 @@ not lossless XML codecs or substitutes for full XML validation. See
 
 ## Use it in Python, pipelines, and agent tools
 
-The base library is pure Python with two dependencies, `elementpath` and
-`defusedxml`; it needs no compiled extension. Optional integrations bring
-their own dependencies. The CLI exposes validation, transforms, and stub
-emission, while the optional local MCP server adds schema exploration,
-source-linked diagnostics, queries, and exports for agent clients. See
-{doc}`cli` and {doc}`mcp`.
+The base library is pure Python and needs no compiled extension. Use {doc}`cli`
+for validation, transforms, and stub generation, or {doc}`mcp` to explore
+schemas, query documents, and inspect source-linked diagnostics from an agent
+client.
 
 Use {doc}`pipelines` in Python to check one document against several schemas,
 keep the native evidence, and decide when a transform can run and write.

@@ -1049,11 +1049,28 @@ def test_archive_member_relative_include_resolves_through_policy(tmp_path, store
     assert schema is not None
 
 
+def test_zip_bytes_do_not_depend_on_wall_clock(monkeypatch):
+    # Catalog digests are computed from _zip_bytes(members) and compared with a
+    # second _zip_bytes(members) call later in the test. String arcnames would
+    # stamp the current local time into each member, so a tick between calls
+    # changes the archive SHA-256 without any member content changing.
+    members, _ = _rng_zip_members()
+    monkeypatch.setattr(zipfile.time, "time", lambda: 1_700_000_000.0)
+    first = _zip_bytes(members)
+    monkeypatch.setattr(zipfile.time, "time", lambda: 1_700_000_002.0)
+    second = _zip_bytes(members)
+    assert first == second
+
+
 def _zip_bytes(members: dict[str, bytes]) -> bytes:
     stream = BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
         for name, data in members.items():
-            archive.writestr(name, data)
+            # Fixed ZipInfo metadata: identical members must produce identical
+            # archive bytes, because catalog records pin the archive SHA-256.
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            archive.writestr(info, data)
     return stream.getvalue()
 
 

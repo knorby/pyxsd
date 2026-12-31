@@ -21,9 +21,10 @@ measurement of lxml, or a ranking of all releases.
 
 | Dimension | pyxsd | libxml2 |
 | --- | --- | --- |
-| Implementation | Pure Python base with `elementpath` and `defusedxml` | C library; capabilities depend on build configuration |
+| Implementation | Pure Python base | C library; capabilities depend on build configuration |
 | XSD modes | XSD 1.1 default; optional `xsd_version="1.0"` | XSD 1.0; XSD 1.1 unsupported |
 | Main model | Compile a schema, bind instances to generated Python classes, query/export/transform the bound tree | Compile a schema and validate XML through native tree, file, or streaming/SAX interfaces |
+| Queries | XPath, ElementTree paths, and CSS `querySelector`/`querySelectorAll` on bound nodes; `pyxsd.css` syntax inspection | XPath 1.0, XPointer, and native tree/SAX traversal through C API bindings |
 | Validation interface | `Schema.report`, `Document.report`, and `ValidationReport` | Schema parser/validation contexts, return codes, and error callbacks |
 | Streaming | No lazy/streaming instance mode | `xmlSchemaValidateStream` and `xmlSchemaSAXPlug`, alongside `xmlSchemaValidateDoc` |
 | Resource model | Local-only default; trusted custom `ResourcePolicy` or opt-in HTTPS `RemoteResourcePolicy` | Parser options, resource loaders, and XML catalogs; available controls depend on release and integration |

@@ -35,7 +35,7 @@ environment; it does not make library imports available in another project.
 | Local MCP server and Python client | `python -m pip install 'pyxsd[mcp]'`; see {doc}`mcp`. |
 | MCP server with every optional adapter | `python -m pip install 'pyxsd[mcp-all]'`; record preview/export need Arrow. |
 | Repository examples | Follow the family's README; `examples-*` dependency groups are checkout-only, not published extras. |
-| Development and documentation | From a checkout, `uv sync --group dev --group docs`; see {doc}`contributing`. |
+| Development and documentation | From a checkout, `uv sync --python 3.14 --group dev --group docs`; see {doc}`contributing`. |
 
 This site follows `develop` and may describe unreleased behavior. Compare
 `pyxsd --version` with the matching repository tag when using a release.
