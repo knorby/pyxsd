@@ -18,11 +18,13 @@ write-through containers (see ``docs/data-model.md``).
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from typing import Any
 
 import elementpath
 
 from pyxsd.namespaces import clark
+from pyxsd.xsi import XSI_NAMESPACE, XSI_NIL, XSI_TYPE
 
 
 def _expanded_name(node: Any) -> str | None:
@@ -65,8 +67,43 @@ def _text_of(node: Any) -> str | None:
     return str(raw)
 
 
+_XSI_DISPLAY_TO_CLARK = {
+    "xsi:type": XSI_TYPE,
+    "xsi:nil": XSI_NIL,
+    "xsi:schemaLocation": f"{{{XSI_NAMESPACE}}}schemaLocation",
+    "xsi:noNamespaceSchemaLocation": f"{{{XSI_NAMESPACE}}}noNamespaceSchemaLocation",
+}
+
+
+def _xsi_clark_key(key: str) -> str | None:
+    if not key.startswith("xsi:"):
+        return None
+    return _XSI_DISPLAY_TO_CLARK.get(key)
+
+
+def _project_attribs(node: Any, css: bool) -> dict[str, str]:
+    attribs = getattr(node, "_attribs_", None) or {}
+    if not css:
+        return {key: str(value) for key, value in attribs.items()}
+    projected: dict[str, str] = {}
+    deferred: list[tuple[str, str]] = []
+    for key, value in attribs.items():
+        clark = _xsi_clark_key(key)
+        if clark is None:
+            projected[key] = str(value)
+        else:
+            deferred.append((clark, str(value)))
+    for clark, value in deferred:
+        projected.setdefault(clark, value)
+    return projected
+
+
+def _not_comment(node: Any) -> bool:
+    return False
+
+
 def project(root: Any) -> tuple[ET.Element, dict[ET.Element, Any]]:
-    """Builds an ElementTree projection of the bound tree.
+    """Builds an ElementTree projection of the bound tree for XPath.
 
     Returns ``(et_root, mapping)`` where ``mapping`` maps each projection
     element to the original bound node. Tags use the node's instance name
@@ -76,26 +113,57 @@ def project(root: Any) -> tuple[ET.Element, dict[ET.Element, Any]]:
     A child that cannot be named is skipped; a transform-made
     ``_comment_`` node projects as an element under that name.
     """
-    mapping: dict[ET.Element, Any] = {}
+    return _project(root, css=False)
 
-    def build(node: Any) -> ET.Element | None:
+
+def _project(root: Any, *, css: bool) -> tuple[ET.Element, dict[ET.Element, Any]]:
+    """Builds an ElementTree projection iteratively without mutating the binding.
+
+    With ``css=False`` this matches :func:`project`. With ``css=True`` internal
+    transform comment placeholders are omitted and their tails merged into the
+    projected parent's leading text or the preceding projected child's tail,
+    and built-in ``xsi:`` display attribute keys are exposed as Clark names.
+    """
+    is_comment: Callable[[Any], bool]
+    if css:
+        from pyxsd.extension_views import _is_comment
+
+        is_comment = _is_comment
+    else:
+        is_comment = _not_comment
+
+    root_name = _expanded_name(root)
+    if root_name is None:
+        raise ValueError("project() requires an element node")
+    et_root = ET.Element(root_name, _project_attribs(root, css))
+    et_root.text = _text_of(root)
+    mapping: dict[ET.Element, Any] = {et_root: root}
+
+    stack: list[tuple[ET.Element, Any]] = [
+        (et_root, child) for child in reversed(getattr(root, "_children_", None) or [])
+    ]
+    while stack:
+        parent_et, node = stack.pop()
+        if is_comment(node):
+            tail = getattr(node, "_tail_", None)
+            if tail is not None:
+                if len(parent_et):
+                    previous = parent_et[-1]
+                    previous.tail = (previous.tail or "") + tail
+                else:
+                    parent_et.text = (parent_et.text or "") + tail
+            continue
         name = _expanded_name(node)
         if name is None:
-            return None
-        attribs = getattr(node, "_attribs_", None) or {}
-        element = ET.Element(name, {key: str(value) for key, value in attribs.items()})
+            continue
+        element = ET.Element(name, _project_attribs(node, css))
         element.text = _text_of(node)
         mapping[element] = node
-        for child in getattr(node, "_children_", None) or []:
-            built = build(child)
-            if built is not None:
-                element.append(built)
-                tail = getattr(child, "_tail_", None)
-                if tail is not None:
-                    built.tail = tail
-        return element
-
-    et_root = build(root)
-    if et_root is None:
-        raise ValueError("project() requires an element node")
+        parent_et.append(element)
+        tail = getattr(node, "_tail_", None)
+        if tail is not None:
+            element.tail = tail
+        stack.extend(
+            (element, child) for child in reversed(getattr(node, "_children_", None) or [])
+        )
     return et_root, mapping

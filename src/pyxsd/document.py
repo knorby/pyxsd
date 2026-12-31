@@ -482,8 +482,9 @@ class Document(_ValidationOwner):
         Returns the original bound node (an XSD, RELAX NG, or schemaless XML
         element) so its methods, extensions, and identity are preserved.
         Matching runs in XML mode over a projection of the current bound
-        tree, so committed mutations are visible and unparsed comments and
-        unapplied schema defaults stay absent. A comma-separated selector
+        tree, so committed mutations are visible; internal transform
+        comment placeholders and unapplied schema defaults stay absent.
+        A comma-separated selector
         list is one query; the document element itself is a candidate.
 
         *namespaces* maps selector prefixes to namespace URIs, with ``None``

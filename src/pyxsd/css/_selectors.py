@@ -55,6 +55,8 @@ def _compile(selector: str, namespaces: Mapping[str | None, str] | None) -> list
         )
     except UpstreamSelectorError as exc:
         raise _selector_error(exc) from exc
+    except SyntaxError as exc:
+        raise SelectorError(exc.msg) from exc
     except NotImplementedError as exc:
         raise SelectorError(f"unsupported CSS selector feature in {selector!r}") from exc
 
@@ -75,12 +77,9 @@ def iter_matches(
 
     from cssselect2 import ElementWrapper
 
-    from pyxsd.xpath_api import project
+    from pyxsd.xpath_api import _project
 
-    et_root, mapping = project(root)
+    et_root, mapping = _project(root, css=True)
     wrapper = ElementWrapper.from_xml_root(et_root)
-    try:
-        for match in wrapper.query_all(*compiled):
-            yield mapping[match.etree_element]
-    except NotImplementedError as exc:
-        raise SelectorError(f"unsupported CSS selector feature in {selector!r}") from exc
+    for match in wrapper.query_all(*compiled):
+        yield mapping[match.etree_element]
