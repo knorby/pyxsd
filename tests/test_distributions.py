@@ -89,6 +89,8 @@ def test_built_distributions_have_complete_sources_and_bundled_skills(tmp_path):
             "NOTICE.md",
         ):
             assert f"pyxsd/xslt/resources/{resource}" in names
+        assert "pyxsd/css/__init__.py" in names
+        assert "pyxsd/css/_selectors.py" in names
         entries = wheel.read(f"pyxsd-{__version__}.dist-info/entry_points.txt").decode()
         assert "pyxsd = pyxsd.__main__:main" in entries
         assert "pyxsd-mcp = pyxsd.mcp.__main__:main" in entries
@@ -111,6 +113,15 @@ def test_built_distributions_have_complete_sources_and_bundled_skills(tmp_path):
         for extra, matches in jsonschema_requirements.items():
             assert len(matches) == 1, extra
             assert matches[0].specifier == SpecifierSet(">=4.25,<5")
+        base_names = {
+            requirement.name
+            for requirement in requirements
+            if requirement.marker is None or requirement.marker.evaluate({"extra": ""})
+        }
+        assert {"cssselect2", "tinycss2"} <= base_names
+        assert "webencodings" not in {
+            requirement.name for requirement in requirements if requirement.marker is None
+        }
         check_pypi(
             check_local(Path(__file__).resolve().parents[1]),
             {

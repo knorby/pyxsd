@@ -37,7 +37,7 @@ jobs:
           # A pyproject change gives setup-uv a cold cache. uv run can install
           # without retaining every registry artifact, so warm both runtime
           # packages explicitly before the tests disable network access.
-          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath
+          uv pip install --python .venv/bin/python --reinstall defusedxml elementpath packaging cssselect2 tinycss2 webencodings
           uv run --locked --extra mcp pytest tests/test_distributions.py tests/xslt/test_distribution.py -q
         env:
           PYXSD_DIST_DIR: dist
@@ -64,7 +64,9 @@ jobs:
           from pyxsd.skills import list_skills
           assert importlib.metadata.version("pyxsd") == pyxsd.__version__
           schema = pyxsd.compile(io.StringIO('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="root" type="xs:string"/></xs:schema>'))
-          assert schema.parse(io.StringIO("<root>installed</root>")).is_valid
+          doc = schema.parse(io.StringIO("<root>installed</root>"))
+          assert doc.is_valid
+          assert doc.querySelector("root") is doc.root
           assert {skill.name for skill in list_skills()} == {
               "pyxsd-cli",
               "pyxsd-development",

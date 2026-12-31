@@ -24,7 +24,7 @@ case, read {doc}`why-pyxsd`.
 | | pyxsd | xmlschema |
 |---|---|---|
 | XSD support | 1.1 default; explicit 1.0 mode (`xsd_version="1.0"`); coverage in {doc}`supported` | 1.0 and 1.1 (`XMLSchema10` / `XMLSchema11`; `xmlschema.XMLSchema` is 1.0) |
-| Runtime dependencies | `elementpath`, `defusedxml`, and `packaging` (pure Python) | `elementpath` (pure Python) |
+| Runtime dependencies | `cssselect2` (with `tinycss2`, `webencodings`), `elementpath`, `defusedxml`, and `packaging` (all pure Python) | `elementpath` (pure Python) |
 | XML parser | stdlib `xml.etree.ElementTree` by default; opt-in `XmlParserPolicy.protected()` / `.strict()` use defusedxml; no external DTD/entity fetching in any built-in profile | stdlib `ElementTree` (with optional lxml injection for instance resources) |
 | Primary model | validate, bind to a schema-defined Python object tree, query, export, transform | decode/encode XML↔Python/JSON, validate, inspect schema components |
 | Instance → Python | `Document` tree of runtime-generated classes; raw `to_dict()` or JSON-safe `to_data()` / `to_json()` | Converters to nested `dict`, JSON, `DataElement`, and runtime-generated data bindings |

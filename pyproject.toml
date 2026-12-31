@@ -15,7 +15,13 @@ requires-python = ">=3.11"
 # Minimal, pure-Python base dependencies; optional extras may contain compiled packages. elementpath
 # supplies the XSD regular-expression translator used to enforce the
 # xs:pattern facet.
-dependencies = ["defusedxml>=0.7.1,<1", "elementpath>=4.7,<6", "packaging>=24,<27"]
+dependencies = [
+    "cssselect2>=0.10.1,<1",
+    "defusedxml>=0.7.1,<1",
+    "elementpath>=4.7,<6",
+    "packaging>=24,<27",
+    "tinycss2>=1.5.1,<2",
+]
 keywords = ["xml", "xsd", "relaxng", "schematron", "xslt", "schema", "validation"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -205,6 +211,8 @@ module = [
     "pyxsd.version_gates",
     "pyxsd.xpath_api",
     "pyxsd.xpath.*",
+    "pyxsd.css",
+    "pyxsd.css.*",
     "pyxsd.xslt.*",
     "pyxsd.exceptions",
     "pyxsd.xsi",
@@ -229,9 +237,23 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 
 [[tool.mypy.overrides]]
-# PyArrow does not ship typing metadata; Pydantic is absent in base-only
-# environments. This affects third-party imports, not our own module checks.
-module = ["pyarrow", "pyarrow.*", "pydantic", "pydantic.*", "anyio", "anyio.*"]
+# PyArrow and the CSS libraries do not ship typing metadata; Pydantic is
+# absent in base-only environments. This affects third-party imports, not
+# our own module checks.
+module = [
+    "pyarrow",
+    "pyarrow.*",
+    "pydantic",
+    "pydantic.*",
+    "anyio",
+    "anyio.*",
+    "cssselect2",
+    "cssselect2.*",
+    "tinycss2",
+    "tinycss2.*",
+    "webencodings",
+    "webencodings.*",
+]
 ignore_missing_imports = true
 
 [tool.coverage.run]
