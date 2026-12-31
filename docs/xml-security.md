@@ -330,6 +330,42 @@ their supported XPath subsets during validation. These are not sandboxes:
 - To contain untrusted queries or schemas, run them behind a process boundary
   with an external timeout, or validate/limit the inputs before querying.
 
+## CSS selectors and stylesheet inspection
+
+`Document.querySelector` and `querySelectorAll` evaluate caller-supplied CSS
+selectors in-process with cssselect2 over a fresh ElementTree projection of
+the bound XML tree. As with XPath, they are not a sandbox and core imposes no
+wall-clock timeout:
+
+- Each query projects the tree again, costing time and memory proportional to
+  document size even when `querySelector` stops at the first match. Complex
+  selectors with descendant or sibling combinators can do repeated subtree or
+  sibling scans per candidate element. Build one query or a bounded set of
+  queries per batch rather than issuing unbounded selector loops over large
+  documents, and use {ref}`xlink` `LocalIndex` when you only need ID lookup.
+- cssselect2 compiles selector syntax to Python predicate expressions over
+  wrapped elements. Selector syntax comes from its CSS parser, not arbitrary
+  Python evaluation, but selector text is still query input. Do not
+  automatically evaluate selector strings read from untrusted XML attributes
+  or stylesheet preludes, and contain untrusted query workloads behind a
+  process boundary with an external timeout.
+- CSS selection never resolves URLs, fetches resources, applies styles, or
+  executes scripts. It only matches the current bound element tree.
+- `pyxsd.css` `inspect_declarations` and `inspect_stylesheet` parse only the
+  string or bytes you pass them. They never open files, make network requests,
+  fetch `url()` or `@import` targets, execute scripts, or compute cascades,
+  inheritance, or property validity. Reported `Reference.href` values are
+  untrusted CSS-decoded data, not authorized paths or URLs: apply your own
+  path containment and `ResourcePolicy` checks before using any reference to
+  retrieve content. Literal URL inventories are not complete for computed CSS
+  (`var()`, `attr()`) and parsing CSS does not certify that a file is safe to
+  render.
+- General CSS selector strings are not accepted by `pyxsd_query_document`
+  (which takes `xpath` or `location`), so MCP query timeouts and page budgets
+  do not cover CSS selection. CSS selectors inside trusted published XML
+  operations run in the worker process authorized for that operation (see
+  {doc}`extensions` and {doc}`mcp`).
+
 ## XSLT processing
 
 An XSLT stylesheet is executable code. It runs in-process with the caller's

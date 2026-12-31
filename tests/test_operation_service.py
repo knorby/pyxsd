@@ -55,6 +55,47 @@ def _document(content='<rect width="1.10"/><rect width="2.20"/>', **kwargs):
     )
 
 
+def test_css_query_returns_extension_receivers():
+    d = _document()
+    rect = d.querySelector("rect")
+    assert rect is d.find("{https://example.test/svg}rect")
+    assert rect is not None
+    assert rect.area() == Decimal("1.100")
+
+
+class DrawingView:
+    __slots__ = ()
+
+    @operation
+    def count_rectangles(self) -> int:
+        return len(self.document.querySelectorAll("drawing > rect[width]"))
+
+
+def test_css_view_operation():
+    extensions = Extensions(collection="demo:shapes", revision="1")
+    extensions.for_occurrence("/drawing", mixin=DrawingView)
+    xsd = StringIO(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+        '<xs:complexType name="Rectangle">'
+        '<xs:attribute name="width" type="xs:integer" use="required"/>'
+        "</xs:complexType>"
+        '<xs:element name="drawing"><xs:complexType><xs:sequence>'
+        '<xs:element name="rect" type="Rectangle" maxOccurs="unbounded"/>'
+        "</xs:sequence></xs:complexType></xs:element></xs:schema>"
+    )
+    schema = Schema.compile(xsd, extensions=extensions)
+    doc = schema.parse(StringIO('<drawing><rect width="2"/><rect width="4"/></drawing>'))
+    before = doc.to_string()
+    batch = call_operation(
+        doc,
+        "demo:shapes@1#operation:view:count_rectangles",
+        {},
+        selection="/drawing",
+    )
+    assert batch.complete and [i.value for i in batch.items] == [2]
+    assert doc.to_string() == before
+
+
 def test_batch_has_exact_receivers():
     built = []
     ext = _extensions()

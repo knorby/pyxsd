@@ -71,8 +71,13 @@ is not filled with guessed line numbers. See {doc}`validation`.
 ## Query and extend the objects you already have
 
 `find()`, `findall()`, and `xpath()` return the original bound nodes for
-element results. You can select an inventory item, read its typed quantity,
-and pass that object to ordinary Python functions. Callable transforms work
+element results, and CSS selector queries with `querySelector()` and
+`querySelectorAll()` do the same (returning the first match or `None`, and a
+list of matches). You can select an inventory item with XPath, ElementTree
+paths, or CSS, read its typed quantity, and pass that object to ordinary
+Python functions. `pyxsd.css` also inspects inline CSS declarations and
+stylesheets—rules, web encodings, and literal URL references—without fetching
+anything. Callable transforms work
 on the same model; after editing, `revalidate()` returns a freshly checked
 document for writing. The {doc}`quickstart` walks through that complete path.
 

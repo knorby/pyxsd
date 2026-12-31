@@ -104,6 +104,13 @@ lists advertised descriptions without `--trust-extension` and loads no
 supplier. `--json` returns structured inventories, batches, verdicts, and
 errors in the same modes.
 
+Published XML operations can use `Document.querySelector()` /
+`querySelectorAll()` and `pyxsd.css` internally and return their results
+through `pyxsd operations call` under the same `--trust-extension` rules
+({ref}`css`). General CSS selector strings are not CLI query flags;
+`operations call --select` takes Clark-name occurrence paths, not CSS
+selectors.
+
 `pyxsd --emit-stubs --target REF` compiles a catalog schema with the selected
 policy and emits extension member signatures without requiring an instance. The
 declarative schema record supplies its binding preset and engine settings;

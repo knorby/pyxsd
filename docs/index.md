@@ -37,6 +37,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Understand namespaces and retained data: {doc}`binding` and {doc}`data-model`.
 - Inspect Simple XLink attributes, resolve unique local targets, and explain
   expansion cycles: {ref}`xlink`.
+- Select elements with CSS selectors and inspect CSS declarations and
+  stylesheets: {ref}`css`.
 - Load XML without a schema or work with native JSON or TOML, plus native
   YAML: {doc}`schemaless-data`.
 - Import DOCX, EPUB, and compressed MusicXML, recover HTML5, convert Pandoc

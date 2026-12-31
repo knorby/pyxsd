@@ -60,6 +60,13 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
   inspect link attributes, resolve unique same-document targets, and locate
   selected subtree-expansion cycles. Use `expanded_name` or `index_by_id`
   to inspect names and ID occurrences directly.
+- [CSS selectors and CSS inspection](https://pyxsd.knorby.com/api.html#css):
+  select original bound elements on XSD, RELAX NG, and schemaless XML
+  documents with `querySelector()` and `querySelectorAll()` (powered by
+  cssselect2), and inspect inline declarations, stylesheet rules, web
+  encodings, and literal URL references with `pyxsd.css` without fetching
+  resources. Published XML operations can use CSS selectors internally while
+  CLI and MCP operation authorization rules stay unchanged.
 
 ### Changed
 
@@ -70,7 +77,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 - Track `uv.lock`, use locked installs in CI, and pin external GitHub Actions
   to immutable revisions. Refresh dependencies, including MCP 2.4 and PyArrow
   27. Documentation builds now require Python 3.13 or newer and use Docutils
-  0.23.2. The library still supports Python 3.11 and newer.
+  0.23.2. The library still supports Python 3.11 and newer. Add pure-Python
+  base dependencies `cssselect2` and `tinycss2` (with transitive
+  `webencodings`) for CSS selection and inspection; the base install remains
+  pure Python.
 
 ### Fixed
 

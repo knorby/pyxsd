@@ -109,6 +109,10 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Inspect XLink and resolve local targets](https://pyxsd.knorby.com/api.html#xlink):
   read Simple XLink attributes, find unique IDs, and locate expansion cycles
   with `pyxsd.xlink`.
+- [Select with CSS and inspect CSS](https://pyxsd.knorby.com/api.html#css):
+  find original bound XML elements with `querySelector()` and
+  `querySelectorAll()`, and inspect inline declarations and stylesheets
+  with `pyxsd.css`.
 - [Validate RELAX NG schemas](https://pyxsd.knorby.com/relax-ng.html): compile
   XML or compact-syntax grammars and reuse the validation and export workflows.
 - [Extend schemas with trusted vocabulary libraries](https://pyxsd.knorby.com/extensions.html):
@@ -147,7 +151,8 @@ makes validation errors fail the command; a bare run does not write XML.
   XSD/RELAX NG sources and targets, and use `pyxsd.xslt`, `pyxsd xslt`, or
   `pyxsd_preview_transform` with `kind: xslt` in clean MCP workers.
 - [Query and edit documents](https://pyxsd.knorby.com/quickstart.html#query-the-document):
-  use XPath or ElementTree paths, export dictionaries/JSON, and revalidate edits.
+  use XPath, CSS selectors, or ElementTree paths, export dictionaries/JSON,
+  and revalidate edits.
 - [Convert JSON data](https://pyxsd.knorby.com/data-conversion.html): import and
   export [Parker][parker], [BadgerFish][badgerfish], [JsonML][jsonml], native
   `pyxsd`, and `pyxsd-json` formats, and generate JSON Schema. `pyxsd-json`

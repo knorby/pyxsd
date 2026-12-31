@@ -17,6 +17,14 @@ Schematron, NVDL, and JSON Schema checks with named bindings and gated
 transforms. Use {doc}`catalog` to discover typed routes and {doc}`formats`
 for package import, HTML recovery, Pandoc conversion, and XHTML publication.
 
+Python callers can also select elements on XSD, RELAX NG, and schemaless XML
+documents with CSS selectors (`Document.querySelector` and
+`querySelectorAll`, evaluated by cssselect2 in XML mode) and inspect CSS
+declarations, stylesheet rules, web encodings, and literal URL references
+with `pyxsd.css` (parsed by tinycss2). See {ref}`css` for namespace rules,
+encoding precedence, and static-inspection limits, and {doc}`xml-security`
+for query cost and resource boundaries.
+
 The W3C XML Schema Test Suite (XSTS) measures agreement on catalogued schema
 and instance validity verdicts, not complete feature coverage or certification.
 

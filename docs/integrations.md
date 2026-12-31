@@ -34,8 +34,8 @@ These extras support Python 3.11–3.15. The minimum versions above target
 3.11–3.14; on 3.15 the first releases with wheels for the compiled parts are
 PyArrow 26 and Pydantic 2.14, which a resolver selects automatically. Neither
 extra requires 3.15.
-Base pyxsd depends on `cssselect2` (with `tinycss2` and `webencodings`),
-`defusedxml`, `elementpath`, and `packaging`, all pure Python. The CSS
+Base pyxsd depends on `cssselect2` and `tinycss2` (which bring in
+`webencodings`), `defusedxml`, `elementpath`, and `packaging`, all pure Python. The CSS
 libraries load when CSS features are used, and `packaging` is loaded only
 for opt-in parser profiles. Extras may install compiled packages. Importing
 or using one integration does not require the other.

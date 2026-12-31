@@ -286,6 +286,7 @@ def test_generated_python_api(docs_build):
             "pyxsd.xlink",
             ("attributes", "LinkAttributes.is_simple", "LocalIndex.resolve", "analyze_expansions"),
         ),
+        ("pyxsd.css", ("SelectorError", "inspect_declarations", "inspect_stylesheet")),
         ("pyxsd.xslt", ("XsltProcessor",)),
         ("pyxsd.skills", ("list_skills", "export_skill")),
         ("pyxsd.relaxng.datatypes", ("Datatype", "DatatypeLibraryRegistry")),
@@ -304,6 +305,7 @@ def test_generated_python_api(docs_build):
     assert not (docs_build / "autoapi/pyxsd/xslt/compiler/index.html").exists()
     assert not (docs_build / "autoapi/pyxsd/_lexical/index.html").exists()
     assert not (docs_build / "autoapi/pyxsd/xlink/_analysis/index.html").exists()
+    assert not (docs_build / "autoapi/pyxsd/css/_selectors/index.html").exists()
     assert not (docs_build / "autoapi/pyxsd/data_conversion/index.html").exists()
 
     with (docs_build / "objects.inv").open("rb") as stream:

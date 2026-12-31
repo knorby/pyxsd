@@ -24,7 +24,7 @@ case, read {doc}`why-pyxsd`.
 | | pyxsd | xmlschema |
 |---|---|---|
 | XSD support | 1.1 default; explicit 1.0 mode (`xsd_version="1.0"`); coverage in {doc}`supported` | 1.0 and 1.1 (`XMLSchema10` / `XMLSchema11`; `xmlschema.XMLSchema` is 1.0) |
-| Runtime dependencies | `cssselect2` (with `tinycss2`, `webencodings`), `elementpath`, `defusedxml`, and `packaging` (all pure Python) | `elementpath` (pure Python) |
+| Runtime dependencies | `cssselect2` and `tinycss2` (with transitive `webencodings`), `elementpath`, `defusedxml`, and `packaging` (all pure Python) | `elementpath` (pure Python) |
 | XML parser | stdlib `xml.etree.ElementTree` by default; opt-in `XmlParserPolicy.protected()` / `.strict()` use defusedxml; no external DTD/entity fetching in any built-in profile | stdlib `ElementTree` (with optional lxml injection for instance resources) |
 | Primary model | validate, bind to a schema-defined Python object tree, query, export, transform | decode/encode XML↔Python/JSON, validate, inspect schema components |
 | Instance → Python | `Document` tree of runtime-generated classes; raw `to_dict()` or JSON-safe `to_data()` / `to_json()` | Converters to nested `dict`, JSON, `DataElement`, and runtime-generated data bindings |
@@ -33,7 +33,7 @@ case, read {doc}`why-pyxsd`.
 | Binding source files | None required; classes come directly from the compiled XSD; optional `.pyi` stubs describe them | Runtime data bindings available; optional static generation with Jinja2 templates |
 | Application extensions | Compile-time mixins with methods and legacy hooks, plus catalog-published operations and additive rules with separate rule verdicts and MCP discovery/call/explain tools | Custom converters and data-binding classes |
 | Pydantic / Arrow | Optional schema-derived Pydantic models and Arrow/Parquet record projections | Python/JSON conversion; no equivalent built-in adapters documented |
-| XPath/lookup | `Document.xpath()` / `find()` / `findall()` return bound nodes; declaration introspection is separate | XPath-based schema component API; `ElementPathMixin` on components and `XMLResource` |
+| XPath/CSS/lookup | `Document.xpath()` / `find()` / `findall()` and CSS `querySelector()` / `querySelectorAll()` return bound nodes; `pyxsd.css` inspects CSS syntax; declaration introspection is separate | XPath-based schema component API; `ElementPathMixin` on components and `XMLResource` |
 | Transform workflow | Native XSLT 1.0/2.0/3.0, schema-aware 2.0/3.0, and Python callables; CLI and MCP entry points | Custom converters and ordinary Python processing of decoded data |
 | Validation output | `ValidationReport` with stable codes, phases, and optional occurrence locations; separate `ExtensionValidation` rule report and `base_valid`/`rules_valid`/`effective_valid` when additive checks are selected | Exception hierarchy, `iter_errors()`, and lax decoding with collected errors |
 | Lazy / incremental | no | `XMLResource` lazy modes (`lazy`, `thin_lazy`) |

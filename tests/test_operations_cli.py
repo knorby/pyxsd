@@ -19,6 +19,7 @@ from pyxsd.validation import IssueSeverity, ValidationIssue
 XML = "catalog:demo/schema/shapes@1"
 JSON = "catalog:demo/format/data@1"
 OP = "demo:shapes@1#operation:direct:scaled"
+CSS_OP = "demo:shapes@1#operation:view:count_rectangles"
 NATIVE_OP = "demo:data@1#operation:view:label"
 RNG = "catalog:demo/schema/rng@1"
 NATIVE_SCHEMA = "catalog:demo/schema/data@1"
@@ -85,9 +86,18 @@ class Label:
         return values
 
 
+class DrawingView:
+    __slots__ = ()
+
+    @operation
+    def count_rectangles(self) -> int:
+        return len(self.document.querySelectorAll("drawing > rect[width]"))
+
+
 def shapes():
     extensions = Extensions(collection="demo:shapes", revision="1")
     extensions.for_type("Rectangle", mixin=Rectangle)
+    extensions.for_occurrence("/drawing", mixin=DrawingView)
 
     @validation_rule("too-wide", requires="lexical")
     def check_width(document):
@@ -343,6 +353,69 @@ def _run(capsys, *args):
 
 def _trust(name):
     return "--trust-extension", f"demo:{name}@1={PACKAGE}.bindings:{name}"
+
+
+def test_css_view_operation(workspace, capsys):
+    _package, marker, drawing, _native = workspace
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--operations",
+        "selected",
+        "--include-operation",
+        CSS_OP,
+        "--json",
+    )
+    assert status == 0, (error, text)
+    assert CSS_OP in [item["operation_id"] for item in json.loads(text)["operations"]]
+    assert not marker.exists()
+
+    denied_status, _denied_out, _denied_err = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing",
+        "--operation",
+        CSS_OP,
+        "--operations",
+        "selected",
+        "--include-operation",
+        CSS_OP,
+        "--json",
+    )
+    assert denied_status != 0 and not marker.exists()
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        XML,
+        "--installed-catalogs",
+        "--select",
+        "/drawing",
+        "--operation",
+        CSS_OP,
+        "--operations",
+        "selected",
+        "--include-operation",
+        CSS_OP,
+        *_trust("shapes"),
+        "--json",
+    )
+    assert status == 0, (error, text)
+    assert marker.exists()
+    assert json.loads(text)["items"][0]["value"] == 2
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["human", "json"])
