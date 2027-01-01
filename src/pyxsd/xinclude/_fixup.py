@@ -11,6 +11,7 @@ from pyxsd.xinclude._model import _Budget
 _LOCAL = "{http://www.w3.org/2001/XInclude/local-attributes}"
 _TEXT_ESCAPE = {"\r": "&#13;"}
 _ATTRIBUTE_ESCAPE = {"\t": "&#9;", "\n": "&#10;", "\r": "&#13;", '"': "&quot;"}
+_CHUNK_CHARS = 16 * 1024
 
 
 def _language(node: XdmNode | None, budget: _Budget) -> str:
@@ -56,6 +57,18 @@ def _qname(node: XdmNode) -> str:
     return f"{node.prefix}:{local}" if node.prefix else local
 
 
+def _chunks(value: str) -> Iterator[str]:
+    for start in range(0, len(value), _CHUNK_CHARS):
+        yield value[start : start + _CHUNK_CHARS]
+
+
+def _attribute_markup(name: str, value: str) -> Iterator[str]:
+    yield f' {name}="'
+    for chunk in _chunks(value):
+        yield escape(chunk, _ATTRIBUTE_ESCAPE)
+    yield '"'
+
+
 def _start_tag(node: XdmNode) -> Iterator[str]:
     yield "<" + _qname(node)
     assert node.parent is not None
@@ -66,9 +79,9 @@ def _start_tag(node: XdmNode) -> Iterator[str]:
     for prefix, uri in current.items():
         if prefix != "xml" and before.get(prefix) != uri:
             label = f"xmlns:{prefix}" if prefix else "xmlns"
-            yield f' {label}="{escape(uri, _ATTRIBUTE_ESCAPE)}"'
+            yield from _attribute_markup(label, uri)
     for attribute in node.attributes:
-        yield f' {_qname(attribute)}="{escape(attribute.string_value, _ATTRIBUTE_ESCAPE)}"'
+        yield from _attribute_markup(_qname(attribute), attribute.string_value)
     yield ">"
 
 
@@ -84,12 +97,18 @@ def _markup(document: XdmNode) -> Iterator[str]:
             yield from _start_tag(node)
             stack.append((iter(node.children), f"</{_qname(node)}>"))
         elif node.kind == NodeKind.TEXT:
-            yield escape(node.string_value, _TEXT_ESCAPE)
+            for chunk in _chunks(node.string_value):
+                yield escape(chunk, _TEXT_ESCAPE)
         elif node.kind == NodeKind.COMMENT:
-            yield f"<!--{node.string_value}-->"
+            yield "<!--"
+            yield from _chunks(node.string_value)
+            yield "-->"
         elif node.kind == NodeKind.PROCESSING_INSTRUCTION:
-            data = f" {node.string_value}" if node.string_value else ""
-            yield f"<?{node.target}{data}?>"
+            yield f"<?{node.target}"
+            if node.string_value:
+                yield " "
+                yield from _chunks(node.string_value)
+            yield "?>"
 
 
 def _serialize(document: XdmNode, budget: _Budget) -> bytes:

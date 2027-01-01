@@ -1,9 +1,10 @@
 from io import BytesIO
+from xml.sax.saxutils import escape as xml_escape
 
 import pytest
 
 from pyxsd.xdm.nodes import XdmDocument
-from pyxsd.xinclude import Source, XIncludeAbort, XIncludeLimits, compose
+from pyxsd.xinclude import Source, XIncludeAbort, XIncludeLimits, _fixup, compose
 
 XI = "http://www.w3.org/2001/XInclude"
 XML = "{http://www.w3.org/XML/1998/namespace}"
@@ -71,5 +72,20 @@ def test_serialization_keeps_order_and_literal_cr():
             '<xi:include href="line" parse="text"/>',
             {"line": b"&&"},
             limits=XIncludeLimits(max_output_bytes=1),
+        )
+    assert caught.value.budget == "max_output_bytes"
+
+
+def test_output_budget_does_not_escape_large_text_all_at_once(monkeypatch):
+    def bounded_escape(value, entities):
+        assert len(value) <= 16 * 1024
+        return xml_escape(value, entities)
+
+    monkeypatch.setattr(_fixup, "escape", bounded_escape)
+    with pytest.raises(XIncludeAbort) as caught:
+        _book(
+            '<xi:include href="line" parse="text"/>',
+            {"line": b"&" * 65536},
+            limits=XIncludeLimits(max_output_bytes=16384),
         )
     assert caught.value.budget == "max_output_bytes"
