@@ -60,7 +60,9 @@ class _IdIndex:
                 if attribute.name == _XML_ID:
                     self._record(attribute, node, "xml-id")
                 elif attribute.annotation.id_kind == "ID":
-                    source = "dtd" if attribute.annotation.validity == "not-validated" else "schema"
+                    source: Literal["dtd", "schema"] = (
+                        "dtd" if attribute.annotation.validity == "not-validated" else "schema"
+                    )
                     self._record(attribute, node, source)
             if node.annotation.id_kind == "ID" and node.parent is not self._document:
                 assert node.parent is not None

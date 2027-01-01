@@ -7,6 +7,7 @@ from typing import Literal
 
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xpointer._ids import IdEvidence, _IdIndex
+from pyxsd.xpointer._xpath import _select_xpath
 
 PointerProfile = Literal["standard", "xpath"]
 _WS = " \t\r\n"
@@ -168,6 +169,7 @@ def _select(
     document: XdmDocument,
     pointer: str,
     *,
+    profile: PointerProfile,
     limits: PointerLimits,
     ids: _IdIndex,
     charge: Callable[[int], None],
@@ -199,6 +201,13 @@ def _select(
             observation = PartObservation(position, scheme, "no-target", "element-not-found")
         elif scheme == "xmlns":
             observation = PartObservation(position, scheme, "context", _bind(data, namespaces))
+        elif profile == "xpath" and scheme in ("xpath1", "xpath", "xpointer"):
+            nodes = _select_xpath(document, data, namespaces, ids, charge)
+            if nodes:
+                observations.append(PartObservation(position, scheme, "selected", "xpath-nodes"))
+                return Selection(nodes, "selected", position, tuple(observations), tuple(evidence))
+            reason = "xpath-unsupported" if nodes is None else "xpath-empty"
+            observation = PartObservation(position, scheme, "no-target", reason)
         else:
             prefix, separator, _ = scheme.partition(":")
             reason = (
@@ -234,5 +243,10 @@ def select(
         _limit("max_work", limits.max_work, work)
 
     return _select(
-        document, pointer, limits=limits, ids=_IdIndex(document, ids, charge), charge=charge
+        document,
+        pointer,
+        profile=profile,
+        limits=limits,
+        ids=_IdIndex(document, ids, charge),
+        charge=charge,
     )
