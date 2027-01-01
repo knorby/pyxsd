@@ -318,7 +318,6 @@ both schemas. MCP supports the built-in and XSD datatype libraries; custom
 factories are available only through Python. MCP rejects XSD-only compile options
 before reading the input. See {doc}`relax-ng` for details.
 
-(mcp-schematron)=
 ## XInclude composition
 
 Use `pyxsd_xinclude_inspect` with a `document` reference and `version` to
@@ -326,11 +325,13 @@ report authored include sites. `pyxsd_xinclude_compose` uses the same
 arguments, admits secondary resources from the captured workspace, and
 returns the composed XML as an artifact. Upload the include closure with
 the primary document; `--source-root` capture does not discover XInclude
-targets. Supply `schema_ref` to validate
-with XSD or RELAX NG and page through the findings and their origin chains.
+targets. Supply `schema_ref` to validate with XSD or RELAX NG. Each captured
+file in a finding’s origin carries its digest. Findings are paged separately
+from the complete validation report artifact.
 Both tools use the clean worker and are available with execution disabled.
 See {ref}`xinclude` for the supported editions and fragment syntax.
 
+(mcp-schematron)=
 ## Schematron schemas
 
 `pyxsd_schematron_validate` validates one captured document;

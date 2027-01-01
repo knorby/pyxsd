@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import secrets
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import asdict
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import quote, unquote, urlsplit
 
@@ -33,6 +36,7 @@ from pyxsd.xml_policy import XmlParserPolicy
 from .captures import InputPolicyError, InputResourcePolicy
 from .contracts import ArtifactRef, FileRef, Page, SchemaRef, ToolEnvelope, WireModel
 from .errors import ToolError
+from .execution import capture_candidate
 from .redaction import redact_xslt_json
 from .worker_protocol import XIncludeOperation
 from .workers import capture_from_wire, capture_to_wire
@@ -43,6 +47,7 @@ if TYPE_CHECKING:
 
 _PREFIX = "file:///workspace/"
 _ENCODED_SEPARATOR = re.compile(r"%2f|%5c", re.IGNORECASE)
+_REPORT = "report.json"
 
 
 class XIncludeRequest(WireModel):
@@ -83,27 +88,44 @@ class _CaptureReader:
             yield ResourceStream(stream)
 
 
-def _location(location: IssueLocation | None) -> JsonValue:
+def _location(
+    location: IssueLocation | None, digests: Mapping[str, str] | None = None
+) -> JsonValue:
     if location is None:
         return None
     source = location.source
     if source and source.startswith(_PREFIX):
         source = unquote(source.removeprefix(_PREFIX))
-    return {
+    result: dict[str, JsonValue] = {
         "source": source,
         "path": cast(JsonValue, [asdict(step) for step in location.path]),
         "attribute": location.attribute,
     }
+    if digests is not None and source is not None and source in digests:
+        result["digest"] = digests[source]
+    return result
 
 
-def _origin(origin: OccurrenceOrigin | None) -> JsonValue:
+def _origin(origin: OccurrenceOrigin | None, digests: Mapping[str, str] | None = None) -> JsonValue:
     if origin is None:
         return None
     return {
-        "source_location": _location(origin.source_location),
-        "chain": [_location(site) for site in origin.chain],
+        "source_location": _location(origin.source_location, digests),
+        "chain": [_location(site, digests) for site in origin.chain],
         "generated": origin.generated,
     }
+
+
+def _stage_report(directory: str, report: dict[str, JsonValue], limit: int | None) -> None:
+    remaining = limit
+    with (Path(directory) / _REPORT).open("xb") as stream:
+        for chunk in json.JSONEncoder().iterencode(report):
+            data = chunk.encode()
+            if remaining is not None:
+                remaining -= len(data)
+                if remaining < 0:
+                    raise ToolError("output_limit", "Validation report exceeds its output budget")
+            stream.write(data)
 
 
 def _site(site: object) -> JsonValue:
@@ -138,7 +160,8 @@ def execute_xinclude(
 ) -> dict[str, JsonValue]:
     from .worker_main import _for_schema, _page, _raise_operational, require_complete_schema
 
-    policy = InputResourcePolicy(capture_from_wire(operation.capture), cache.limits)
+    capture = capture_from_wire(operation.capture)
+    policy = InputResourcePolicy(capture, cache.limits)
     default = XIncludeLimits()
     limits = XIncludeLimits(
         max_output_bytes=min(
@@ -193,19 +216,23 @@ def execute_xinclude(
             bound = result.bind(schema)
     except (InputPolicyError, PyXSDError) as exc:
         _raise_operational(exc, "invalid_schema", cache.limits.message_bytes)
-    report = bound.document.report
-    projected = cast(dict[str, JsonValue], report.to_dict())
-    issues = cast(list[dict[str, JsonValue]], projected["issues"])
-    for issue, item in zip(report, issues, strict=True):
-        explanation = bound.explain(issue)
-        item["origin"] = _origin(explanation.origin)
-        item["related_origins"] = [_origin(origin) for origin in explanation.related]
     output["valid"] = bound.document.is_valid
     output["report"] = None
     if not bound.document.is_valid:
-        output["full_report"] = redact_xslt_json(cast(JsonValue, projected))
+        report = bound.document.report
+        projected = cast(dict[str, JsonValue], report.to_dict())
+        issues = cast(list[dict[str, JsonValue]], projected["issues"])
+        digests = {item.path: item.digest for item in capture.files}
+        for issue, item in zip(report, issues, strict=True):
+            explanation = bound._explain_current(issue)
+            item["origin"] = _origin(explanation.origin, digests)
+            item["related_origins"] = [_origin(origin, digests) for origin in explanation.related]
+        projected = cast(dict[str, JsonValue], redact_xslt_json(projected))
+        _stage_report(operation.output_directory, projected, cache.limits.output_bytes)
+        output["report_staged"] = True
+        issues = cast(list[dict[str, JsonValue]], projected["issues"])
         projected["issues"] = cast(JsonValue, issues[first:last])
-        output["report"] = redact_xslt_json(cast(JsonValue, projected))
+        output["report"] = projected
         output["page"] = _page(len(issues), first, len(issues[first:last]))
     return output
 
@@ -214,7 +241,11 @@ async def run_xinclude(service: ExplorationService, request: XIncludeRequest) ->
     refs: tuple[FileRef | SchemaRef, ...] = (request.document,)
     if request.schema_ref is not None:
         refs += (request.schema_ref,)
-    async with service._capture(request.workspace_id, refs) as capture:
+    outputs = service.outputs
+    async with service._capture(request.workspace_id, refs) as capture, AsyncExitStack() as stack:
+        directory = stack.enter_context(
+            TemporaryDirectory(prefix="xinclude-", dir=outputs.storage.scratch if outputs else None)
+        )
         result_id = service._result_id(request, capture)
         offset, limit = service._position(request.page, result_id)
         reply = await service.pool.run(
@@ -224,6 +255,7 @@ async def run_xinclude(service: ExplorationService, request: XIncludeRequest) ->
                 action=request.action,
                 version=request.version,
                 document=request.document,
+                output_directory=directory,
                 schema_ref=request.schema_ref,
                 offset=offset,
                 limit=limit,
@@ -238,14 +270,20 @@ async def run_xinclude(service: ExplorationService, request: XIncludeRequest) ->
         )
         if request.action == "inspect":
             return envelope
-        if not isinstance(envelope.data, dict) or service.outputs is None:
+        if not isinstance(envelope.data, dict) or outputs is None:
             raise ToolError("ipc_protocol", "XInclude result cannot be retained")
         data = dict(envelope.data)
         serialized = data.pop("xml_b64", None)
         if not isinstance(serialized, str):
             raise ToolError("ipc_protocol", "Missing XInclude XML result")
-        full_report = data.pop("full_report", None)
-        artifact = await service.outputs.put_bytes(
+        full_report = None
+        if data.pop("report_staged", False) is True:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                full_report = capture_candidate(fd, outputs.limits.output_bytes, name=_REPORT)
+            finally:
+                os.close(fd)
+        artifact = await outputs.put_bytes(
             base64.b64decode(serialized, validate=True),
             name="composition.xml",
             media_type="application/xml",
@@ -263,9 +301,9 @@ async def run_xinclude(service: ExplorationService, request: XIncludeRequest) ->
             )
         ]
         if full_report is not None:
-            report = await service.outputs.put_bytes(
-                json.dumps(full_report).encode(),
-                name="report.json",
+            report = await outputs.put_bytes(
+                full_report,
+                name=_REPORT,
                 media_type="application/json",
                 kind="report",
             )

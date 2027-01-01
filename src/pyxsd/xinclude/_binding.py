@@ -56,6 +56,12 @@ class BoundComposition:
             return IssueExplanation("unavailable", location, precision, reason="foreign-issue")
         if not self._fresh():
             return IssueExplanation("unavailable", location, precision, reason="stale-binding")
+        return self._explain_current(issue)
+
+    def _explain_current(self, issue: ValidationIssue) -> IssueExplanation:
+        """Join a finding during projection of a private, newly bound document."""
+        location = issue.location
+        precision = issue.location_precision
         if issue.phase != "instance" or location is None:
             return IssueExplanation(
                 "unavailable", location, precision, reason="no-instance-location"

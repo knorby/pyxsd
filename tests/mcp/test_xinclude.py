@@ -36,6 +36,8 @@ def test_xinclude_tools_use_clean_role_when_execution_disabled(tmp_path):
 
 
 def test_mcp_explains_second_copy_with_python_parity(tmp_path):
+    from hashlib import sha256
+
     async def scenario():
         async with connected(tmp_path) as (client, _):
             workspace = await create_workspace(client)
@@ -75,8 +77,74 @@ def test_mcp_explains_second_copy_with_python_parity(tmp_path):
             assert issue["code"] == "invalid-scalar"
             assert issue["origin"]["source_location"] == first_issue["origin"]["source_location"]
             assert issue["origin"]["source_location"]["source"] == "chapter"
+            assert (
+                issue["origin"]["source_location"]["digest"]
+                == sha256(b"<chapter><count>bad</count></chapter>").hexdigest()
+            )
             assert issue["origin"]["chain"][0]["path"][-1]["index"] == 2
             assert len(envelope["artifacts"]) == 2
+
+    anyio.run(scenario)
+
+
+def test_mcp_result_budget_limits_page_transport_not_retained_report(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from pyxsd.mcp.config import Limits
+
+    async def scenario():
+        limits = Limits(enforced=True, result_bytes=8_192, output_bytes=128_000)
+        async with connected(tmp_path, limits=limits) as (client, services):
+            workspace = await create_workspace(client)
+            independent_issues = 32
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "book",
+                            "text": "<r>" + "<n>bad</n>" * independent_issues + "</r>",
+                        },
+                        {
+                            "path": "grammar",
+                            "text": '<element xmlns="http://relaxng.org/ns/structure/1.0" name="r" '
+                            'datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">'
+                            '<oneOrMore><element name="n"><data type="integer"/></element>'
+                            "</oneOrMore></element>",
+                        },
+                    ],
+                },
+            )
+            assert not saved.is_error
+
+            run = services.exploration.pool.run
+
+            async def check_transport(message, *, deadline):
+                reply = await run(message, deadline=deadline)
+                assert len(json.dumps(reply.result)) < limits.result_bytes
+                return reply
+
+            monkeypatch.setattr(services.exploration.pool, "run", check_transport)
+            result = await client.call_tool(
+                "pyxsd_xinclude_compose",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "book"},
+                    "version": "1.1",
+                    "schema_ref": {"source": {"path": "grammar"}, "format": "relax-ng"},
+                    "page": {"limit": 1},
+                },
+            )
+            assert not result.is_error, result
+            envelope = structured(result)
+            assert len(envelope["data"]["report"]["issues"]) == 1
+            report = next(a for a in envelope["artifacts"] if a["kind"] == "report")
+            assert report["size"] > limits.result_bytes
+            retained = json.loads(Path(report["path"]).read_bytes())
+            assert len(retained["issues"]) == independent_issues
+            assert retained["issues"][0] == envelope["data"]["report"]["issues"][0]
 
     anyio.run(scenario)
 
@@ -249,6 +317,7 @@ def test_worker_rejects_over_budget_input_before_composing(tmp_path):
         action="compose",
         version="1.1",
         document=FileRef(path="book"),
+        output_directory=str(tmp_path),
     )
     with pytest.raises(ToolError) as caught:
         execute_xinclude(
@@ -274,3 +343,18 @@ def test_origin_projection_distinguishes_absent_location_and_absent_origin():
         ],
         "generated": None,
     }
+    sourceless = IssueLocation(None, (PathStep("book", 1),))
+    origin = OccurrenceOrigin(
+        node, None, sourceless, None, None, None, None, (location,), None, None
+    )
+    assert _origin(origin, {})["source_location"]["source"] is None
+
+
+def test_report_staging_enforces_output_limit_before_writing_more(tmp_path):
+    from pyxsd.mcp.errors import ToolError
+    from pyxsd.mcp.xinclude import _stage_report
+
+    with pytest.raises(ToolError) as caught:
+        _stage_report(str(tmp_path), {"issues": ["diagnostic"]}, 2)
+    assert caught.value.fault.code == "output_limit"
+    assert (tmp_path / "report.json").stat().st_size <= 2
