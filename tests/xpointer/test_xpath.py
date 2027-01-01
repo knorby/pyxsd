@@ -77,6 +77,17 @@ def test_xpath_selects_namespace_nodes_and_indexes_multiple_ids():
     assert select(document, "xpath(id('b a a'))").nodes == document.root_element.children
 
 
+def test_xpath_stringifies_non_finite_numbers():
+    document = XdmDocument.parse(b"<r/>")
+    assert select(document, "xpath(/r[normalize-space(-'text') = 'NaN'])").nodes == (
+        document.root_element,
+    )
+    huge_decimal = "9" * 350 + ".0"
+    assert select(document, f"xpath(/r[normalize-space(-{huge_decimal}) = '-Infinity'])").nodes == (
+        document.root_element,
+    )
+
+
 def test_work_is_charged_inside_predicates():
     document = XdmDocument.parse(b"<r>" + b"<a>payload</a>" * 100 + b"</r>")
     with pytest.raises(XPointerLimitError, match="max_work"):

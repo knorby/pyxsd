@@ -69,3 +69,41 @@ def test_xsd_maps_invalid_scalars_to_their_own_include():
     origins = [checked.explain(issue).origin for issue in issues]
     assert [item.chain[0].path[-1].index for item in origins] == [1, 2]
     assert [item.excerpt for item in origins] == [b"<count>bad</count>"] * 2
+
+
+def test_missing_attribute_has_no_composed_occurrence():
+    schema = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r"><xs:complexType><xs:attribute name="required" use="required"/>
+        </xs:complexType></xs:element></xs:schema>"""),
+        mode=ParseModes.LAX,
+    )
+    checked = compose(Source(b"<r/>"), version="1.1").bind(schema)
+    (issue,) = checked.document.report
+    explanation = checked.explain(issue)
+    assert issue.code == "missing-attribute"
+    assert explanation.result_location.attribute == "required"
+    assert explanation.reason == "unmapped-location"
+
+
+def test_lexical_edit_invalidates_relaxng_origin_join():
+    checked = _book("bad").bind(RelaxNGSchema.compile(StringIO(GRAMMAR)))
+    issue = next(iter(checked.document.report))
+    checked.document.root._children_[0]._children_[0].set_text("12")
+    assert checked.explain(issue).reason == "stale-binding"
+
+
+def test_inspect_uses_schema_document_capture():
+    from pyxsd.xinclude import inspect
+
+    schema = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r" type="xs:anyType"/></xs:schema>"""),
+        mode=ParseModes.LAX,
+    )
+    document = schema.parse(
+        StringIO(f'<r xmlns:xi="{XI}"><xi:include href="chapter"/></r>'), capture_xdm=True
+    )
+    (site,) = inspect(document, version="1.1")
+    assert site.href == "chapter"
+    assert site.location == document.to_xdm().root_element.children[0].source_location()

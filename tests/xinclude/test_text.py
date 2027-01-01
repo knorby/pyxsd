@@ -139,6 +139,7 @@ def test_external_xpath_text_selection_uses_coalesced_acquired_text():
     [
         ("1.0", "text/xml", None, None, "latin-1", b"caf\xe9", "safe"),
         ("1.0", "text/xml", "latin-1", None, "ascii", b"caf\xe9", "caf\u00e9"),
+        ("1.0", "text/plain; charset=ascii", None, None, "latin-1", b"caf\xe9", "caf\u00e9"),
         (
             "1.0",
             "application/xml",
