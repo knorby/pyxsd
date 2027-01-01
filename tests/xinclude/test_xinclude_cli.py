@@ -39,6 +39,31 @@ def test_cli_failure_does_not_publish_partial_xml(tmp_path, capsysbinary):
     assert b"resource-unavailable" in capture.err
 
 
+def test_cli_can_publish_fallback_with_no_source_root(tmp_path, capsysbinary):
+    book = tmp_path / "book"
+    book.write_text(
+        f'<book xmlns:xi="{XI}"><xi:include href="missing"><xi:fallback>'
+        "<safe/></xi:fallback></xi:include></book>"
+    )
+    assert main(["xinclude", "compose", str(book), "--version", "1.1"]) == 0
+    assert b"<safe" in capsysbinary.readouterr().out
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_cli_confined_reader_does_not_read_fifo(tmp_path, capsysbinary):
+    os.mkfifo(tmp_path / "pipe")
+    book = tmp_path / "book"
+    book.write_text(
+        f'<book xmlns:xi="{XI}"><xi:include href="pipe"><xi:fallback>'
+        "<safe/></xi:fallback></xi:include></book>"
+    )
+    assert (
+        main(["xinclude", "compose", str(book), "--version", "1.1", "--source-root", str(tmp_path)])
+        == 0
+    )
+    assert b"<safe" in capsysbinary.readouterr().out
+
+
 def test_cli_no_root_no_secondary_reads(tmp_path, capsysbinary):
     root = tmp_path / "root"
     root.mkdir()

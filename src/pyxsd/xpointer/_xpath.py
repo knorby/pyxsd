@@ -278,15 +278,13 @@ def _node_set(value: _Value) -> tuple[XdmNode, ...]:
     return value
 
 
-def _check(token: Any, namespaces: Mapping[str, str], charge: Callable[[int], None]) -> None:
+def _check(token: Any, charge: Callable[[int], None]) -> None:
     allowed = _NODES | _AXES | _FUNCTIONS | _OPERATORS | _LITERALS | _COMPARISONS.keys()
     stack = [token]
     while stack:
         part = stack.pop()
         charge(1)
         if part.symbol not in allowed or (part.symbol == "-" and len(part) != 1):
-            raise _Unsupported
-        if part.symbol == ":" and part[0].value not in namespaces:
             raise _Unsupported
         if part.symbol == "*" and len(part):
             raise _Unsupported
@@ -305,7 +303,7 @@ def _select_xpath(
     # Evaluation is restricted to the checked tokens and charged XDM traversal.
     try:
         token = Parser.parse(_PointerXPathParser(dict(namespaces)), expression)
-        _check(token, namespaces, charge)
+        _check(token, charge)
         evaluator = _Evaluator(namespaces, ids, charge)
         return _node_set(evaluator.run(token, _Focus(document)))
     except (ElementPathError, _Unsupported, OverflowError, RecursionError):

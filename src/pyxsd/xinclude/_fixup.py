@@ -112,7 +112,8 @@ def _markup(document: XdmNode) -> Iterator[str]:
             yield "<!--"
             yield from _chunks(node.string_value)
             yield "-->"
-        elif node.kind == NodeKind.PROCESSING_INSTRUCTION:
+        else:
+            assert node.kind == NodeKind.PROCESSING_INSTRUCTION
             yield f"<?{node.target}"
             if node.string_value:
                 yield " "

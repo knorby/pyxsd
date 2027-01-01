@@ -86,6 +86,21 @@ def test_missing_attribute_has_no_composed_occurrence():
     assert explanation.reason == "unmapped-location"
 
 
+def test_document_wide_diagnostic_has_no_composed_occurrence(monkeypatch):
+    schema = RelaxNGSchema.compile(StringIO(GRAMMAR))
+    original_parse = RelaxNGSchema.parse
+
+    def parse_with_document_diagnostic(self, *args, **kwargs):
+        document = original_parse(self, *args, **kwargs)
+        document.report.add_error("Document-wide finding", code="document-wide")
+        return document
+
+    monkeypatch.setattr(RelaxNGSchema, "parse", parse_with_document_diagnostic)
+    checked = _book(7).bind(schema)
+    (issue,) = checked.document.report
+    assert checked.explain(issue).reason == "no-instance-location"
+
+
 def test_lexical_edit_invalidates_relaxng_origin_join():
     checked = _book("bad").bind(RelaxNGSchema.compile(StringIO(GRAMMAR)))
     issue = next(iter(checked.document.report))
