@@ -197,8 +197,10 @@ def test_mcp_binding_publishes_xml_only_for_valid_schema(tmp_path, grammar):
     anyio.run(scenario)
 
 
-@pytest.mark.parametrize("reply", [[], {"attempt_count": 0}])
-def test_mcp_rejects_malformed_composition_worker_result(tmp_path, monkeypatch, reply):
+@pytest.mark.parametrize(
+    ("reply", "has_outputs"), [([], True), ({"attempt_count": 0}, True), ({}, False)]
+)
+def test_mcp_rejects_unpublishable_composition_result(tmp_path, monkeypatch, reply, has_outputs):
     async def scenario():
         async with connected(tmp_path) as (client, services):
             workspace = await create_workspace(client)
@@ -209,6 +211,8 @@ def test_mcp_rejects_malformed_composition_worker_result(tmp_path, monkeypatch, 
             assert not saved.is_error
             with monkeypatch.context() as patch:
                 patch.setattr(services.exploration, "pool", _FakePool(reply))
+                if not has_outputs:
+                    patch.setattr(services.exploration, "outputs", None)
                 response = await client.call_tool(
                     "pyxsd_xinclude_compose",
                     {"workspace_id": workspace, "document": {"path": "book"}, "version": "1.1"},
@@ -219,3 +223,54 @@ def test_mcp_rejects_malformed_composition_worker_result(tmp_path, monkeypatch, 
             assert not envelope.get("artifacts")
 
     anyio.run(scenario)
+
+
+def test_worker_rejects_over_budget_input_before_composing(tmp_path):
+    from hashlib import sha256
+
+    from pyxsd import __version__
+    from pyxsd.mcp.cache import SchemaCache
+    from pyxsd.mcp.captures import CaptureFile, InputCapture
+    from pyxsd.mcp.config import Limits
+    from pyxsd.mcp.contracts import FileRef
+    from pyxsd.mcp.errors import ToolError
+    from pyxsd.mcp.worker_protocol import XIncludeOperation
+    from pyxsd.mcp.workers import capture_to_wire
+    from pyxsd.mcp.xinclude import execute_xinclude
+
+    content = b"<book/>"
+    (tmp_path / "book").write_bytes(content)
+    capture = InputCapture(
+        "workspace", 1, tmp_path, (CaptureFile("book", sha256(content).hexdigest(), len(content)),)
+    )
+    operation = XIncludeOperation(
+        request_id="test",
+        capture=capture_to_wire(capture),
+        action="compose",
+        version="1.1",
+        document=FileRef(path="book"),
+    )
+    with pytest.raises(ToolError) as caught:
+        execute_xinclude(
+            operation, SchemaCache(Limits(enforced=True, xml_file_bytes=4)), __version__
+        )
+    assert caught.value.fault.code == "limit_exceeded"
+
+
+def test_origin_projection_distinguishes_absent_location_and_absent_origin():
+    from pyxsd.locations import IssueLocation, PathStep
+    from pyxsd.mcp.xinclude import _origin
+    from pyxsd.xdm.nodes import XdmDocument
+    from pyxsd.xinclude import OccurrenceOrigin
+
+    node = XdmDocument.parse(b"<book/>").root_element
+    location = IssueLocation("chapter.xml", (PathStep("chapter", 2),))
+    origin = OccurrenceOrigin(node, None, None, None, None, None, None, (location,), None, None)
+    assert _origin(None) is None
+    assert _origin(origin) == {
+        "source_location": None,
+        "chain": [
+            {"source": "chapter.xml", "path": [{"name": "chapter", "index": 2}], "attribute": None}
+        ],
+        "generated": None,
+    }
