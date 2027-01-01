@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import cache
+from typing import Literal
 from xml.parsers import expat
 from xml.parsers.expat import model
 
@@ -13,6 +15,7 @@ from ..resource_policy import (
     MEMORY_SOURCE,
     ResourceData,
     ResourcePolicy,
+    ResourcePolicyError,
     is_root_read_source,
     policy_compilation,
     source_identifier,
@@ -90,6 +93,7 @@ class DTDReadResult:
     declarations: DeclarationSet
     dependencies: tuple[DTDDependency, ...]
     report: ValidationReport
+    _stream_root: ResourceData | None = field(default=None, repr=False)
 
 
 class DTDReader:
@@ -140,24 +144,31 @@ class DTDReader:
 
 
 class _ReaderRun:
-    def __init__(self, reader: DTDReader, budget: _Budget) -> None:
+    def __init__(
+        self, reader: DTDReader, budget: _Budget, *, forbid_entities: bool = False
+    ) -> None:
         self.budget = budget
         self.resources = _DTDResources(reader.resource_policy, reader.uri_resolver, budget)
         self.events: list[DTDDeclaration] = []
         self.active: set[str] = set()
+        self.forbid_entities = forbid_entities
 
     def read(self, source: DTDInput, base_uri: str | None) -> DTDReadResult:
         parent = expat.ParserCreate()
         parent.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
         parent.UseForeignDTD(True)
+        stream_root: ResourceData | None = None
 
         def external(
             context: str | None, _base: str | None, _system_id: str | None, _public_id: str | None
         ) -> int:
+            nonlocal stream_root
             reference = DTDReference(
                 "external-subset", source_identifier(source), base_uri=base_uri
             )
             data = self.resources.read(source, reference)
+            if not is_root_read_source(source):
+                stream_root = data
             return self.parse(parent.ExternalEntityParserCreate(context), data, 0)
 
         parent.ExternalEntityRefHandler = external
@@ -166,7 +177,9 @@ class _ReaderRun:
         dependencies = tuple(self.resources.dependencies)
         report = new_dtd_report(self.budget.limits)
         report.phase = "schema"
-        return DTDReadResult(DeclarationSet(tuple(self.events), dependencies), dependencies, report)
+        return DTDReadResult(
+            DeclarationSet(tuple(self.events), dependencies), dependencies, report, stream_root
+        )
 
     def parse(self, parser: expat.XMLParserType, data: ResourceData, depth: int) -> int:
         name = data.source_id
@@ -186,12 +199,19 @@ class _ReaderRun:
         finally:
             self.active.remove(identity)
 
-    def configure(self, parser: expat.XMLParserType, name: str, depth: int) -> None:
+    def configure(
+        self,
+        parser: expat.XMLParserType,
+        name: str,
+        depth: int,
+        *,
+        subset: Literal["internal", "external"] = "external",
+    ) -> Callable[[str | None, str | None, str | None, str | None], int]:
         def origin() -> DTDSource:
             self.budget.consume("max_declarations")
             return DTDSource(
                 canonical_uri(name),
-                "external",
+                subset,
                 IssueLocation(name, ()),
                 parser.CurrentByteIndex,
                 parser.CurrentLineNumber,
@@ -201,7 +221,6 @@ class _ReaderRun:
         def external(
             context: str | None, base: str | None, system_id: str | None, public_id: str | None
         ) -> int:
-            # This handler is only installed on external-subset parsers.
             assert system_id is not None
             self.budget.observe("max_entity_depth", depth + 1)
             self.budget.consume("max_entity_expansions")
@@ -253,6 +272,8 @@ class _ReaderRun:
             public_id: str | None,
             notation: str | None,
         ) -> None:
+            if self.forbid_entities:
+                raise ResourcePolicyError("XML entity declarations are forbidden")
             kind: EntityKind = "parameter" if parameter else "general"
             form: EntityForm
             if value is not None:
@@ -277,6 +298,7 @@ class _ReaderRun:
         parser.AttlistDeclHandler = attribute
         parser.EntityDeclHandler = entity
         parser.NotationDeclHandler = notation
+        return external
 
     def content_model(self, particle: _Particle) -> ContentModel:
         stack = [(particle, 1, False)]

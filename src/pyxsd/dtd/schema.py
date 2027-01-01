@@ -7,9 +7,11 @@ from threading import Lock
 from types import MappingProxyType
 from typing import ClassVar
 
-from ..resource_policy import ResourcePolicy
+from ..resource_policy import ResourceData, ResourcePolicy
 from ..validation import ValidationReport, require_valid_report
+from ..xml_policy import XmlLimits, XmlParserPolicy
 from .automata import ContentAutomaton
+from .document import DTDDocument
 from .grammar import validate_declarations
 from .limits import DTDLimits, _Budget
 from .model import DeclarationSet
@@ -36,6 +38,7 @@ class DTDSchema:
     _reader: DTDReader = field(repr=False)
     _automata: MappingProxyType[str, ContentAutomaton] = field(repr=False)
     _root_identity: str = field(repr=False)
+    _stream_root: ResourceData | None = field(repr=False)
     _guard: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     @classmethod
@@ -68,6 +71,7 @@ class DTDSchema:
             reader,
             MappingProxyType(automata),
             result.dependencies[0].canonical_uri,
+            result._stream_root,
         )
 
     @property
@@ -98,3 +102,42 @@ class DTDSchema:
     def require_valid(self) -> None:
         """Raise :class:`~pyxsd.exceptions.ValidationError` on grammar errors."""
         require_valid_report(self.report)
+
+    def parse(
+        self,
+        source: DTDInput,
+        *,
+        root: str | None = None,
+        allow_external_subset_override: bool = False,
+        resource_policy: ResourcePolicy | None = None,
+        uri_resolver: DTDResolver | None = None,
+        limits: DTDLimits | None = None,
+        xml_policy: XmlParserPolicy | None = None,
+        xml_limits: XmlLimits | None = None,
+    ) -> DTDDocument:
+        """Assess an XML document against this selected grammar.
+
+        Supply the lexical *root* name when the document has no DOCTYPE.
+        An authored external identifier must resolve to this grammar unless
+        the explicit override is enabled. Each parse gets a fresh overlay.
+        The same schema cannot be parsed concurrently or reentrantly.
+        """
+        from .instance import parse_selected
+
+        self.require_valid()
+        if not self._guard.acquire(blocking=False):
+            raise RuntimeError("this DTDSchema is already parsing a document")
+        try:
+            return parse_selected(
+                self,
+                source,
+                root=root,
+                allow_external_subset_override=allow_external_subset_override,
+                resource_policy=resource_policy,
+                uri_resolver=uri_resolver,
+                limits=limits,
+                xml_policy=xml_policy,
+                xml_limits=xml_limits,
+            )
+        finally:
+            self._guard.release()

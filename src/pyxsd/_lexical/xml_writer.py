@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TypeVar, cast
+from xml.etree import ElementTree as ET
 
 from pyxsd._lexical.tree import LexicalElement
 from pyxsd.namespaces import XML_NS, local_name, namespace_of
@@ -49,6 +50,12 @@ def serialize_lexical(root: LexicalElement) -> str:
             output.append(f"</{payload}>")
             continue
         node = cast(LexicalElement, payload)
+        if node._name_ is ET.Comment:
+            output.append(f"<!--{node.text_value() or ''}-->")
+            continue
+        if node._name_ is ET.ProcessingInstruction:
+            output.append(f"<?{node.text_value() or ''}?>")
+            continue
         frame = dict(cast("dict[str, str]", inherited))
         declarations: dict[str, str] = {}
         context = node.revision.context_for(node)

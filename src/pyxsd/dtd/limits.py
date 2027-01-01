@@ -61,6 +61,16 @@ class _Budget:
 
 
 class _DTDReport(ValidationReport):
+    metadata: dict[str, object]
+
+    def __init__(self, limits: DTDLimits) -> None:
+        super().__init__(
+            max_issues=limits.max_diagnostics,
+            max_message_bytes=limits.max_message_bytes,
+            diagnostics_complete=True,
+        )
+        self.metadata = {}
+
     def _retain(self, issue: ValidationIssue) -> None:
         previous_count = len(self)
         super()._retain(issue)
@@ -68,10 +78,6 @@ class _DTDReport(ValidationReport):
             self._set_diagnostics_complete(False)
 
 
-def new_dtd_report(limits: DTDLimits) -> ValidationReport:
+def new_dtd_report(limits: DTDLimits) -> _DTDReport:
     """Start a report with bounded evidence retention and complete counts."""
-    return _DTDReport(
-        max_issues=limits.max_diagnostics,
-        max_message_bytes=limits.max_message_bytes,
-        diagnostics_complete=True,
-    )
+    return _DTDReport(limits)
