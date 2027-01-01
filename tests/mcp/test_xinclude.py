@@ -1,5 +1,6 @@
 import anyio
 import pytest
+from tests.mcp.test_pipeline_tools import _FakePool
 from tests.mcp.test_server import connected, create_workspace, structured
 
 
@@ -119,6 +120,7 @@ def test_mcp_inspection_redacts_negotiated_uri_and_never_opens_it(tmp_path):
         ('<xi:include href="missing"/>', "resource-unavailable"),
         ('<xi:include href="../outside"/>', "resource-unavailable"),
         ('<xi:include href="https://example.test/never"/>', "resource-unavailable"),
+        ('<xi:include href="."/>', "resource-unavailable"),
         ('<xi:include href="missing#"/>', "href-fragment"),
     ],
 )
@@ -191,5 +193,29 @@ def test_mcp_binding_publishes_xml_only_for_valid_schema(tmp_path, grammar):
                 assert envelope["data"]["valid"] is True
                 assert envelope["data"]["report"] is None
                 assert len(envelope["artifacts"]) == 1
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize("reply", [[], {"attempt_count": 0}])
+def test_mcp_rejects_malformed_composition_worker_result(tmp_path, monkeypatch, reply):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {"workspace_id": workspace, "files": [{"path": "book", "text": "<r/>"}]},
+            )
+            assert not saved.is_error
+            with monkeypatch.context() as patch:
+                patch.setattr(services.exploration, "pool", _FakePool(reply))
+                response = await client.call_tool(
+                    "pyxsd_xinclude_compose",
+                    {"workspace_id": workspace, "document": {"path": "book"}, "version": "1.1"},
+                )
+            envelope = structured(response)
+            assert response.is_error
+            assert envelope["data"]["fault"]["code"] == "ipc_protocol"
+            assert not envelope.get("artifacts")
 
     anyio.run(scenario)
