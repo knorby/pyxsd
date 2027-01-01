@@ -85,7 +85,11 @@ accepted; `-c/--overlayClassesFile` is also XSD-only.
 ## Run transforms
 
 For stylesheets, use `pyxsd xslt` and the `pyxsd-xslt` skill for source
-selection, validation, and result delivery. For standalone Schematron, use
+selection, validation, and result delivery. For DTD checks, compile a
+catalog profile referencing a `language = "dtd"` schema with
+`pyxsd pipeline compile`. XML nodes get candidate-scoped checks. Use
+`pyxsd.dtd` in Python for inspection or document-declared validation.
+For standalone Schematron, use
 `pyxsd schematron --schema RULES INSTANCE`; see the
 [CLI guide](https://pyxsd.knorby.com/cli.html) for phases, parameters, reports,
 and exit statuses.

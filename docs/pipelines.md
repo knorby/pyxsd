@@ -434,11 +434,22 @@ producing or consuming `application/vnd.pandoc.ast+json` with representation
 sandboxed allowlisted CLI settings described in {doc}`formats`.
 
 Schema languages validate natively through the same plan contract: **XSD**,
-**RELAX NG**, **Schematron**, **NVDL** (compound-document dispatch compiled
+**DTD**, **RELAX NG**, **Schematron**, **NVDL** (compound-document dispatch compiled
 to a plan), and **JSON Schema** for imported JSON occurrences. Catalog
 profiles and association programs compose these checks without replacing
 the authoritative profile; see {doc}`associations` for discovery and
 {doc}`catalog` for records, verified resources, and formula locks.
+
+`DTDValidator` accepts a single XDM string containing lexical XML for
+application-selected validation. Supply `root` when the XML omits a
+`DOCTYPE`. A successful namespace projection supplies a checked view.
+Document and element nodes receive candidate-scoped checks with local IDs
+and logical defaults; the original XDM stays authoritative.
+
+For a catalog profile, reference a schema with `language = "dtd"` in the
+validation action. Its options accept a lexical `root` and the boolean
+`allow_external_subset_override` (default `false`). See {doc}`dtd` for
+the identity check and {doc}`catalog` for verified offline compilation.
 
 ## Providers on a route
 

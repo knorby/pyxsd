@@ -138,6 +138,11 @@ validation and its `--strict` base verdict are unchanged.
   `schemaLocation`/`noNamespaceSchemaLocation` hint, so `-s/--inputXsd` is
   required; omitting it is a usage error.
 
+For a DTD check, use `pyxsd pipeline compile` with a catalog profile whose
+validation action references a `language = "dtd"` schema. The pipeline
+checks XML nodes at candidate scope. For direct grammar inspection or
+document-declared validation, use {doc}`dtd` in Python.
+
 XSLT and Schematron are not `--schema-language` values. XSLT has a dedicated
 `pyxsd xslt` command, and Schematron has a dedicated `pyxsd schematron` command
 documented in {doc}`schematron`. A Schematron schema passed to the default `xsd`

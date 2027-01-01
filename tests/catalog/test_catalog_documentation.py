@@ -10,6 +10,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 PAGES = ("catalog.md", "providers.md")
 
+
+def test_dtd_compilation_contract():
+    guide = (DOCS / "catalog.md").read_text(encoding="utf-8")
+    assert 'language = "dtd"' in guide
+    assert "DTDSchema" in guide
+    assert "parameter entities" in guide
+
+
 RECORD_TYPES = (
     "ResourceRecord",
     "SchemaRecord",

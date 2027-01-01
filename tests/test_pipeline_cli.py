@@ -1311,6 +1311,21 @@ def compile_argv(workspace, *extra, document=None):
     ]
 
 
+def test_compile_dtd_profile(cli, workspace, capsys):
+    from hashlib import sha256
+
+    grammar = b"<!ELEMENT invoice ANY>"
+    (workspace.root / "invoice.dtd").write_bytes(grammar)
+    workspace.manifest.write_text(
+        workspace.manifest.read_text()
+        .replace("invoice.xsd", "invoice.dtd")
+        .replace('language = "xsd"', 'language = "dtd"')
+        .replace(sha256(XSD_BYTES).hexdigest(), sha256(grammar).hexdigest())
+    )
+    assert cli([*compile_argv(workspace, "--profile", PROFILE_ID), "--json"]) == 0
+    assert "check-invoice" in {node["id"] for node in read_stdout_json(capsys)["nodes"]}
+
+
 def test_compile_profile(cli, workspace, capsys):
     assert cli([*compile_argv(workspace, "--profile", PROFILE_ID), "--json"]) == 0
     payload = read_stdout_json(capsys)

@@ -65,7 +65,14 @@ SEVEN_ACTIONS = (
     "cancelNestedActions",
 )
 
-ADAPTER_FAMILIES = ("predefined", "XSD", "RELAX NG", "Schematron", "nested NVDL")
+ADAPTER_FAMILIES = ("predefined", "XSD", "RELAX NG", "Schematron", "DTD", "nested NVDL")
+
+
+def test_dtd_media_and_candidate_boundary():
+    guide = GUIDE.read_text(encoding="utf-8")
+    assert "application/xml-dtd" in guide
+    assert "candidate-scoped" in guide
+
 
 INSTANCE_ELEMENTS = (
     "{http://purl.oclc.org/dsdl/nvdl/ns/instance/1.0}placeholder",

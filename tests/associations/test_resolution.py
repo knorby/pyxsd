@@ -223,12 +223,13 @@ def test_normalize_media_type_strips_parameters_and_case(value, expected) -> Non
     ("value", "language", "supported"),
     [
         ("application/relax-ng-compact-syntax", "rnc", True),
+        ("Application/XML-DTD; charset=utf-8", "dtd", True),
         ("application/x-rnc", "rnc", True),
         ("Application/X-RNC; charset=utf-8", "rnc", True),
         ("application/xml", None, True),
         ("text/xml; charset=utf-8", None, True),
         (None, None, True),
-        ("application/xml-dtd", None, False),
+        ("application/x-unknown", None, False),
         ("", None, False),
     ],
 )
@@ -633,10 +634,10 @@ def test_xsi_hint_conflicting_with_rng_root_is_ambiguous() -> None:
     assert caught.value.code == "association-language-ambiguous"
 
 
-def test_dtd_media_type_is_unsupported_and_never_read() -> None:
+def test_unknown_media_type_is_unsupported_and_never_read() -> None:
     policy = CountingPolicy({MAIN: XSD_DOC})
     resolver = AssociationResolver(resource_policy=policy)  # type: ignore[arg-type]
-    report = report_of(xml_model(MAIN, type="application/xml-dtd"))
+    report = report_of(xml_model(MAIN, type="application/x-unknown"))
     with pytest.raises(AssociationResolutionError) as caught:
         resolver.resolve_enabled(report, allow_document_catalogs=False)
     assert caught.value.code == "association-language-unsupported"
@@ -654,7 +655,7 @@ def test_unknown_schematypens_is_unsupported_and_never_read() -> None:
 
 
 def test_record_media_unsupported_overrides_bare_xml_root(tmp_path: Path) -> None:
-    catalog = load_catalog(tmp_path, media="application/xml-dtd")
+    catalog = load_catalog(tmp_path, media="application/x-unknown")
     store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
     record = catalog.resolve("catalog:demo/resource/root@1")
     store.put(record, ResourceData(REMOTE_ROOT, XSD_DOC), provenance=record.provenance)

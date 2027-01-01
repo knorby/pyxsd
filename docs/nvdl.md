@@ -4,7 +4,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Compile strict ISO/IEC 19757-4 NVDL scripts once, dispatch each document into section candidates, and validate every candidate with XSD, RELAX NG, Schematron, predefined, or nested NVDL schemas while keeping the original document authoritative.
+   :description: Compile strict ISO/IEC 19757-4 NVDL scripts once, dispatch each document into section candidates, and validate candidates with XSD, DTD, RELAX NG, Schematron, predefined, or nested NVDL schemas while keeping the original document authoritative.
 ```
 
 ## What coordinated NVDL validation enables
@@ -207,7 +207,7 @@ section/action provenance is retained.
 
 ## Adapter families
 
-Five adapter families are built in. Trusted Python integrations can register
+Six adapter families are built in. Trusted Python integrations can register
 additional adapters with a `CandidateAdapterRegistry`; NVDL scripts and
 catalog manifests cannot name Python classes.
 
@@ -217,6 +217,7 @@ catalog manifests cannot name Python classes.
 | XSD | Native XSD validation and captured view | No authored-schema rewrite. An explicitly declared `virtualElement` root uses ordinary element semantics; otherwise each attribute is resolved against global attribute declarations (unknown names, lexical failures, and `fixed` mismatches are ordinary invalidity, and `default` never fabricates an absent attribute). This fallback makes no occurrence-annotation promise. |
 | RELAX NG (XML and compact) | Native RELAX NG validation and captured view | The start pattern is wrapped natively after includes resolve, so the same attribute patterns check the `virtualElement`; authored bytes are never textually rewritten. |
 | Schematron | Candidate XDM validated directly; native Schematron report retained | No rewrite; rules may explicitly target `virtualElement`. |
+| DTD | Lexical names, logical defaults and candidate-scoped IDs; the original XDM stays unchanged | Unsupported; an attribute section has no declared owner element. |
 | Nested NVDL | Recursive dispatch and validation with a child program; child results are retained as native evidence, never merged into a parent view | A wrapper permits the virtual owner, applies the child start mode to its attributes, and rejects otherwise-unmatched attributes; an explicit authored `attach` still attaches. |
 
 Unknown schema languages and unsupported required options raise
@@ -228,6 +229,10 @@ remediation; they are never candidate invalidity.
 - Inline foreign-element schemas are detected by root namespace: XSD,
   RELAX NG XML, Schematron, NVDL structure, and the predefined schemas.
 - Inline text schemas require a `schemaType` media type.
+- Use `schemaType="application/xml-dtd"` for an inline text or referenced
+  DTD. Parameter entities follow the schema resource policy. The adapter
+  checks the element candidate only. For a document's own `DOCTYPE`, use
+  {doc}`dtd`.
 - Referenced XML schemas use `application/xml` or `text/xml` (with or
   without an explicit `schemaType`) and are detected by root namespace.
   Referenced non-XML schemas require a `schemaType`.

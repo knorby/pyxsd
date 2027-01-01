@@ -13,6 +13,11 @@ XPath queries, preview schema-aware XSLT, run trusted Python transforms,
 convert document data, compare schemas, export records, and read retained
 outputs.
 
+Use `pyxsd_pipeline_compile` for catalog profiles that reference a
+`language = "dtd"` schema. DTD validation of XML nodes is candidate-scoped.
+For the original declaration set or a document's own `DOCTYPE`, use the
+Python {doc}`dtd` API. Existing MCP input guards still apply.
+
 MCP also exposes coordinated processing through dedicated pipeline tools:
 inspect a workspace document, list catalog records and provider probes,
 enumerate typed routes, compile a plan, and run one selected route or an

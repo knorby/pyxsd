@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from referencing import Registry
 
     from pyxsd.document import Document
+    from pyxsd.dtd.schema import DTDSchema as DTDSchema
     from pyxsd.locations import DataLocation, PathStep
     from pyxsd.pipeline import native as _engine_types
     from pyxsd.relaxng import RelaxNGSchema
@@ -47,6 +48,7 @@ else:
 
         def __getattr__(self, name: str) -> object:
             modules = {
+                "DTDSchema": "pyxsd.dtd.schema",
                 "JsonLimits": "pyxsd.schemaless",
                 "RelaxNGSchema": "pyxsd.relaxng",
                 "Schema": "pyxsd.schema",
@@ -60,12 +62,14 @@ else:
 # Dataclasses on Python 3.15 probe leading qualified names for ClassVar and
 # InitVar. Keep those lookups deferred until annotation introspection.
 _XsdSchema: TypeAlias = "_engine_types.Schema"
+_DtdSchema: TypeAlias = "_engine_types.DTDSchema"
 _RelaxNgSchema: TypeAlias = "_engine_types.RelaxNGSchema"
 _SchematronSchema: TypeAlias = "_engine_types.SchematronSchema"
 _OptionalJsonLimits: TypeAlias = "_engine_types.JsonLimits | None"
 _OptionalTypePolicy: TypeAlias = "_engine_types.TypePolicy | None"
 
 __all__ = [
+    "DTDValidator",
     "JsonSchemaValidator",
     "JsonTextImporter",
     "RelaxNgBinding",
@@ -349,6 +353,82 @@ def _validate_xsd_attribute_section(
         occurrence=input.occurrence,
         validation=document.validation,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DTDValidator:
+    """Assess an XDM candidate or an atomic string containing lexical XML.
+
+    A string needs a DOCTYPE or an explicit lexical ``root``. Its native
+    document survives a failed namespace projection. Node inputs have
+    candidate-local IDs and produce no binding or augmented tree.
+    """
+
+    schema: _DtdSchema
+    root: str | None = None
+    allow_external_subset_override: bool = False
+    adapter_id: ClassVar[str] = "pyxsd:validate/dtd"
+    config_digest: ClassVar[None] = None
+
+    def __post_init__(self) -> None:
+        from pyxsd.dtd.schema import DTDSchema
+
+        if not isinstance(self.schema, DTDSchema):
+            raise TypeError("schema must be a compiled DTDSchema")
+        if self.root is not None and not isinstance(self.root, str):
+            raise TypeError("root must be a string or None")
+        if type(self.allow_external_subset_override) is not bool:
+            raise TypeError("allow_external_subset_override must be a bool")
+
+    def validate(
+        self, input: _pipeline.AdapterInput, context: _pipeline.AdapterContext
+    ) -> _pipeline.ValidationOutcome:
+        """Keep the native DTD findings and any lexical document evidence."""
+        from io import StringIO
+
+        from pyxsd.dtd.candidate import validate_candidate
+        from pyxsd.pipeline.adapters import ValidationOutcome, ValidationReport
+        from pyxsd.pipeline.documents import ValidatedXdmView
+        from pyxsd.xdm import XdmAtomic
+
+        _check_call(input, context)
+        items = input.document.xdm
+        document = None
+        view = None
+        if len(items) == 1 and isinstance(items[0], XdmAtomic) and isinstance(items[0].value, str):
+            document = self.schema.parse(
+                StringIO(items[0].string_value),
+                root=self.root,
+                allow_external_subset_override=self.allow_external_subset_override,
+            )
+            report = document.report
+            report.metadata.update(
+                dtd_exclusions=document.exclusions,
+                dtd_id_scope="document",
+                dtd_attribute_origins=tuple(a.origin for a in document.attribute_values),
+            )
+            try:
+                xdm = document.to_xdm()
+            except CapabilityUnavailable as exc:
+                if exc.code != "dtd-namespace-projection-unavailable":
+                    raise
+            else:
+                view = ValidatedXdmView(
+                    context.action_id, xdm, input.document.provenance, checked_document=document
+                )
+        else:
+            report = validate_candidate(
+                self.schema, _input_tree(input, self.adapter_id), expected_root=self.root
+            )
+            report.metadata["dtd_mode"] = "application-selected"
+        return ValidationOutcome(
+            _validity(not report.has_errors),
+            ValidationReport(_grammar_issue(issue, {}, issue.code) for issue in report),
+            native_report=report,
+            native_document=document,
+            validated_view=view,
+            occurrence=input.occurrence,
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,6 +34,7 @@ from pyxsd.nvdl.schemas import (
 from pyxsd.nvdl.sections import SectionBuilder
 from pyxsd.nvdl.simplify import simplify_script
 from pyxsd.pipeline import DocumentProvenance, FormatRef, PipelineDocument, SourceRef, Validity
+from pyxsd.pipeline.errors import CapabilityUnavailable
 from pyxsd.relaxng import RelaxNGDocument, RelaxNGSchema
 from pyxsd.relaxng.names import AnyName
 from pyxsd.relaxng.patterns import Element as RelaxNGElementPattern
@@ -111,6 +112,13 @@ def load_uri(
     return effective.load(
         SchemaReference(uri=uri, schema_type=media), attribute_mode=attribute_mode
     )
+
+
+def test_dtd_attribute_mode_is_an_operational_capability_error():
+    with pytest.raises(CapabilityUnavailable) as failure:
+        load_text("<!ELEMENT virtualElement ANY>", "application/xml-dtd", attribute_mode=True)
+    assert failure.value.code == "dtd-attribute-candidate-unsupported"
+    assert failure.value.remediation is not None
 
 
 def context_for(entry: CompiledCandidateSchema, document: PipelineDocument) -> CandidateContext:

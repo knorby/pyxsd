@@ -189,8 +189,8 @@ PSVI behavior, security, W3C certification, or correctness on untested inputs.
 
 ## Limitations of pyxsd
 
-- **No WSDL or DTD model generator.** pyxsd compiles XSD and RELAX NG, not the wider set of
-  xsdata generator inputs.
+- **No WSDL or DTD model generator.** pyxsd binds XSD and RELAX NG.
+  {doc}`dtd` provides declaration inspection and XML validation.
 - **Schema-bound rather than general object codecs.** JSON import/export
   reconstructs a schema-defined document, not an arbitrary application class.
   See {doc}`data-conversion` for formats and fidelity controls.

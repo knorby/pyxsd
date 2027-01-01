@@ -110,6 +110,14 @@ None of these parser roles is a sandbox. Path confinement, authentication, and
 timeouts belong to the application policy or the surrounding process boundary;
 see {doc}`xml-security`.
 
+## Standalone DTD assessment
+
+{doc}`dtd` collects lexical declarations from Expat and compiles element
+content models into deterministic automata. Each parse composes its own
+effective declarations, defaults, and ID index. Namespace projection runs
+after lexical assessment, so a projection failure leaves the verdict intact.
+XDM candidate checks reuse the content and attribute rules with local IDs.
+
 ## The ElementRepresentative system
 
 While the schema is being processed, every `xs:*` tag (`element`,

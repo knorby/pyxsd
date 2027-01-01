@@ -97,6 +97,12 @@ def test_guide_names_supported_languages_and_media_types():
         assert phrase in guide, phrase
 
 
+def test_dtd_requires_explicit_media_type():
+    guide = GUIDE.read_text(encoding="utf-8")
+    assert 'type="application/xml-dtd"' in guide
+    assert "candidate-scoped" in guide
+
+
 def test_guide_states_no_execution_no_dtd_validation_no_route_selection():
     guide = _normalized(_read("docs/associations.md"))
     assert "never executes" in guide

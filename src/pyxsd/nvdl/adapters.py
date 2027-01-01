@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CandidateAdapterRegistry",
     "CandidateSchemaAdapter",
+    "DTDCandidateAdapter",
     "NestedNvdlCandidateAdapter",
     "PredefinedSchemaAdapter",
     "RelaxNgCandidateAdapter",
@@ -750,6 +751,71 @@ class XsdCandidateAdapter:
         return _with_translated_provenance(candidate, outcome, original, self.adapter_id)
 
 
+# -- DTD --------------------------------------------------------------------------------------
+
+
+class DTDCandidateAdapter:
+    """Compile a DTD and assess element candidates with their lexical names."""
+
+    adapter_id = "pyxsd.nvdl.dtd"
+    languages = frozenset({"dtd"})
+
+    def _reject_attributes(self) -> None:
+        summary = "DTD validation cannot rewrite an NVDL attribute-section candidate"
+        raise CapabilityUnavailable(
+            "dtd-attribute-candidate-unsupported",
+            summary,
+            adapter_id=self.adapter_id,
+            remediation=Remediation(
+                summary,
+                adapter_id=self.adapter_id,
+                alternatives=("pyxsd.nvdl.xsd", "pyxsd.nvdl.relaxng"),
+            ),
+        )
+
+    def compile(self, schema: SchemaInput, context: SchemaContext) -> CompiledCandidateSchema:
+        """Compile the policy-admitted DTD and its external parameter entities."""
+        from pyxsd.dtd.schema import DTDSchema
+
+        _require_language(schema, self.languages, self.adapter_id)
+        if context.attribute_mode:
+            self._reject_attributes()
+        return _compile_native(
+            schema,
+            context,
+            self.adapter_id,
+            lambda: DTDSchema.compile(
+                schema.open_stream(),
+                resource_policy=context.resource_policy,
+                uri_resolver=context.uri_resolver,
+            ),
+        )
+
+    def rewrite_attributes(self, schema: SchemaInput) -> SchemaInput:
+        """Keep the input unchanged; compilation rejects attribute sections."""
+        _require_language(schema, self.languages, self.adapter_id)
+        return schema
+
+    def validate(self, candidate: NvdlCandidate, context: CandidateContext) -> ValidationOutcome:
+        """Report candidate-local validity with no bound or rewritten view."""
+        from pyxsd.dtd.candidate import validate_candidate
+        from pyxsd.dtd.schema import DTDSchema
+        from pyxsd.pipeline.native import _grammar_issue
+
+        if context.attribute_mode:
+            self._reject_attributes()
+        native = context.compiled.native
+        if not isinstance(native, DTDSchema):
+            raise _view_error(self.adapter_id, "DTD validation requires a compiled DTDSchema")
+        _candidate_call(candidate, context, self.adapter_id)
+        report = validate_candidate(native, candidate.document)
+        return ValidationOutcome(
+            Validity.INVALID if report.has_errors else Validity.VALID,
+            ValidationReport(_grammar_issue(issue, {}, issue.code) for issue in report),
+            native_report=report,
+        )
+
+
 # -- RELAX NG ---------------------------------------------------------------------------------
 
 
@@ -1083,7 +1149,7 @@ class NestedNvdlCandidateAdapter:
 
 
 def default_candidate_adapter_registry() -> CandidateAdapterRegistry:
-    """Return a registry holding the five built-in candidate adapters.
+    """Return a registry holding the built-in candidate adapters.
 
     Registration reuses :class:`CandidateAdapterRegistry` semantics:
     each adapter is validated on entry and duplicate identifiers or
@@ -1093,6 +1159,7 @@ def default_candidate_adapter_registry() -> CandidateAdapterRegistry:
         [
             PredefinedSchemaAdapter(),
             XsdCandidateAdapter(),
+            DTDCandidateAdapter(),
             RelaxNgCandidateAdapter(),
             SchematronCandidateAdapter(),
             NestedNvdlCandidateAdapter(),

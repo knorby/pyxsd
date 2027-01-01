@@ -2,7 +2,7 @@
 
 ```{eval-rst}
 .. meta::
-   :description: Look up pyxsd XSD, RELAX NG, and Schematron schema APIs, document APIs, packaged format adapters, native YAML, processing pipelines, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
+   :description: Look up pyxsd XSD, DTD, RELAX NG, and Schematron schema APIs, document APIs, packaged format adapters, native YAML, processing pipelines, JSON data conversion and JSON Schema, XML queries, validation errors, batches, and introspection.
 ```
 
 Use {doc}`quickstart` for a complete first example. This page documents public
@@ -90,6 +90,13 @@ See {doc}`relax-ng` for compilation, validation and recovery, typed access,
 alternatives and lists, annotations, all five data formats, JSON Schema,
 stubs and introspection, integrations, comparison, CLI/MCP, resources, and
 deliberate exclusions.
+
+## XML 1.0 DTDs
+
+Use `pyxsd.dtd` to compile an external subset with `DTDSchema.compile()`,
+parse XML with that grammar, or use `validate()` to follow the document's
+own `DOCTYPE`. See {doc}`dtd` for examples and the
+{doc}`package reference <autoapi/pyxsd/dtd/index>` for declaration records.
 
 ## Schematron
 

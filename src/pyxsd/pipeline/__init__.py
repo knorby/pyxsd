@@ -17,6 +17,7 @@ __all__ = [
     "CallableTransform",
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
+    "DTDValidator",
     "Destination",
     "DestinationError",
     "DetectionEvidence",
@@ -146,6 +147,7 @@ if TYPE_CHECKING:
         Inspection,
     )
     from pyxsd.pipeline.native import (
+        DTDValidator,
         JsonSchemaValidator,
         JsonTextImporter,
         RelaxNgBinding,
@@ -289,6 +291,7 @@ def __getattr__(name: str) -> Any:
 
         return getattr(adapters, name)
     if name in (
+        "DTDValidator",
         "JsonSchemaValidator",
         "JsonTextImporter",
         "RelaxNgBinding",

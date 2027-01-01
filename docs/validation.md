@@ -5,6 +5,10 @@
    :description: Interpret pyxsd XML and XSD validation reports, troubleshoot namespace and binding results, and locate issue codes and source occurrences.
 ```
 
+For XML 1.0 validation against an external grammar or a document's
+`DOCTYPE`, see {doc}`dtd`. Its reports identify the grammar selection,
+ID scope, and profile exclusions.
+
 For standalone ISO/IEC 19757-3:2025 Schematron rule validation, see
 {doc}`schematron`. Its dedicated entry points are `pyxsd.schematron`,
 `pyxsd schematron`, and the MCP tools `pyxsd_schematron_validate` and

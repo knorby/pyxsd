@@ -42,7 +42,7 @@ __all__ = [
 
 #: Schema languages an ``xml-model`` association can declare.  The values
 #: are stable identifiers shared with the resolved-program contract.
-SchemaLanguage = Literal["xsd", "rng", "rnc", "schematron", "nvdl"]
+SchemaLanguage = Literal["xsd", "rng", "rnc", "dtd", "schematron", "nvdl"]
 
 #: The root-attribute origin of an :class:`XsdAssociation` hint.
 XsdHintSource = Literal["schemaLocation", "noNamespaceSchemaLocation"]

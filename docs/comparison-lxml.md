@@ -29,7 +29,7 @@ not depend on lxml or use its validator internally.
 | Validation findings | Report attached to the document, stable codes, phase tags, optional occurrence locations | Validation booleans or exceptions; structured error logs with source/error details |
 | Python data output | Dict/JSON export; optional XSD-derived Pydantic and Arrow/Parquet projections | Application-defined extraction from `etree` or `objectify` |
 | Large instance documents | Full bound instance tree | `iterparse`, pull/feed parsers, and target callbacks |
-| Other document tools | XSD, RELAX NG 1.0, and standalone ISO Schematron validation; XSLT 1.0/2.0/3.0 and Python callable transforms | HTML APIs, DTD/Relax NG/ISO Schematron validation, XSLT 1.0, canonical XML |
+| Other document tools | XSD, DTD, RELAX NG 1.0, and standalone ISO Schematron validation; XSLT 1.0/2.0/3.0 and Python callable transforms | HTML APIs, DTD/Relax NG/ISO Schematron validation, XSLT 1.0, canonical XML |
 | Installation | Pure-Python base; optional extras may contain compiled packages | Compiled extension and native libraries; binary wheels available |
 
 These are interface and scope differences, not throughput or memory
@@ -140,7 +140,8 @@ inheritance, and compile-time extensions should define the object model.
   ISO Schematron validation, plus XPath 1.0 and XSLT 1.0 with Python
   extensions. pyxsd validates XSD, native RELAX NG 1.0 ({doc}`relax-ng`), and
   standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings
-  ({doc}`schematron`); it has no DTD validation. Its transforms are Python
+  ({doc}`schematron`). It also supports XML 1.0 DTD inspection and validation
+  ({doc}`dtd`). Its transforms are Python
   callables ({doc}`transforms/index`) and XSLT 1.0, 2.0, and 3.0 stylesheets
   ({doc}`API reference <autoapi/pyxsd/xslt/index>`). See lxml's
   [validation][validation] and [query/stylesheet][xpath] documentation for
@@ -183,7 +184,7 @@ comparison-libxml2
 - {doc}`why-pyxsd`: reasons to choose the schema-driven workflow.
 - {doc}`comparison-xmlschema`: another Python XSD processor and its converters.
 - {doc}`quickstart`: runnable pyxsd validation, query, and edit examples.
-- {doc}`supported`: XSD, RELAX NG, and Schematron coverage and known gaps.
+- {doc}`supported`: XSD, DTD, RELAX NG, and Schematron coverage and known gaps.
 
 [element-classes]: https://lxml.de/element_classes.html
 [objectify]: https://lxml.de/objectify.html#how-data-types-are-matched

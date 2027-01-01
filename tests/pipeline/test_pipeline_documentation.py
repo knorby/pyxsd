@@ -21,6 +21,14 @@ from pyxsd.pipeline_cli import main as pipeline_cli_main
 
 REPO = Path(__file__).resolve().parents[2]
 
+
+def test_dtd_validator_input_contract():
+    guide = (REPO / "docs/pipelines.md").read_text(encoding="utf-8")
+    assert "DTDValidator" in guide
+    assert "XDM string" in guide
+    assert "candidate-scoped" in guide
+
+
 EXPECTED_PIPELINE_ALL = (
     "ActionAdapterRegistry",
     "ActionResult",
@@ -36,6 +44,7 @@ EXPECTED_PIPELINE_ALL = (
     "CallableTransform",
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
+    "DTDValidator",
     "Destination",
     "DestinationError",
     "DetectionEvidence",

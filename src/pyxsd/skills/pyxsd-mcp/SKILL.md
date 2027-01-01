@@ -241,6 +241,11 @@ For stylesheets, call `pyxsd_preview_transform` with `"kind": "xslt"` in
 `transform`. It runs in a clean worker with `execution_backend=disabled`.
 Use `pyxsd-xslt` for declared resources, validation, and result artifacts.
 
+For DTD checks, use `pyxsd_pipeline_compile` with a catalog profile that
+references a `language = "dtd"` schema. Treat node results as
+candidate-scoped. Use `pyxsd.dtd` in Python for document-declared
+validation; keep the MCP input guards in force.
+
 For standalone Schematron, use `pyxsd_schematron_validate` or
 `pyxsd_schematron_validate_documents`, separate from `SchemaRef` and
 `pyxsd_validate_document`. See the [MCP guide](https://pyxsd.knorby.com/mcp.html)
