@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape
 
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 from pyxsd.xinclude._inspect import _XML, _attr
-from pyxsd.xinclude._model import _Budget
+from pyxsd.xinclude._model import XIncludeAbort, _Budget
 
 _LOCAL = "{http://www.w3.org/2001/XInclude/local-attributes}"
 _TEXT_ESCAPE = {"\r": "&#13;"}
@@ -81,6 +81,15 @@ def _start_tag(node: XdmNode) -> Iterator[str]:
             label = f"xmlns:{prefix}" if prefix else "xmlns"
             yield from _attribute_markup(label, uri)
     for attribute in node.attributes:
+        if getattr(attribute.annotations, "dtd_attribute_type", None) in {
+            "ENTITY",
+            "ENTITIES",
+            "NOTATION",
+        }:
+            raise XIncludeAbort(
+                "unrepresentable-declarations",
+                "Composed XML cannot preserve a required DTD entity or notation declaration",
+            )
         yield from _attribute_markup(_qname(attribute), attribute.string_value)
     yield ">"
 

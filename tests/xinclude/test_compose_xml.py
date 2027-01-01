@@ -157,3 +157,19 @@ def test_pointer_limit_aborts_before_fallback():
         )
     assert caught.value.code == "xpointer-limit"
     assert caught.value.budget == "max_bytes"
+
+
+def test_known_notation_reference_cannot_silently_lose_declarations():
+    chapter = (
+        b"<!DOCTYPE chapter [<!NOTATION image SYSTEM 'image-format'>"
+        b"<!ATTLIST figure format NOTATION (image) #REQUIRED>]>"
+        b"<chapter><figure format='image'/><plain/></chapter>"
+    )
+    with pytest.raises(XIncludeAbort) as caught:
+        _compose(
+            '<xi:include href="chapter"><xi:fallback><safe/></xi:fallback></xi:include>',
+            {"chapter": chapter},
+        )
+    assert caught.value.code == "unrepresentable-declarations"
+    result = _compose('<xi:include href="chapter" xpointer="element(/1/2)"/>', {"chapter": chapter})
+    assert result.document.root_element.children[0].name == "plain"

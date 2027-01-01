@@ -74,7 +74,9 @@ operation with `XIncludeAbort`; they cannot activate a fallback.
 input (64 MiB), output (128 MiB), constructed nodes (1,000,000), charged work
 (10,000,000), and nested pointer limits. XML policy is at least protected:
 external declarations are not acquired. The serialized result preserves XML
-content and context, not original formatting or a DOCTYPE. Use the XDM view
+content and context, not original formatting or a DOCTYPE. An evidenced
+entity or notation attribute that requires a DTD aborts serialization.
+Use the XDM view
 for navigation and the byte view for validation or export.
 
 ## Find the source of a validation issue

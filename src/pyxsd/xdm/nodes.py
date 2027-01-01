@@ -81,6 +81,7 @@ class XdmAnnotation:
     nil_lexical: str | None = None
     nil_declared: bool = False
     id_kind: str | None = None
+    dtd_attribute_type: str | None = None
 
     @property
     def actual_type(self) -> str | None:
@@ -629,10 +630,7 @@ class _Builder:
         self._paths: list[PathStep] = []
         self._counts: list[dict[str, int]] = [{}]
         self._in_doctype = False
-        #: DTD ATTLIST declarations: (element local name, attribute local name)
-        #: mapped to the declared attribute type.  Only the ID/IDREF family is
-        #: consumed here; every other declared type leaves the untyped
-        #: annotation unchanged.
+        #: Attribute type evidence keyed by lexical DTD declaration names.
         self._attlist_types: dict[tuple[str, str], str] = {}
 
     def attlist_declaration(
@@ -645,7 +643,9 @@ class _Builder:
     ) -> None:
         del default, required
         kind = type_name.strip().upper()
-        if kind not in {"ID", "IDREF", "IDREFS"}:
+        if kind.startswith("NOTATION("):
+            kind = "NOTATION"
+        if kind not in {"ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NOTATION"}:
             return
         self._attlist_types[(element_name, attribute_name)] = kind
 
@@ -712,22 +712,22 @@ class _Builder:
         if self._document._root_element is None:
             self._document._root_element = element
 
+        element_name = f"{expanded.prefix}:{expanded.local}" if expanded.prefix else expanded.local
         for name, value in decoded_attributes:
-            id_kind = None
+            attribute_name = f"{name.prefix}:{name.local}" if name.prefix else name.local
+            declared = self._attlist_types.get((element_name, attribute_name))
             if name.clark == f"{{{XML_NS}}}id":
-                id_kind = "ID"
+                id_kind: str | None = "ID"
             else:
-                element_name = (
-                    f"{expanded.prefix}:{expanded.local}" if expanded.prefix else expanded.local
-                )
-                attribute_name = f"{name.prefix}:{name.local}" if name.prefix else name.local
-                id_kind = self._attlist_types.get((element_name, attribute_name))
+                id_kind = declared if declared in {"ID", "IDREF", "IDREFS"} else None
             attribute = self._new_node(
                 NodeKind.ATTRIBUTE,
                 parent=element,
                 name=name.clark,
                 value=value,
-                annotations=XdmAnnotation(_UNTYPED_ATOMIC, None, id_kind=id_kind),
+                annotations=XdmAnnotation(
+                    _UNTYPED_ATOMIC, None, id_kind=id_kind, dtd_attribute_type=declared
+                ),
                 base_uri=base_uri,
                 in_scope_namespaces=in_scope_namespaces,
                 path=path,
