@@ -8,8 +8,8 @@
 [![Docs](https://img.shields.io/badge/docs-pyxsd.knorby.com-blue)](https://pyxsd.knorby.com/)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-**XML schema processing in Python: XSD and RELAX NG bindings, Schematron
-validation, and schema-aware XSLT.**
+**XML schema processing in Python: XSD and RELAX NG bindings, DTD and
+Schematron validation, and schema-aware XSLT.**
 
 pyxsd compiles and inspects XSD and RELAX NG schemas, validates XML, and binds
 documents to Python objects without generated source files. XSD compilation
@@ -119,6 +119,9 @@ makes validation errors fail the command; a bare run does not write XML.
   publish operations and additive validation rules for XML, JSON, YAML, and
   TOML. Call them from Python, the CLI, or MCP; keep grammar and rule verdicts
   separate.
+- [Inspect and validate XML 1.0 DTDs](https://pyxsd.knorby.com/dtd.html):
+  reuse an external grammar or follow the document's `DOCTYPE`. Inspect
+  effective declarations and distinguish defaulted attributes from authored ones.
 - [Validate Schematron rules](https://pyxsd.knorby.com/schematron.html): compile
   standalone ISO/IEC 19757-3:2025 schemas with `pyxsd.schematron` or
   `pyxsd schematron`, or validate captured inputs with
@@ -136,7 +139,7 @@ makes validation errors fail the command; a bare run does not write XML.
   package parts. Catalog adapters recover HTML5, convert Pandoc JSON and
   schema-validated XML abstract syntax trees, and publish XHTML to PDF.
 - [Validate compound documents with NVDL](https://pyxsd.knorby.com/nvdl.html):
-  dispatch sections by namespace to XSD, RELAX NG, Schematron, predefined,
+  dispatch sections by namespace to XSD, DTD, RELAX NG, Schematron, predefined,
   or nested NVDL validation. Opt in to candidate-local bindings and
   transforms when you need them.
 - [Resolve catalog records](https://pyxsd.knorby.com/catalog.html): declare
@@ -179,12 +182,12 @@ covers MusicXML, BPMN, CityGML, OpenDRIVE, and XRechnung rendering.
 
 ## Scope and limits
 
-pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, native RELAX NG 1.0,
+pyxsd supports XSD 1.1 with an optional XSD 1.0 mode, XML 1.0 DTDs, native RELAX NG 1.0,
 standalone ISO/IEC 19757-3:2025 Schematron for the XSLT query bindings, and
 Python-native XSLT 1.0/2.0/3.0 with schema-aware XSLT 2.0 and 3.0 profiles.
 [Processing pipelines](https://pyxsd.knorby.com/pipelines.html) combine validators
 and transforms in one Python plan, with typed routes to explicit targets
-across XSD, RELAX NG, Schematron, NVDL, and JSON Schema documents.
+across XSD, DTD, RELAX NG, Schematron, NVDL, and JSON Schema documents.
 See the [XSLT capability matrix](https://pyxsd.knorby.com/xslt.html) for
 measured profiles and the [Schematron guide](https://pyxsd.knorby.com/schematron.html)
 for supported query bindings.

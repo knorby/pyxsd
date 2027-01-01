@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 ContentKind = Literal["empty", "any", "mixed", "name", "sequence", "choice"]
-Occurrence = Literal["one", "optional", "zero-or-more", "one-or-more"]
+ContentOccurrence = Literal["one", "optional", "zero-or-more", "one-or-more"]
 DefaultKind = Literal["required", "implied", "default", "fixed"]
 EntityKind = Literal["general", "parameter"]
 EntityForm = Literal["internal", "external-parsed", "unparsed"]
@@ -62,7 +62,7 @@ class ContentModel:
     """
 
     kind: ContentKind
-    occurrence: Occurrence = "one"
+    occurrence: ContentOccurrence = "one"
     name: str | None = None
     children: tuple[ContentModel, ...] = ()
 

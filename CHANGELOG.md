@@ -11,6 +11,14 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ## [Unreleased]
 
+### Added
+
+- Inspect and validate XML 1.0 DTDs with `pyxsd.dtd`. Reuse an external
+  grammar or follow the document's `DOCTYPE`, trace effective declarations
+  and attribute defaults, and check XDM candidates in NVDL and pipelines.
+  Catalog profiles expose DTD checks through the CLI and MCP. `xml-model`
+  recognizes `application/xml-dtd`.
+
 ## [1.6.0] - 2026-12-30
 
 ### Added

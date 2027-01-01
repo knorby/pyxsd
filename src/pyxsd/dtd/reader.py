@@ -29,6 +29,7 @@ from .model import (
     AttributeDeclaration,
     ContentKind,
     ContentModel,
+    ContentOccurrence,
     DeclarationSet,
     DefaultKind,
     DTDDeclaration,
@@ -40,7 +41,6 @@ from .model import (
     EntityForm,
     EntityKind,
     NotationDeclaration,
-    Occurrence,
 )
 from .names import _Names
 from .resources import DTDInput, DTDResolver, _DTDResources, canonical_uri
@@ -55,7 +55,7 @@ _KINDS: dict[int, ContentKind] = {
     model.XML_CTYPE_SEQ: "sequence",
     model.XML_CTYPE_CHOICE: "choice",
 }
-_OCCURRENCES: dict[int, Occurrence] = {
+_OCCURRENCES: dict[int, ContentOccurrence] = {
     model.XML_CQUANT_NONE: "one",
     model.XML_CQUANT_OPT: "optional",
     model.XML_CQUANT_REP: "zero-or-more",

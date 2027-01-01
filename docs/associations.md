@@ -109,12 +109,17 @@ pseudo-attributes permitted by the W3C grammar are retained in the
 read-only `extensions` mapping.
 
 Supported schema languages are XSD, RELAX NG (including compact syntax),
-Schematron, and NVDL. A known `schematypens` namespace declares the
+DTD, Schematron, and NVDL. A known `schematypens` namespace declares the
 language directly. Bare generic XML (`application/xml` or `text/xml`, after
 media-type normalization) with no `schematypens` is supported in the narrow
 discovery sense: its language is undetermined pending content evidence, not
-ruled out. Explicit DTD or unknown media types and unknown `schematypens`
+ruled out. Unknown media types and unknown `schematypens`
 namespaces are visible with `supported` false.
+
+Use `<?xml-model href="note.dtd" type="application/xml-dtd"?>` to select
+a DTD explicitly. There is no DTD schema namespace or filename inference.
+An authorized pipeline can run a candidate-scoped check on the XDM input.
+Use {doc}`dtd` to follow an authored `DOCTYPE` instead.
 
 Group selection is exact: a requested group of `None` (or an empty string)
 selects only missing or empty-group associations, while a nonempty group
@@ -268,8 +273,7 @@ schemas, execute stylesheets, or write output.
 
 ## Boundaries and later route consumption
 
-There is no DTD validation in this layer: the compiler does not validate
-documents against a DTD, and discovery imposes no DTD validation. There is
+Discovery and association compilation perform no DTD validation. There is
 also no route selection: compilation does not select a route, choose a
 primary stylesheet, or decide processing order beyond recording candidates
 in report order — that is, no route selection happens here.

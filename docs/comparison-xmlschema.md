@@ -148,8 +148,8 @@ for examples, interoperability differences, and validation limits.
 - **DTD-dependent checks have limited evidence.** `ENTITY`/`ENTITIES` checks
   depend on available unparsed-entity declarations; external subsets are not
   fetched. See [DTD evidence and input limitations](validation.md#dtd-dependent-entity-and-entities-values).
-  Parser profiles are separate and do not provide DTD validation; see
-  {doc}`xml-security`.
+  Use {doc}`dtd` for a separate DTD assessment and {doc}`xml-security`
+  to choose a parser profile.
 - **One parse at a time per `Schema`.** The compiled schema holds per-parse
   indexes on a shared host, so concurrent parses against the same `Schema`
   are not supported.

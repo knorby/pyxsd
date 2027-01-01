@@ -4,14 +4,15 @@
 
 ```{eval-rst}
 .. meta::
-   :description: XML schema processing in Python: XSD and RELAX NG bindings, Schematron validation, schema-aware XSLT, packaged formats, HTML recovery, native YAML, and catalog-backed conversion routes.
+   :description: XML schema processing in Python: XSD and RELAX NG bindings, DTD and Schematron validation, schema-aware XSLT, packaged formats, HTML recovery, native YAML, and catalog-backed conversion routes.
 ```
 
 pyxsd compiles and inspects XSD and RELAX NG schemas, validates XML, and binds
 documents to Python objects. XSD compilation derives runtime classes from the
 schema's type hierarchy, without generated Python source. XSD types and
 `xsl:import-schema` connect XPath and schema-aware XSLT to the same model used
-for validation and binding. Schematron supplies rule-based validation and SVRL;
+for validation and binding. Inspect original DTDs and validate XML against
+their declarations. Schematron supplies rule-based validation and SVRL;
 XSLT 1.0/2.0/3.0 and Python callables transform the resulting documents.
 
 Use {doc}`pipelines` to combine validators and transforms across XML and
@@ -47,6 +48,7 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
   {doc}`data-conversion`.
 - Use native RELAX NG schemas, alternatives, and grammar introspection:
   {doc}`relax-ng`.
+- Inspect a DTD, reuse it offline, or validate against a `DOCTYPE`: {doc}`dtd`.
 - Validate standalone ISO Schematron schemas and inspect native outcomes:
   {doc}`schematron`.
 - Validate one document with several schema languages, inspect and select
@@ -104,6 +106,7 @@ validation
 schemaless-data
 formats
 relax-ng
+dtd
 schematron
 pipelines
 nvdl

@@ -87,6 +87,14 @@ options are applied to it, so validate or harden it before handing it over.
 
 ## DTDs, entities, and Expat
 
+Explicit {doc}`dtd` validation has its own resource boundary. Direct
+Python calls can open local external subsets and parameter entities,
+including files named by the input. Restrict schema reads before accepting
+untrusted documents. External parsed general entities require an explicit
+resource policy granting instance reads. `DTDLimits` bounds DTD work;
+it does not grant access. The ordinary parser profiles below retain their
+existing behavior.
+
 The default backend processes the internal DTD subset as far as Expat exposes
 it: internal entity declarations are expanded, and `ATTLIST` defaults can apply.
 It installs no external-resource resolver, so an external subset, external

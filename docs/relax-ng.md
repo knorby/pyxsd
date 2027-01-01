@@ -998,8 +998,9 @@ on the combined verdict.
   actual-type and nil shortcuts are rejected as conversion markers.
 
 Core RELAX NG has neither XSD defaulting nor its identity-constraint semantics.
-Workflows that need direct DTD processing, DTD Compatibility, or XSD
-schema-aware typing should use an appropriate external processor; pyxsd does
+Use {doc}`dtd` for standalone XML 1.0 DTD processing. Workflows that need
+RELAX NG DTD Compatibility or XSD schema-aware typing on RELAX NG trees
+should use an appropriate external processor; pyxsd does
 not plan compatibility layers for these exclusions. NVDL compound documents
 are handled by {doc}`nvdl` instead.
 

@@ -9,11 +9,11 @@ capability reference. A standalone native ISO/IEC 19757-3:2025 Schematron proces
 {doc}`schematron` is its capability reference. Python-native XSLT 1.0/2.0/3.0 processing is available
 through `pyxsd.xslt`, including schema-aware XSLT 2.0 and 3.0 profiles;
 {doc}`xslt` is its capability reference and measured matrix. This page
-summarizes XSD coverage, the RELAX NG and Schematron profiles, and the XSLT
+summarizes XSD coverage, the DTD, RELAX NG and Schematron profiles, and the XSLT
 evidence boundary.
 
 Python {doc}`processing pipelines <pipelines>` combine XSD, RELAX NG,
-Schematron, NVDL, and JSON Schema checks with named bindings and gated
+DTD, Schematron, NVDL, and JSON Schema checks with named bindings and gated
 transforms. Use {doc}`catalog` to discover typed routes and {doc}`formats`
 for package import, HTML recovery, Pandoc conversion, and XHTML publication.
 
@@ -46,6 +46,13 @@ XSLT/XPath typing, RELAX NG-to-XSD translation, fabricated XSD global
 declarations, and XSD `xsi:type`, `xsi:nil`, substitution-group,
 identity-constraint, or default semantics.
 
+## XML 1.0 DTDs
+
+`pyxsd.dtd` checks XML against a selected grammar or the document's
+`DOCTYPE`. It exposes lexical declarations, attribute origins, and
+candidate-scoped XDM checks. See {doc}`dtd` for the XML 1.0 profile,
+exclusions, and W3C conformance tests.
+
 ## Schematron
 
 `pyxsd.schematron` is a native processor for standalone ISO/IEC
@@ -68,7 +75,7 @@ standalone/embedded and certification boundaries.
 
 `pyxsd.nvdl` compiles strict ISO/IEC 19757-4:2006 (with Corrigendum 1)
 scripts once and dispatches each document's sections to XSD, RELAX NG,
-Schematron, predefined, or nested NVDL candidate adapters, keeping the
+DTD, Schematron, predefined, or nested NVDL candidate adapters, keeping the
 original document authoritative. {doc}`nvdl` documents the action and
 adapter matrix, media types, options, resource policies and limits,
 concurrency, and the offline Jing corpus evidence. The core RELAX NG

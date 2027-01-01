@@ -68,7 +68,7 @@ copybutton_exclude = ".linenos"
 # llms.txt links to the raw MyST sources copied into _sources/; llms-full.txt
 # concatenates those sources. Autodoc output is not expanded in the full file.
 llms_txt_summary = (
-    "XML schema processing in Python: XSD and RELAX NG bindings, Schematron "
+    "XML schema processing in Python: XSD and RELAX NG bindings, DTD and Schematron "
     "validation, and schema-aware XSLT. Compile and inspect schemas, work with "
     "runtime classes, convert XML/JSON/TOML data and native YAML, import "
     "DOCX/EPUB/MXL packages and recovered HTML, run sandboxed Pandoc "
@@ -140,6 +140,7 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.nodes",
         "pyxsd.css",
         "pyxsd.xlink",
+        "pyxsd.dtd",
         "pyxsd.nvdl",
         "pyxsd.extension_views",
         "pyxsd.extension_policy",
@@ -293,6 +294,7 @@ class ReferencePythonDomain(PythonDomain):
             "pyxsd.XmlParserPolicy",
             "pyxsd.associations.StylesheetAssociation.type",
             "pyxsd.associations.XmlModelAssociation.type",
+            "pyxsd.dtd.AttributeDeclaration.type",
         }:
             aliased = True
         super().note_object(name, objtype, node_id, aliased, location)

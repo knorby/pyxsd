@@ -32,8 +32,8 @@ has performed DTD validation; XML defines both
 Language rules. XSD supplies namespace-aware declarations, types, datatype
 facets, content models, and identity constraints. A document can be
 XSD-valid without having a DTD. If it has both a DTD and an XSD, satisfying one
-does not imply satisfying the other. pyxsd is an XSD processor, not a DTD
-validator.
+does not imply satisfying the other. Run {doc}`dtd` separately when you
+need both assessments.
 
 ## DTDs can affect the information XSD sees
 

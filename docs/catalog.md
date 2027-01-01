@@ -689,6 +689,15 @@ that includes the catalog and manifest revision, cache root, binding, resolver,
 engine settings, and selected extension identity; `fresh=True` bypasses it, and
 caller-supplied extension builders bypass the shared cache.
 
+For an XML 1.0 DTD, set `language = "dtd"` and include the external subset
+and its parameter entities in the verified resource closure. A declared
+OASIS resolver maps identifiers before authorization. `source.compile()`
+returns a `DTDSchema` for inspection and validation (see {doc}`dtd`).
+DTD records reject binding and extension selections and unsupported engine
+settings. Host dependency depth and byte ceilings tighten the finite
+defaults; the effective limits participate in cache identity. Set custom
+DTD budgets through the direct Python API.
+
 A host surface can pass an authorized `resource_policy` instead of selecting a
 cache root or narrowing the remote policy. That policy's verified store and
 underlying `RemoteResourcePolicy` own reads and authorization, declared
@@ -704,7 +713,7 @@ The same declarative source drives CLI validation and operation commands and
 MCP validation and operation execution, so binding, extension, cache, and
 offline policy stay consistent across surfaces. Native JSON Schema validation
 remains on the verified catalog resource policy instead of `SchemaSource`,
-because `SchemaSource.compile` compiles XSD and RELAX NG XML or compact
+because `SchemaSource.compile` compiles XSD, DTD, and RELAX NG XML or compact
 grammars. The separate `pyxsd-catalog` distribution supplies records through
 the `pyxsd-catalog` source entry point; external distributions use the
 `pyxsd.catalog` entry-point seam.
