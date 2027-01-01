@@ -91,6 +91,8 @@ Each composed copy has its own result address and outermost-first include
 chain, even when two copies came from identical source bytes. Copied
 attributes point to their authoring instruction; generated attributes identify
 their fixup. Element excerpts are original input bytes where available.
+Adjacent text forms one XDM node; its `text_segments` retain each source's
+character interval and include chain.
 The join is scoped to the current result of that binding. A foreign or stale
 issue does not identify an occurrence.
 

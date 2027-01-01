@@ -123,3 +123,37 @@ def test_splice_and_root_rules():
             ),
             version="1.0",
         )
+
+
+def test_equal_selectors_do_not_emit_a_conflict():
+    result = _compose('<a xml:id="a"/><xi:include xpointer="a" fragid="a"/>')
+    assert result.document.root_element.children[-1].name == "a"
+    assert result.trace[0].warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("markup", "code"),
+    [
+        ("<xi:fallback/>", "misplaced-fallback"),
+        ("<xi:include/>", "missing-href"),
+        ('<xi:include href="book.xml"/>', "inclusion-loop"),
+        ('<xi:include href="bad#"><xi:fallback><a/></xi:fallback></xi:include>', "href-fragment"),
+    ],
+)
+def test_fatal_xml_never_activates_fallback(markup, code):
+    resources = {"book.xml": b"<same/>"}
+    with pytest.raises(XIncludeError) as caught:
+        _compose(markup, resources)
+    assert caught.value.code == code
+
+
+def test_pointer_limit_aborts_before_fallback():
+    from pyxsd.xpointer import PointerLimits
+
+    with pytest.raises(XIncludeAbort) as caught:
+        _compose(
+            '<a/><xi:include xpointer="element(/1/1)"><xi:fallback><safe/></xi:fallback></xi:include>',
+            limits=XIncludeLimits(pointer=PointerLimits(max_bytes=4)),
+        )
+    assert caught.value.code == "xpointer-limit"
+    assert caught.value.budget == "max_bytes"

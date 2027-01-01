@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from pyxsd.document import Document
 from pyxsd.locations import IssueLocation
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
-from pyxsd.xinclude._provenance import OccurrenceOrigin, _address
+from pyxsd.xinclude._provenance import OccurrenceOrigin, TextSegment, _address
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpointer import PartObservation, PointerLimits
 
@@ -100,6 +100,7 @@ class _Contribution:
     chain: tuple[IssueLocation, ...]
     text_origin: tuple[str | None, int, int] | None = None
     generated: str | None = None
+    segments: tuple[tuple[int, _Contribution], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +126,16 @@ class Composition:
         source_location, source_child = _address(original)
         span = original.source_span() if contribution.generated is None else None
         excerpt = None if span is None else original._source_index.content[span.start : span.end]
+        segments = []
+        offset = 0
+        for length, item in contribution.segments:
+            location, child = _address(item.source)
+            segments.append(
+                TextSegment(
+                    (offset, offset + length), location, child, item.chain, item.text_origin
+                )
+            )
+            offset += length
         return OccurrenceOrigin(
             node,
             result_location,
@@ -135,7 +146,8 @@ class Composition:
             excerpt,
             contribution.chain,
             contribution.generated,
-            contribution.text_origin,
+            None if segments else contribution.text_origin,
+            tuple(segments),
         )
 
     def bind(

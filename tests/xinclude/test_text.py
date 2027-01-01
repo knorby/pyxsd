@@ -87,3 +87,27 @@ def test_same_document_text_uses_original_bytes():
         compose(XdmDocument.parse(xml), version="1.1").document.root_element.children[0].name
         == "safe"
     )
+
+
+def test_adjacent_text_is_one_xpath_node_with_ordered_origins():
+    xml = (
+        f'<book xmlns:xi="{XI}">before'
+        '<xi:include href="entry" parse="text" fragid="char=1,3"/>after</book>'
+    )
+    result = compose(Source(xml.encode(), URI), version="1.1", resources={ENTRY: b"abcd"})
+    (text,) = result.document.root_element.children
+    assert text.string_value == "beforebcafter"
+    origin = result.origin(text)
+    assert [item.result_range for item in origin.text_segments] == [(0, 6), (6, 8), (8, 13)]
+    assert [item.decoded_range for item in origin.text_segments] == [None, (ENTRY, 1, 3), None]
+    assert [len(item.chain) for item in origin.text_segments] == [0, 1, 0]
+
+
+def test_external_xpath_text_selection_uses_coalesced_acquired_text():
+    result = _include(
+        'href="entry" fragid="xpath(/chapter/text()[1])"',
+        f'<chapter xmlns:xi="{XI}">before<xi:include href="missing"><xi:fallback>inside</xi:fallback></xi:include>after</chapter>'.encode(),
+    )
+    (text,) = result.document.root_element.children
+    assert text.string_value == "beforeinsideafter"
+    assert [len(item.chain) for item in result.origin(text).text_segments] == [1, 2, 1]

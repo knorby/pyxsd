@@ -8,6 +8,17 @@ from pyxsd.xdm.nodes import NodeKind, XdmNode
 
 
 @dataclass(frozen=True, slots=True)
+class TextSegment:
+    """One half-open character interval and its source within a text node."""
+
+    result_range: tuple[int, int]
+    source_location: IssueLocation | None
+    source_child: int | None
+    chain: tuple[IssueLocation, ...]
+    decoded_range: tuple[str | None, int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
 class OccurrenceOrigin:
     """An occurrence and its original evidence, scoped to one composition."""
 
@@ -21,6 +32,7 @@ class OccurrenceOrigin:
     chain: tuple[IssueLocation, ...]
     generated: str | None
     decoded_range: tuple[str | None, int, int] | None
+    text_segments: tuple[TextSegment, ...] = ()
 
 
 def _address(node: XdmNode) -> tuple[IssueLocation | None, int | None]:

@@ -14,7 +14,7 @@ from pyxsd.xinclude._model import (
     XIncludeLimits,
     XmlSource,
 )
-from pyxsd.xinclude._provenance import OccurrenceOrigin
+from pyxsd.xinclude._provenance import OccurrenceOrigin, TextSegment
 from pyxsd.xinclude._resources import (
     AuthorizedResource,
     Reader,
@@ -36,6 +36,7 @@ __all__ = [
     "ResourceStream",
     "ResourceUnavailable",
     "Source",
+    "TextSegment",
     "Version",
     "XIncludeAbort",
     "XIncludeError",

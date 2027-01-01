@@ -107,13 +107,47 @@ class _Build:
             parent.node._append_child(node)
         return _Frame(node, path)
 
-    def finish(self) -> None:
+    def coalesce_text(self, budget: _Budget) -> None:
+        pending: list[XdmNode] = [self.document]
+        while pending:
+            parent = pending.pop()
+            children = parent._children
+            compact = []
+            index = 0
+            while index < len(children):
+                node = children[index]
+                index += 1
+                budget.charge(1)
+                compact.append(node)
+                if node.kind != NodeKind.TEXT:
+                    pending.append(node)
+                    continue
+                if index == len(children) or children[index].kind != NodeKind.TEXT:
+                    continue
+                origin = self.origins[node]
+                chunks = [node._value]
+                segments = list(origin.segments or ((len(node._value), origin),))
+                budget.charge(len(node._value) + len(segments))
+                while index < len(children) and children[index].kind == NodeKind.TEXT:
+                    sibling = children[index]
+                    index += 1
+                    item = self.origins.pop(sibling)
+                    chunks.append(sibling._value)
+                    additions = item.segments or ((len(sibling._value), item),)
+                    budget.charge(1 + len(sibling._value) + len(additions))
+                    segments.extend(additions)
+                node._value = "".join(chunks)
+                self.origins[node] = replace(origin, segments=tuple(segments))
+            parent._children = compact
+
+    def finish(self, budget: _Budget) -> None:
         elements = [node for node in self.document.children if node.kind == NodeKind.ELEMENT]
         if len(elements) != 1 or any(node.kind == NodeKind.TEXT for node in self.document.children):
             raise XIncludeError(
                 "invalid-result-root", "XInclude must produce exactly one document element"
             )
         self.document._root_element = elements[0]
+        self.coalesce_text(budget)
         self.document._finalize_document_order()
 
     def append_text(
@@ -472,7 +506,7 @@ class _Composer:
                     temporary.root,
                     chain,
                 )
-                temporary.finish()
+                temporary.finish(self.budget)
                 selected_document = temporary.document
                 origins = temporary.origins
             selection = self.select(selected_document, pointer)
@@ -527,7 +561,7 @@ class _Composer:
                     stack.pop()
                 else:
                     stack.append(iter(work))
-            build.finish()
+            build.finish(self.budget)
             serialized = _serialize(build.document, self.budget)
         except XIncludeError as exc:
             if self.pending:
