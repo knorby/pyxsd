@@ -346,7 +346,7 @@ class _SelectedInstance:
                 code="dtd-root-mismatch",
                 location=location,
             )
-        self.validate_content(tree, provenance, declarations, automata, report)
+        _validate_content(tree, provenance, declarations, automata, report, self.state.budget)
         attributes = _apply_attributes(tree, provenance, declarations, report, self.state.budget)
         _check_identity(attributes, declarations, report, self.state.budget)
         root = _LexicalDTDNode.from_etree(tree, source=location, base_uri=self.data.source_id)
@@ -359,43 +359,44 @@ class _SelectedInstance:
             self.grammar, root, source, report, declarations, self.doctype, provenance, attributes
         )
 
-    def validate_content(
-        self,
-        tree: ET.Element,
-        provenance: ParseProvenance,
-        declarations: DeclarationSet,
-        automata: Mapping[str, ContentAutomaton],
-        report: ValidationReport,
-    ) -> None:
-        for element in tree.iter():
-            if not isinstance(element.tag, str):
-                continue
-            name = element.tag
-            location = provenance.source_location(element)
-            declaration = declarations.elements.get(name)
-            if declaration is None:
-                report.add_error(
-                    f"Undeclared element {name!r}", code="dtd-undeclared-element", location=location
-                )
-                continue
-            automaton = automata.get(name)
-            if automaton is None:
-                continue  # The grammar diagnostic already describes the invalid model.
-            kind = declaration.content.kind
-            child_names = (child.tag for child in element if isinstance(child.tag, str))
-            text = (element.text, *(child.tail for child in element))
-            invalid_text = (
-                bool(len(element)) or any(text)
-                if kind == "empty"
-                else kind not in {"mixed", "any"}
-                and any(chunk and chunk.strip(" \t\r\n") for chunk in text)
+
+def _validate_content(
+    tree: ET.Element,
+    provenance: ParseProvenance,
+    declarations: DeclarationSet,
+    automata: Mapping[str, ContentAutomaton],
+    report: ValidationReport,
+    budget: _Budget,
+) -> None:
+    for element in tree.iter():
+        if not isinstance(element.tag, str):
+            continue
+        name = element.tag
+        location = provenance.source_location(element)
+        declaration = declarations.elements.get(name)
+        if declaration is None:
+            report.add_error(
+                f"Undeclared element {name!r}", code="dtd-undeclared-element", location=location
             )
-            if invalid_text or not automaton.accepts(child_names, budget=self.state.budget):
-                report.add_error(
-                    f"Content of {name!r} does not match its declaration",
-                    code="dtd-element-content",
-                    location=location,
-                )
+            continue
+        automaton = automata.get(name)
+        if automaton is None:
+            continue  # The grammar diagnostic already describes the invalid model.
+        kind = declaration.content.kind
+        child_names = (child.tag for child in element if isinstance(child.tag, str))
+        text = (element.text, *(child.tail for child in element))
+        invalid_text = (
+            bool(len(element)) or any(text)
+            if kind == "empty"
+            else kind not in {"mixed", "any"}
+            and any(chunk and chunk.strip(" \t\r\n") for chunk in text)
+        )
+        if invalid_text or not automaton.accepts(child_names, budget=budget):
+            report.add_error(
+                f"Content of {name!r} does not match its declaration",
+                code="dtd-element-content",
+                location=location,
+            )
 
 
 _NAME_TYPES = {"ID", "IDREF", "ENTITY"}
