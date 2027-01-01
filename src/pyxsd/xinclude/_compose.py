@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TypeAlias
 
 from pyxsd.locations import IssueLocation, PathStep
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xinclude._fixup import _context_attributes, _copied_attributes, _serialize
 from pyxsd.xinclude._inspect import (
     _FALLBACK,
     _INCLUDE,
@@ -141,6 +143,113 @@ class _Build:
             source, chain, (selection.uri, selection.start, selection.end)
         )
         parent.node._append_child(node)
+
+    def set_attribute(
+        self,
+        node: XdmNode,
+        name: str,
+        value: str | None,
+        prefix: str,
+        origin: _Contribution,
+        budget: _Budget,
+    ) -> None:
+        old = node.attribute(name)
+        if old is not None:
+            node._attributes.remove(old)
+            del self.origins[old]
+        if value is None:
+            return
+        uri = name[1:].partition("}")[0] if name.startswith("{") else None
+        if uri is None:
+            prefix = ""
+        elif node.in_scope_namespaces.get(prefix) != uri:
+            bindings = dict(node.in_scope_namespaces)
+            number = 1
+            while not prefix or prefix in bindings:
+                budget.charge(1)
+                prefix = f"ns{number}"
+                number += 1
+            bindings[prefix] = uri
+            node._in_scope_namespaces = MappingProxyType(bindings)
+            budget.consume("max_nodes", 1)
+            namespace = XdmNode(
+                NodeKind.NAMESPACE,
+                document=self.document,
+                node_id=self.next_id,
+                source_name=self.document.source_name,
+                source_index=self.document._source_index,
+                parent=node,
+                name=prefix,
+                prefix=prefix,
+                value=uri,
+            )
+            self.next_id += 1
+            self.origins[namespace] = origin
+            node._append_namespace_node(namespace)
+        budget.consume("max_nodes", 1)
+        budget.charge(len(value) + len(name))
+        attribute = XdmNode(
+            NodeKind.ATTRIBUTE,
+            document=self.document,
+            node_id=self.next_id,
+            source_name=self.document.source_name,
+            source_index=self.document._source_index,
+            parent=node,
+            name=name,
+            value=value,
+            prefix=prefix,
+            namespace_uri=uri,
+            base_uri=node.base_uri,
+            document_uri=self.document.document_uri,
+            path=node._path,
+            in_scope_namespaces=node.in_scope_namespaces,
+        )
+        self.next_id += 1
+        self.origins[attribute] = origin
+        node._append_attribute(attribute)
+
+    def fixup(
+        self,
+        nodes: list[XdmNode],
+        author: XdmNode,
+        chain: _Chain,
+        budget: _Budget,
+        *,
+        copy_attributes: bool,
+    ) -> None:
+        for result in nodes:
+            if result.kind != NodeKind.ELEMENT:
+                continue
+            contribution = self.origins[result]
+            for name, value, reason in _context_attributes(result, contribution.source, budget):
+                self.set_attribute(
+                    result,
+                    name,
+                    value,
+                    "xml",
+                    replace(contribution, generated=reason),
+                    budget,
+                )
+            if copy_attributes:
+                for name, source in _copied_attributes(author):
+                    self.set_attribute(
+                        result,
+                        name,
+                        source.string_value,
+                        source.prefix,
+                        _Contribution(source, chain),
+                        budget,
+                    )
+                directive = author.attribute("set-xml-id")
+                if directive is not None:
+                    self.set_attribute(
+                        result,
+                        _XML + "id",
+                        directive.string_value or None,
+                        "xml",
+                        _Contribution(directive, chain),
+                        budget,
+                    )
 
 
 _Work: TypeAlias = Iterator["_Work"]
@@ -369,6 +478,7 @@ class _Composer:
             selection = self.select(selected_document, pointer)
             self.trace[index] = replace(self.trace[index], parts=selection.parts)
             if selection.status == "selected":
+                start = len(parent.node._children)
                 for selected in selection.nodes:
                     if selected.kind in (NodeKind.ATTRIBUTE, NodeKind.NAMESPACE):
                         raise XIncludeError(
@@ -381,6 +491,13 @@ class _Composer:
                     yield self.walk(
                         selected_nodes, selected_snapshot, build, parent, chain, origins
                     )
+                build.fixup(
+                    parent.node._children[start:],
+                    node,
+                    chain,
+                    self.budget,
+                    copy_attributes=self.version == "1.1",
+                )
             else:
                 reason = "invalid-pointer" if selection.status == "invalid" else "pointer-no-target"
             self.active.remove(key)
@@ -388,7 +505,15 @@ class _Composer:
             if not fallbacks:
                 raise XIncludeError(reason, f"XInclude {reason} and no fallback was supplied")
             self.trace[index] = replace(self.trace[index], outcome="fallback", reason=reason)
+            start = len(parent.node._children)
             yield self.walk(fallbacks[0].children, snapshot, build, parent, chain)
+            build.fixup(
+                parent.node._children[start:],
+                node,
+                chain,
+                self.budget,
+                copy_attributes=False,
+            )
         self.sites.remove(source_key)
         self.pending.pop()
 
@@ -403,6 +528,7 @@ class _Composer:
                 else:
                     stack.append(iter(work))
             build.finish()
+            serialized = _serialize(build.document, self.budget)
         except XIncludeError as exc:
             if self.pending:
                 exc.site = exc.site or self.trace[self.pending[-1]].site.location
@@ -414,7 +540,7 @@ class _Composer:
                     )
             exc.trace = tuple(self.trace)
             raise
-        return Composition(build.document, tuple(self.trace), build.origins)
+        return Composition(build.document, tuple(self.trace), build.origins, serialized)
 
 
 def compose(

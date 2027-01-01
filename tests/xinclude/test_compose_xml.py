@@ -94,9 +94,9 @@ def test_composition_budgets_include_failed_and_repeated_work():
         assert caught.value.observed == 2
         assert [item.outcome for item in caught.value.trace] == ["aborted", "aborted"]
     one = '<xi:include href="ok"/>'
-    _compose(one, resources, limits=XIncludeLimits(max_nodes=7))
+    _compose(one, resources, limits=XIncludeLimits(max_nodes=8))
     with pytest.raises(XIncludeAbort) as caught:
-        _compose(one * 2, resources, limits=XIncludeLimits(max_nodes=7))
+        _compose(one * 2, resources, limits=XIncludeLimits(max_nodes=8))
     assert caught.value.budget == "max_nodes"
 
 

@@ -90,6 +90,7 @@ class _Contribution:
     source: XdmNode
     chain: tuple[IssueLocation, ...]
     text_origin: tuple[str | None, int, int] | None = None
+    generated: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +100,11 @@ class Composition:
     document: XdmDocument
     trace: tuple[IncludeAttempt, ...]
     _contributions: dict[XdmNode, _Contribution] = field(repr=False, compare=False)
+    _serialized: bytes = field(repr=False)
+
+    def to_bytes(self) -> bytes:
+        """Return the composed document's frozen UTF-8 XML serialization."""
+        return self._serialized
 
 
 class XIncludeError(ValueError):
