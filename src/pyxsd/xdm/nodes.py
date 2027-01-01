@@ -624,7 +624,7 @@ class _Builder:
     """One parse's element stack, namespace frames, and sibling counters."""
 
     def __init__(
-        self, document: XdmDocument, charge_structure: Callable[[int], None] | None
+        self, document: XdmDocument, charge_structure: Callable[[int], None] | None = None
     ) -> None:
         self._document = document
         self._charge_structure = charge_structure
