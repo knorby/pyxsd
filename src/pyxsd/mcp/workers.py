@@ -44,6 +44,7 @@ from .worker_protocol import (
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XIncludeOperation,
     XsltPreviewOperation,
     decode_frame,
     encode_frame,
@@ -305,6 +306,7 @@ class WorkerPool:
                     DocumentJsonSchemaOperation,
                     XsltPreviewOperation,
                     SchematronValidateOperation,
+                    XIncludeOperation,
                     PipelineOperation,
                 ),
             )

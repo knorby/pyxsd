@@ -122,6 +122,7 @@ from .worker_protocol import (
     StructuralDiffOperation,
     WorkerConfig,
     WorkerReply,
+    XIncludeOperation,
     XsltPreviewMessage,
     XsltPreviewOperation,
     XsltPreviewResult,
@@ -1684,6 +1685,10 @@ def _execute(
         from .services.comparison import execute_comparison
 
         return execute_comparison(operation, cache, processor_version)
+    if isinstance(operation, XIncludeOperation):
+        from .xinclude import execute_xinclude
+
+        return execute_xinclude(operation, cache, processor_version)
     if isinstance(operation, ModelOperation):
         from .services.models import execute_model
 

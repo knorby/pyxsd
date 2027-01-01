@@ -1,0 +1,79 @@
+import anyio
+from tests.mcp.test_server import connected, create_workspace, structured
+
+
+def test_xinclude_tools_use_clean_role_when_execution_disabled(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, services):
+            assert services.settings.execution_backend == "disabled"
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "book",
+                            "text": '<book xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="chapter"/></book>',
+                        },
+                        {"path": "chapter", "text": "<chapter/>"},
+                    ],
+                },
+            )
+            assert not saved.is_error
+            request = {"workspace_id": workspace, "document": {"path": "book"}, "version": "1.1"}
+            observed = await client.call_tool("pyxsd_xinclude_inspect", request)
+            assert not observed.is_error, observed
+            assert structured(observed)["data"]["sites"][0]["href"] == "chapter"
+            assert not structured(observed).get("artifacts")
+            composed = await client.call_tool("pyxsd_xinclude_compose", request)
+            assert not composed.is_error, composed
+            assert structured(composed)["artifacts"][0]["media_type"] == "application/xml"
+
+    anyio.run(scenario)
+
+
+def test_mcp_explains_second_copy_with_python_parity(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, _):
+            workspace = await create_workspace(client)
+            schema = """<element xmlns="http://relaxng.org/ns/structure/1.0" name="book"
+             datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+             <oneOrMore><element name="chapter"><optional><attribute name="base" ns="http://www.w3.org/XML/1998/namespace"/></optional>
+             <element name="count"><data type="integer"/></element></element></oneOrMore></element>"""
+            book = '<book xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="chapter"/><xi:include href="chapter"/></book>'
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "grammar", "text": schema},
+                        {"path": "book", "text": book},
+                        {"path": "chapter", "text": "<chapter><count>bad</count></chapter>"},
+                    ],
+                },
+            )
+            assert not saved.is_error
+            request = {
+                "workspace_id": workspace,
+                "document": {"path": "book"},
+                "version": "1.1",
+                "schema_ref": {"source": {"path": "grammar"}, "format": "relax-ng"},
+                "page": {"limit": 1},
+            }
+            first = await client.call_tool("pyxsd_xinclude_compose", request)
+            assert not first.is_error, first
+            envelope = structured(first)
+            assert not envelope["data"]["valid"]
+            first_issue = envelope["data"]["report"]["issues"][0]
+            request["page"]["cursor"] = envelope["page"]["next_cursor"]
+            second = await client.call_tool("pyxsd_xinclude_compose", request)
+            assert not second.is_error, second
+            issue = structured(second)["data"]["report"]["issues"][0]
+            assert issue["code"] == "invalid-scalar"
+            assert issue["origin"]["source_location"] == first_issue["origin"]["source_location"]
+            assert issue["origin"]["source_location"]["source"] == "chapter"
+            assert issue["origin"]["chain"][0]["path"][-1]["index"] == 2
+            assert len(envelope["artifacts"]) == 2
+
+    anyio.run(scenario)
