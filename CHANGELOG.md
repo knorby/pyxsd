@@ -13,6 +13,10 @@ complete breaking-changes table and step-by-step upgrade instructions — see th
 
 ### Added
 
+- Explicit XInclude 1.0 and 1.1 inspection and composition, bounded XPointer
+  selection, and validation origins for composed XSD and RELAX NG documents,
+  available through Python, the CLI, and MCP.
+
 - Inspect and validate XML 1.0 DTDs with `pyxsd.dtd`. Reuse an external
   grammar or follow the document's `DOCTYPE`, trace effective declarations
   and attribute defaults, and check XDM candidates in NVDL and pipelines.

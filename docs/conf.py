@@ -140,6 +140,8 @@ PUBLIC_API_MODULES = frozenset(
         "pyxsd.nodes",
         "pyxsd.css",
         "pyxsd.xlink",
+        "pyxsd.xinclude",
+        "pyxsd.xpointer",
         "pyxsd.dtd",
         "pyxsd.nvdl",
         "pyxsd.extension_views",

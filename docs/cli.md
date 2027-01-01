@@ -187,6 +187,18 @@ XSD-only. With `--schema-language relax-ng`, the default values (`--mode strict`
 `--namespaces strict`, and `--xsd-version 1.1`) are accepted and ignored; any
 other value, and any use of `-c`, is a usage error.
 
+## XInclude commands
+
+```bash
+pyxsd xinclude inspect book.xml --version 1.1
+pyxsd xinclude compose book.xml --version 1.1 --source-root . -o composed.xml
+```
+
+Inspection reports authored sites as JSON. Composition writes XML to stdout
+unless `-o` is supplied. Secondary local reads require `--source-root`;
+the primary input grants no secondary access. See {ref}`xinclude` for
+edition and fragment behavior.
+
 ## XSLT command
 
 The XSLT processor has its own command. Its syntax is:

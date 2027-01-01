@@ -38,6 +38,8 @@ the matching tag in the [repository](https://github.com/knorby/pyxsd/tags).
 - Understand namespaces and retained data: {doc}`binding` and {doc}`data-model`.
 - Inspect Simple XLink attributes, resolve unique local targets, and explain
   expansion cycles: {ref}`xlink`.
+- Compose XML and text with XInclude, select fragments with XPointer, and
+  trace composed validation findings: {ref}`xinclude`.
 - Select elements with CSS selectors and inspect CSS declarations and
   stylesheets: {ref}`css`.
 - Load XML without a schema or work with native JSON or TOML, plus native
@@ -114,6 +116,7 @@ associations
 catalog
 providers
 xslt
+xinclude
 transforms/index
 batch
 extensions

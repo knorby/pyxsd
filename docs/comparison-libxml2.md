@@ -136,6 +136,8 @@ wrappers, or XSD 1.1.
 
 ## See also
 
+- {ref}`xinclude`: explicit composition, fragment selection, and validation origins.
+
 - {doc}`xsts` — shared methodology, raw outcomes, and current generated results.
 - {doc}`xsd-validation` — validation phases, language versions, and PSVI limits.
 - {doc}`supported` — pyxsd's feature inventory and known gaps.
