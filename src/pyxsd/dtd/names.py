@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from ..xsd_data_types import Name
 from .errors import DTDIncompleteError
@@ -40,14 +40,13 @@ def _aliases(width: int) -> Iterator[str]:
 _TOKEN = re.compile(
     rb"""<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?([^\s?]+).*?\?>|"""
     rb"""<!ENTITY\s+(?:%\s+)?[^\s]+\s+("[^"]*"|'[^']*')|"""
-    rb"""<(?:(?:"[^"]*"|'[^']*'|[^"'<>[]))*|[&%][^;\s<]+;""",
+    rb"""<(?:(?:"[^"]*"|'[^']*'|[^"'<>[]))*|[&%][^;\s<&%]+;""",
     re.S,
 )
 _WORD = re.compile(rb"""("[^"]*"|'[^']*')|[^\s"'<>!?/()[\]|,=*+%;&]+""")
 _REFERENCE = re.compile(rb"&#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});")
-_ENTITY_NAME = re.compile(rb"</?([^\s/>]+)")
+_REPLACEMENT_TAG = re.compile(rb"<(?![!?])/?([^\s/>]+)")
 _ENTITY_REF = re.compile(rb"&([^;#\s<&]+);")
-_REPLACEMENT_NAME = re.compile(r"(</?|&)([^\s/>;]+)")
 _ENCODING = re.compile(rb"""^(?:\xef\xbb\xbf)?<\?xml\s[^?]*encoding\s*=\s*['"]([^'"]+)""")
 
 
@@ -73,10 +72,20 @@ class _Names:
             self._names[name] = alias.encode()
         return self._names[name]
 
-    def _word(self, match: re.Match[bytes]) -> bytes:
-        if match[1]:
-            return _ENTITY_REF.sub(lambda m: b"&" + self._name(m[1]) + b";", match[0])
-        return self._name(match[0])
+    @staticmethod
+    def _markup(token: bytes, rename: Callable[[bytes], bytes]) -> bytes:
+        # Only attribute values and ATTLIST defaults expand references.
+        # Public and system literals must reach the resolver byte-for-byte.
+        literal_ids = token.startswith((b"<!DOCTYPE", b"<!NOTATION", b"<!ENTITY"))
+
+        def word(match: re.Match[bytes]) -> bytes:
+            if not match[1]:
+                return rename(match[0])
+            if literal_ids:
+                return match[0]
+            return _ENTITY_REF.sub(lambda m: b"&" + rename(m[1]) + b";", match[0])
+
+        return _WORD.sub(word, token)
 
     def _replacement(self, match: re.Match[bytes]) -> bytes:
         # Character references in entity values become literal name
@@ -100,16 +109,19 @@ class _Names:
             alias = f"&#x{ord(first):0{digits}x};".encode() + alias[len(first.encode()) :]
         return match[0][: -len(match[1])] + alias
 
-    def _token(self, match: re.Match[bytes]) -> bytes:
+    def _token(self, match: re.Match[bytes], *, restore: bool = False) -> bytes:
         token = match[0]
+        rename = self._original_bytes if restore else self._name
         if match[1]:
-            return b"<?" + self._name(match[1]) + token[2 + len(match[1]) :]
+            return b"<?" + rename(match[1]) + token[2 + len(match[1]) :]
         if match[2]:
-            literal = _ENTITY_NAME.sub(self._replacement, match[2])
-            return _WORD.sub(self._word, token[: -len(match[2])] + literal)
+            header = self._markup(token[: -len(match[2])], rename)
+            return header + _TOKEN.sub(lambda m: self._token(m, restore=restore), match[2])
         if token.startswith((b"<!--", b"<![CDATA[")):
             return token
-        return _WORD.sub(self._word, token)
+        if not restore and b"&#" in token and (tag := _REPLACEMENT_TAG.match(token)):
+            return self._replacement(tag) + self._markup(token[tag.end() :], rename)
+        return self._markup(token, rename)
 
     def prepare(self, source: bytes) -> bytes:
         if source.isascii() and b"&#" not in source:
@@ -124,5 +136,8 @@ class _Names:
     def restore(self, name: str) -> str:
         return self.original.get(name, name)
 
+    def _original_bytes(self, raw: bytes) -> bytes:
+        return self.restore(raw.decode()).encode()
+
     def replacement_text(self, text: str) -> str:
-        return _REPLACEMENT_NAME.sub(lambda m: m[1] + self.restore(m[2]), text)
+        return _TOKEN.sub(lambda m: self._token(m, restore=True), text.encode()).decode()

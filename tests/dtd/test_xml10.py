@@ -66,6 +66,57 @@ def test_ascii_replacement_tag_needs_no_alias():
     assert doc.is_valid and doc.to_string() == "<r><r/>é</r>"
 
 
+def test_identifiers_are_literals_even_when_they_resemble_references():
+    doc = validate(
+        StringIO("""<!DOCTYPE r SYSTEM "assets/&é;.dtd" [
+        <!NOTATION fmt SYSTEM "assets/&é;&#65;.fmt">
+        <!ENTITY data SYSTEM "assets/&é;.txt" NDATA fmt>
+    ]><r/>"""),
+        resource_policy=IdentifierPolicy(),
+    )
+    assert doc.is_valid
+    assert doc.doctype.system_id == "assets/&é;.dtd"
+    assert doc.declarations.notations["fmt"].system_id == "assets/&é;&#65;.fmt"
+    assert doc.declarations.entities["general", "data"].system_id == "assets/&é;.txt"
+
+
+class IdentifierPolicy:
+    def read(self, source, *, purpose, base):
+        from pyxsd.resource_policy import ResourceData
+
+        assert source == "assets/&é;.dtd"
+        return ResourceData("grammar.dtd", b"<!ELEMENT r EMPTY>")
+
+
+def test_fifth_edition_names_in_generated_declarations_and_attributes():
+    doc = validate(
+        StringIO("""<!DOCTYPE r [
+        <!ELEMENT r ANY>
+        <!ENTITY % decl "<!ELEMENT \u02fe EMPTY><!ATTLIST \u02fe \u02fe CDATA #REQUIRED>">
+        %decl;
+        <!ENTITY e "<\u02fe \u02fe='\u02fe'/>">
+    ]><r>&e;</r>""")
+    )
+    assert doc.is_valid
+    assert doc.to_string() == '<r><\u02fe \u02fe="\u02fe"/></r>'
+    assert doc.declarations.entities["general", "e"].value == "<\u02fe \u02fe='\u02fe'/>"
+    assert doc.declarations.entities["parameter", "decl"].value == (
+        "<!ELEMENT \u02fe EMPTY><!ATTLIST \u02fe \u02fe CDATA #REQUIRED>"
+    )
+
+
+def test_replacement_references_keep_their_spelling_in_nested_declarations():
+    doc = validate(
+        StringIO("""<!DOCTYPE r [
+        <!ELEMENT r ANY><!ELEMENT 雪 ANY><!ATTLIST 雪 a CDATA #IMPLIED>
+        <!ENTITY é "foo"><!ENTITY % decl "<!ENTITY ref '&é;'>">%decl;
+    ]><r><雪 a="&#65;"/>&ref;</r>""")
+    )
+    assert doc.is_valid
+    assert doc.to_string() == '<r><雪 a="A"/>foo</r>'
+    assert doc.declarations.entities["parameter", "decl"].value == "<!ENTITY ref '&é;'>"
+
+
 def test_declared_version_and_encoding(tmp_path):
     assert validate(StringIO('<?xml version="1.7"?><!DOCTYPE r [<!ELEMENT r ANY>]><r/>')).is_valid
     with pytest.raises(DTDSyntaxError):
