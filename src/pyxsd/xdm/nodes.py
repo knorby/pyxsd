@@ -520,6 +520,7 @@ class XdmDocument(XdmNode):
         base_uri: str | None = None,
         source_name: str | None = None,
         _charge_input: Callable[[int], None] | None = None,
+        _charge_structure: Callable[[int], None] | None = None,
         _xml_policy: XmlParserPolicy | None = None,
         _xml_limits: XmlLimits | None = None,
     ) -> XdmDocument:
@@ -546,6 +547,7 @@ class XdmDocument(XdmNode):
                 data,
                 policy=_xml_policy,
                 limits=_xml_limits,
+                _charge_structure=_charge_structure,
             )
         if source_name is None:
             source_name = source_index.source
@@ -560,7 +562,7 @@ class XdmDocument(XdmNode):
             base_uri=base_uri,
             schema_pool=schema_pool,
         )
-        builder = _Builder(document)
+        builder = _Builder(document, _charge_structure)
         parser = expat.ParserCreate(namespace_separator=_NAMESPACE_SEPARATOR)
         parser.namespace_prefixes = True
         parser.StartDoctypeDeclHandler = builder.start_doctype
@@ -621,8 +623,11 @@ class XdmDocument(XdmNode):
 class _Builder:
     """One parse's element stack, namespace frames, and sibling counters."""
 
-    def __init__(self, document: XdmDocument) -> None:
+    def __init__(
+        self, document: XdmDocument, charge_structure: Callable[[int], None] | None
+    ) -> None:
         self._document = document
+        self._charge_structure = charge_structure
         self._next_id = 1
         self._elements: list[XdmNode] = []
         self._namespaces: list[dict[str, str]] = [{"xml": XML_NS}]
@@ -666,6 +671,14 @@ class _Builder:
         self._pending_declarations.append((prefix or "", uri))
 
     def start_element(self, raw_name: str, raw_attributes: dict[str, str]) -> None:
+        if self._charge_structure is not None:
+            self._charge_structure(
+                1
+                + len(self._paths)
+                + len(raw_attributes)
+                + len(self._namespaces[-1])
+                + len(self._pending_declarations)
+            )
         expanded = _decode_name(raw_name)
         parent = self._elements[-1] if self._elements else self._document
 

@@ -101,3 +101,14 @@ def test_invalid_public_configuration_fails_before_processing():
             processor(source, version="2.0")
     with pytest.raises(ValueError, match="unknown pointer profile"):
         compose(source, version="1.1", profile="other")
+
+
+def test_structural_budget_applies_during_capture_before_end_of_input():
+    from pyxsd.xinclude import Source, XIncludeAbort, XIncludeLimits, inspect
+
+    # No closing tags: indexing the entire input before charging tree work
+    # would report a syntax failure instead of the earlier host abort.
+    content = b"<r>" * 100
+    with pytest.raises(XIncludeAbort) as caught:
+        inspect(Source(content), version="1.1", limits=XIncludeLimits(max_work=800))
+    assert caught.value.budget == "max_work"

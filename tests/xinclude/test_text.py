@@ -50,9 +50,26 @@ def test_selector_precedence_and_illegal_combinations():
 def test_literal_text_decoding_is_strict():
     result = _include('href="entry" parse="text" encoding="latin-1"', b"\xe9<&")
     assert result.document.root_element.string_value == "\xe9<&"
-    for data in (b"\xff", b"\x01"):
-        result = _include('href="entry" parse="text"', data)
-        assert result.document.root_element.children[0].name == "safe"
+    for data, code in ((b"\xff", "invalid-text-encoding"), (b"\x01", "invalid-text-character")):
+        with pytest.raises(XIncludeError) as caught:
+            _include('href="entry" parse="text"', data)
+        assert caught.value.code == code
+    result = _include('href="entry" parse="text" encoding="unknown-charset"', b"ascii")
+    assert result.document.root_element.children[0].name == "safe"
+
+
+@pytest.mark.parametrize(
+    ("attributes", "code"),
+    [
+        ('href="%xx" parse="application/unknown"', "invalid-uri"),
+        ('href="" fragid="char=0,2" parse="text" accept="a&#10;b"', "invalid-negotiation"),
+        ('xpointer="section" accept-language="en&#9;US"', "invalid-negotiation"),
+    ],
+)
+def test_active_markup_remains_fatal_before_resource_fallback(attributes, code):
+    with pytest.raises(XIncludeError) as caught:
+        _include(attributes)
+    assert caught.value.code == code
 
 
 @pytest.mark.parametrize(
@@ -137,7 +154,7 @@ def test_external_xpath_text_selection_uses_coalesced_acquired_text():
 @pytest.mark.parametrize(
     ("edition", "media", "charset", "external", "encoding", "content", "expected"),
     [
-        ("1.0", "text/xml", None, None, "latin-1", b"caf\xe9", "safe"),
+        ("1.0", "text/xml", None, None, "latin-1", b"caf\xe9", None),
         ("1.0", "text/xml", "latin-1", None, "ascii", b"caf\xe9", "caf\u00e9"),
         ("1.0", "text/plain; charset=ascii", None, None, "latin-1", b"caf\xe9", "caf\u00e9"),
         (
@@ -178,7 +195,7 @@ def test_external_xpath_text_selection_uses_coalesced_acquired_text():
             "<?xml version='1.0'?><a>caf\u00e9</a>".encode("utf-16-be"),
             "<?xml version='1.0'?><a>caf\u00e9</a>",
         ),
-        ("1.1", None, None, None, "ascii", b"\xef\xbb\xbfcaf\xc3\xa9", "safe"),
+        ("1.1", None, None, None, "ascii", b"\xef\xbb\xbfcaf\xc3\xa9", None),
         (
             "1.1",
             None,
@@ -209,5 +226,10 @@ def test_text_resource_encoding_precedence(
         f'<book xmlns:xi="{XI}"><xi:include href="entry" parse="text" encoding="{encoding}">'
         "<xi:fallback>safe</xi:fallback></xi:include></book>"
     )
-    result = compose(Source(xml.encode(), URI), version=edition, reader=Reader())
-    assert result.document.root_element.string_value == expected
+    if expected is None:
+        with pytest.raises(XIncludeError) as caught:
+            compose(Source(xml.encode(), URI), version=edition, reader=Reader())
+        assert caught.value.code == "invalid-text-encoding"
+    else:
+        result = compose(Source(xml.encode(), URI), version=edition, reader=Reader())
+        assert result.document.root_element.string_value == expected

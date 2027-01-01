@@ -171,14 +171,24 @@ def _select(
     *,
     profile: PointerProfile,
     limits: PointerLimits,
-    ids: _IdIndex,
-    charge: Callable[[int], None],
+    ids: Iterable[IdEvidence] = (),
+    charge_shared: Callable[[int], None] | None = None,
 ) -> Selection:
+    work = 0
+
+    def charge(units: int) -> None:
+        nonlocal work
+        work += units
+        _limit("max_work", limits.max_work, work)
+        if charge_shared is not None:
+            charge_shared(units)
+
     _limit("max_bytes", limits.max_bytes, len(pointer))
     _limit("max_bytes", limits.max_bytes, len(pointer.encode("utf-8")))
     charge(len(pointer))
+    index = _IdIndex(document, ids, charge)
     if _NCNAME.fullmatch(pointer):
-        matching = ids.matching(pointer)
+        matching = index.matching(pointer)
         if matching:
             return Selection((matching[0].element,), "selected", ids=matching)
         return Selection((), "no-target")
@@ -191,7 +201,7 @@ def _select(
     evidence: list[IdEvidence] = []
     for position, (scheme, data) in enumerate(parts, 1):
         if scheme == "element":
-            node, examined = _element(document, data, ids, charge)
+            node, examined = _element(document, data, index, charge)
             evidence.extend(examined)
             if node is not None:
                 observations.append(PartObservation(position, scheme, "selected", "element"))
@@ -202,7 +212,7 @@ def _select(
         elif scheme == "xmlns":
             observation = PartObservation(position, scheme, "context", _bind(data, namespaces))
         elif profile == "xpath" and scheme in ("xpath1", "xpath", "xpointer"):
-            nodes = _select_xpath(document, data, namespaces, ids, charge)
+            nodes = _select_xpath(document, data, namespaces, index, charge)
             if nodes:
                 observations.append(PartObservation(position, scheme, "selected", "xpath-nodes"))
                 return Selection(nodes, "selected", position, tuple(observations), tuple(evidence))
@@ -235,18 +245,10 @@ def select(
         raise ValueError(f"unknown pointer profile: {profile!r}")
     if limits is None:
         limits = PointerLimits()
-    work = 0
-
-    def charge(units: int) -> None:
-        nonlocal work
-        work += units
-        _limit("max_work", limits.max_work, work)
-
     return _select(
         document,
         pointer,
         profile=profile,
         limits=limits,
-        ids=_IdIndex(document, ids, charge),
-        charge=charge,
+        ids=ids,
     )

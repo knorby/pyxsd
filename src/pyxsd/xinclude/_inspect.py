@@ -62,6 +62,7 @@ def _capture(
             source_name=source.uri or "<memory>",
             document_uri=source.uri,
             base_uri=source.base_uri or source.uri,
+            _charge_structure=budget.charge,
             _xml_policy=policy,
             _xml_limits=xml_limits,
         )

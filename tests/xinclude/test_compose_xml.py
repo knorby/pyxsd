@@ -60,6 +60,20 @@ def test_active_loop_identity():
     assert [node.name for node in result.document.root_element.children] == ["a", "b", "a", "b"]
 
 
+def test_pointer_work_limit_aborts_even_with_available_fallback():
+    from pyxsd.xinclude import XIncludeAbort, XIncludeLimits
+    from pyxsd.xpointer import PointerLimits
+
+    with pytest.raises(XIncludeAbort) as caught:
+        _compose(
+            '<xi:include href="chapter.xml" xpointer="element(/1)">'
+            "<xi:fallback><safe/></xi:fallback></xi:include>",
+            {"chapter.xml": b"<chapter/>"},
+            limits=XIncludeLimits(pointer=PointerLimits(max_work=1)),
+        )
+    assert (caught.value.code, caught.value.budget) == ("xpointer-limit", "max_work")
+
+
 def test_fallback_matrix():
     result = _compose(
         '<xi:include href="missing.xml"><xi:fallback><xi:include href="ok.xml"/></xi:fallback></xi:include>'

@@ -39,7 +39,6 @@ from pyxsd.xinclude._text import _decode_text, _parse_mode, _TextSelection
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpointer import PointerProfile, Selection, XPointerLimitError
 from pyxsd.xpointer._framework import _select
-from pyxsd.xpointer._ids import _IdIndex
 
 _Chain = tuple[IssueLocation, ...]
 
@@ -348,8 +347,7 @@ class _Composer:
                 pointer,
                 profile=self.profile,
                 limits=self.budget.limits.pointer,
-                ids=_IdIndex(document, (), self.budget.charge),
-                charge=self.budget.charge,
+                charge_shared=self.budget.charge,
             )
         except XPointerLimitError as exc:
             raise XIncludeAbort(
@@ -402,6 +400,18 @@ class _Composer:
         if fatal:
             raise XIncludeError(fatal, f"Invalid XInclude markup: {fatal}")
         reason = None
+        request = None
+        try:
+            request = _request(
+                href or "",
+                node.base_uri,
+                self.version,
+                accept=_attr(node, "accept"),
+                accept_language=_attr(node, "accept-language"),
+            )
+        except ResourceUnavailable:
+            if href:
+                reason = "resource-unavailable"
         mode = None
         try:
             mode = _parse_mode(self.version, site.parse)
@@ -429,14 +439,8 @@ class _Composer:
         self.sites.add(source_key)
         resource = None
         if href and reason is None:
+            assert request is not None
             try:
-                request = _request(
-                    href,
-                    node.base_uri,
-                    self.version,
-                    accept=_attr(node, "accept"),
-                    accept_language=_attr(node, "accept-language"),
-                )
                 self.trace[index] = replace(self.trace[index], resource_uri=request.uri)
                 resource = _acquire(
                     request,

@@ -160,10 +160,14 @@ def _decode_text(
         if codec == "utf-8":
             codec = "utf-8-sig"
         text = resource.content.decode(codec, errors="strict")
-    except (LookupError, UnicodeError) as exc:
+    except LookupError as exc:
         raise ResourceUnavailable("text-decoding") from exc
+    except UnicodeError as exc:
+        raise XIncludeError("invalid-text-encoding", "Invalid bytes for the text encoding") from exc
     budget.charge(len(text))
     if _INVALID_XML.search(text):
-        raise ResourceUnavailable("invalid-text-character")
+        raise XIncludeError(
+            "invalid-text-character", "Included text contains an illegal XML character"
+        )
     start, end, warnings = _range(text, fragid)
     return _TextSelection(text[start:end], resource.uri or None, start, end, warnings)
