@@ -1,7 +1,10 @@
+from contextlib import contextmanager
+from io import BytesIO
+
 import pytest
 
 from pyxsd.xdm.nodes import XdmDocument
-from pyxsd.xinclude import Source, XIncludeError, compose
+from pyxsd.xinclude import AuthorizedResource, ResourceStream, Source, XIncludeError, compose
 
 URI = "https://books.example/book"
 ENTRY = "https://books.example/entry"
@@ -111,3 +114,81 @@ def test_external_xpath_text_selection_uses_coalesced_acquired_text():
     (text,) = result.document.root_element.children
     assert text.string_value == "beforeinsideafter"
     assert [len(item.chain) for item in result.origin(text).text_segments] == [1, 2, 1]
+
+
+@pytest.mark.parametrize(
+    ("edition", "media", "charset", "external", "encoding", "content", "expected"),
+    [
+        ("1.0", "text/xml", None, None, "latin-1", b"caf\xe9", "safe"),
+        ("1.0", "text/xml", "latin-1", None, "ascii", b"caf\xe9", "caf\u00e9"),
+        (
+            "1.0",
+            "application/xml",
+            None,
+            None,
+            "utf-8",
+            b'<?xml version="1.0" encoding="latin-1"?><a>caf\xe9</a>',
+            '<?xml version="1.0" encoding="latin-1"?><a>caf\u00e9</a>',
+        ),
+        ("1.1", "text/plain; charset=iso-8859-1", None, None, "ascii", b"caf\xe9", "caf\u00e9"),
+        ("1.1", "text/plain; charset=ascii", None, "latin-1", "ascii", b"caf\xe9", "caf\u00e9"),
+        (
+            "1.1",
+            "text/plain; charset=ascii",
+            None,
+            None,
+            "ascii",
+            b"\xef\xbb\xbfcaf\xc3\xa9",
+            "caf\u00e9",
+        ),
+        (
+            "1.1",
+            "application/xml;charset=ascii",
+            None,
+            None,
+            "ascii",
+            "<a>caf\u00e9</a>".encode("utf-16"),
+            "<a>caf\u00e9</a>",
+        ),
+        (
+            "1.1",
+            "application/xml",
+            None,
+            None,
+            "ascii",
+            "<?xml version='1.0'?><a>caf\u00e9</a>".encode("utf-16-be"),
+            "<?xml version='1.0'?><a>caf\u00e9</a>",
+        ),
+        ("1.1", None, None, None, "ascii", b"\xef\xbb\xbfcaf\xc3\xa9", "safe"),
+        (
+            "1.1",
+            None,
+            None,
+            None,
+            "latin-1",
+            b'<?xml version="1.0" encoding="utf-8"?><a>caf\xc3\xa9</a>',
+            '<?xml version="1.0" encoding="utf-8"?><a>caf\u00e9</a>',
+        ),
+    ],
+)
+def test_text_resource_encoding_precedence(
+    edition, media, charset, external, encoding, content, expected
+):
+    class Reader:
+        def authorize(self, request):
+            return AuthorizedResource(request.uri, request.uri)
+
+        @contextmanager
+        def open(self, grant):
+            assert grant.uri == ENTRY
+            with BytesIO(content) as stream:
+                yield ResourceStream(
+                    stream, media_type=media, charset=charset, external_encoding=external
+                )
+
+    xml = (
+        f'<book xmlns:xi="{XI}"><xi:include href="entry" parse="text" encoding="{encoding}">'
+        "<xi:fallback>safe</xi:fallback></xi:include></book>"
+    )
+    result = compose(Source(xml.encode(), URI), version=edition, reader=Reader())
+    assert result.document.root_element.string_value == expected
