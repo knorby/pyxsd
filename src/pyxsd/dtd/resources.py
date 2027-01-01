@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import IO, Literal, Protocol
 
+from ..locations import IssueLocation
 from ..resource_policy import (
     MEMORY_SOURCE,
     ResourceData,
@@ -83,6 +84,20 @@ class _DTDResources:
             )
         )
         return data
+
+    def read_general(
+        self, system_id: str, public_id: str | None, base: str, location: IssueLocation
+    ) -> ResourceData:
+        """Read a parsed general entity only under explicit instance authority."""
+        if self.policy is None:
+            raise DTDIncompleteError(
+                "External parsed general entities require an explicit resource policy",
+                code="dtd-general-entity-policy-required",
+                location=location,
+            )
+        reference = DTDReference("general", system_id, public_id, base, location)
+        target = self.mapping(public_id, system_id, base) or system_id
+        return self.read(target, reference)
 
     def _read_local(
         self, source: DTDInput, base: str | None, purpose: ResourcePurpose

@@ -6,6 +6,7 @@ import os
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 from xml.etree import ElementTree as ET
@@ -40,7 +41,7 @@ from .model import (
     DTDDependency,
 )
 from .reader import DTDReader, _ReaderRun
-from .resources import DTDInput, DTDResolver
+from .resources import DTDInput, DTDResolver, canonical_uri
 
 if TYPE_CHECKING:
     from .schema import DTDSchema
@@ -175,8 +176,8 @@ class _SelectedInstance:
         parser.CommentHandler = self.tree.comment
         parser.ProcessingInstructionHandler = self.tree.pi
 
-    def xml_declaration(self, version: str, _encoding: str | None, _standalone: int) -> None:
-        if version != "1.0":
+    def xml_declaration(self, version: str | None, _encoding: str | None, _standalone: int) -> None:
+        if version not in (None, "1.0"):
             raise CapabilityUnavailable(
                 "dtd-xml-1-1-unsupported", f"DTD processing does not support XML {version}"
             )
@@ -224,7 +225,8 @@ class _SelectedInstance:
         if self.policy.forbid_external:
             raise ResourcePolicyError("XML external references are forbidden")
         if context is not None:
-            raise DTDIncompleteError("External parsed general entities are unavailable")
+            assert system is not None
+            return self.general_entity(self.parser, 1, context, base, system, public)
         # External PEs and the external subset both have null Expat contexts.
         # Only a PE callback points at the '%' introducing its reference.
         offset = self.parser.CurrentByteIndex
@@ -233,6 +235,43 @@ class _SelectedInstance:
         if self.expected_root is None:
             raise DTDInputError("A root is required without a DOCTYPE", code="dtd-root-required")
         return self.selected_subset(context)
+
+    def general_entity(
+        self,
+        parent: expat.XMLParserType,
+        depth: int,
+        context: str,
+        base: str | None,
+        system: str,
+        public: str | None,
+    ) -> int:
+        budget = self.state.budget
+        budget.observe("max_entity_depth", depth)
+        budget.consume("max_entity_expansions")
+        declaring_source = base or self.data.source_id
+        location = IssueLocation(declaring_source, ())
+        data = self.state.resources.read_general(system, public, declaring_source, location)
+        identity = canonical_uri(data.source_id)
+        active = self.state.active
+        if identity in active:
+            raise DTDIncompleteError(
+                f"External general entity cycle at {data.source_id}",
+                code="dtd-resource-cycle",
+                location=location,
+            )
+        child = parent.ExternalEntityParserCreate(context)
+        child.SetBase(data.source_id)
+        child.ExternalEntityRefHandler = partial(self.general_entity, child, depth + 1)
+        active.add(identity)
+        try:
+            return child.Parse(data.content, True)
+        except expat.ExpatError as exc:
+            raise DTDSyntaxError(
+                f"{data.source_id}:{exc.lineno}:{exc.offset + 1}: {exc}",
+                location=IssueLocation(data.source_id, ()),
+            ) from exc
+        finally:
+            active.remove(identity)
 
     def selected_subset(self, context: str | None) -> int:
         resources = self.state.resources
@@ -309,6 +348,7 @@ class _SelectedInstance:
             )
         self.validate_content(tree, provenance, declarations, automata, report)
         attributes = _apply_attributes(tree, provenance, declarations, report, self.state.budget)
+        _check_identity(attributes, declarations, report, self.state.budget)
         root = _LexicalDTDNode.from_etree(tree, source=location, base_uri=self.data.source_id)
         pending = [(tree, root)]
         while pending:
@@ -466,3 +506,63 @@ def _apply_attributes(
                 attributes.append(attribute)
                 element.set(name, default)
     return tuple(attributes)
+
+
+def _check_identity(
+    attributes: tuple[DTDAttributeValue, ...],
+    declarations: DeclarationSet,
+    report: ValidationReport,
+    budget: _Budget,
+) -> None:
+    identifiers: dict[str, IssueLocation] = {}
+    references: list[DTDAttributeValue] = []
+    for attribute in attributes:
+        budget.consume("max_validation_steps")
+        declaration = attribute.declaration
+        if declaration is None or declaration.type not in {
+            "ID",
+            "IDREF",
+            "IDREFS",
+            "ENTITY",
+            "ENTITIES",
+        }:
+            continue
+        value = attribute.value
+        if not _valid_attribute_value(declaration, value):
+            continue
+        if declaration.type == "ID":
+            previous = identifiers.setdefault(value, attribute.location)
+            if previous is not attribute.location:
+                report.add_error(
+                    f"Duplicate ID {value!r}",
+                    code="dtd-id-duplicate",
+                    location=attribute.location,
+                    constraint=ConstraintInfo("ID", "unique ID", value),
+                    related_locations=(previous, *_related_attribute(declaration)),
+                    details={"dtd_attribute_origin": attribute.origin},
+                )
+        else:
+            references.append(attribute)
+    for attribute in references:
+        declaration = attribute.declaration
+        assert declaration is not None
+        is_entity = declaration.type in {"ENTITY", "ENTITIES"}
+        for value in attribute.value.split(" "):
+            budget.consume("max_validation_steps")
+            if is_entity:
+                entity = declarations.entities.get(("general", value))
+                if entity is not None and entity.form == "unparsed":
+                    continue
+                code, expected = "dtd-unparsed-entity", "unparsed entity"
+            else:
+                if value in identifiers:
+                    continue
+                code, expected = "dtd-idref-unresolved", "existing ID"
+            report.add_error(
+                f"{value!r} does not name an {expected}",
+                code=code,
+                location=attribute.location,
+                constraint=ConstraintInfo(declaration.type, expected, value),
+                related_locations=_related_attribute(declaration),
+                details={"dtd_attribute_origin": attribute.origin},
+            )
