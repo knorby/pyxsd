@@ -1,0 +1,125 @@
+import pytest
+
+from pyxsd.xinclude import Source, XIncludeAbort, XIncludeError, XIncludeLimits
+
+XI = "http://www.w3.org/2001/XInclude"
+BASE = "https://books.example/"
+
+
+def _compose(body, resources=None, **options):
+    from pyxsd.xinclude import compose
+
+    return compose(
+        Source(f'<book xmlns:xi="{XI}">{body}</book>'.encode(), uri=BASE + "book.xml"),
+        version="1.1",
+        resources={BASE + key: value for key, value in (resources or {}).items()},
+        **options,
+    )
+
+
+def test_external_selection_sees_expanded_acquired_tree():
+    result = _compose(
+        '<xi:include href="chapter.xml" xpointer="element(/1/2)"/>',
+        {
+            "chapter.xml": f'<chapter xmlns:xi="{XI}"><a/><xi:include href="child.xml"/><b/></chapter>'.encode(),
+            "child.xml": b"<selected/>",
+        },
+    )
+    assert result.document.root_element.children[0].name == "selected"
+
+
+def test_unselected_external_fatal_error_still_stops():
+    with pytest.raises(XIncludeError) as caught:
+        _compose(
+            '<xi:include href="chapter.xml" xpointer="element(/1/1)"><xi:fallback><safe/></xi:fallback></xi:include>',
+            {
+                "chapter.xml": f'<chapter xmlns:xi="{XI}"><a/><xi:include href="broken.xml"/></chapter>'.encode(),
+                "broken.xml": b"<malformed>",
+            },
+        )
+    assert caught.value.code == "malformed-xml"
+
+
+def test_same_document_uses_original_instruction():
+    result = _compose(
+        '<xi:include href="chapter.xml"/><xi:include xpointer="element(/1/1)"/>',
+        {"chapter.xml": b"<chapter/>"},
+    )
+    a, b = result.document.root_element.children
+    assert a.name == b.name == "chapter"
+    assert a is not b
+
+
+def test_active_loop_identity():
+    with pytest.raises(XIncludeError) as caught:
+        _compose('<xi:include xpointer="element(/1)"/>')
+    assert caught.value.code == "inclusion-loop"
+    result = _compose(
+        '<a xml:id="a"/><b xml:id="b"/><xi:include xpointer="a"/><xi:include xpointer="b"/>'
+    )
+    assert [node.name for node in result.document.root_element.children] == ["a", "b", "a", "b"]
+
+
+def test_fallback_matrix():
+    result = _compose(
+        '<xi:include href="missing.xml"><xi:fallback><xi:include href="ok.xml"/></xi:fallback></xi:include>'
+        '<xi:include href="ok.xml"><xi:fallback><xi:include href="bad#"/></xi:fallback></xi:include>'
+        '<xi:include xpointer="missing"><xi:fallback/></xi:include>',
+        {"ok.xml": b"<ok/>"},
+    )
+    assert [node.name for node in result.document.root_element.children] == ["ok", "ok"]
+    assert [attempt.outcome for attempt in result.trace] == [
+        "fallback",
+        "included",
+        "included",
+        "fallback",
+    ]
+    assert result.trace[0].reason == "resource-unavailable"
+    with pytest.raises(XIncludeError, match="fallback"):
+        _compose('<xi:include href="missing.xml"/>')
+
+
+def test_composition_budgets_include_failed_and_repeated_work():
+    body = (
+        '<xi:include href="missing"><xi:fallback><xi:include href="ok"/></xi:fallback></xi:include>'
+    )
+    resources = {"ok": b"<ok/>"}
+    assert _compose(
+        body, resources, limits=XIncludeLimits(max_attempts=2, max_depth=2)
+    ).document.root_element
+    for name in ("max_attempts", "max_depth"):
+        with pytest.raises(XIncludeAbort) as caught:
+            _compose(body, resources, limits=XIncludeLimits(**{name: 1}))
+        assert caught.value.budget == name
+        assert caught.value.observed == 2
+        assert [item.outcome for item in caught.value.trace] == ["aborted", "aborted"]
+    one = '<xi:include href="ok"/>'
+    _compose(one, resources, limits=XIncludeLimits(max_nodes=7))
+    with pytest.raises(XIncludeAbort) as caught:
+        _compose(one * 2, resources, limits=XIncludeLimits(max_nodes=7))
+    assert caught.value.budget == "max_nodes"
+
+
+def test_splice_and_root_rules():
+    from pyxsd.xinclude import compose
+
+    result = _compose(
+        '<xi:include href="chapter.xml" xpointer="xpath(/chapter/node())"/>',
+        {"chapter.xml": b"<chapter>before<!--comment--><?p v?><em/>after</chapter>"},
+    )
+    assert [node.kind.value for node in result.document.root_element.children] == [
+        "text",
+        "comment",
+        "processing-instruction",
+        "element",
+        "text",
+    ]
+    with pytest.raises(XIncludeError, match="attribute"):
+        _compose('<a id="x"/><xi:include xpointer="xpath(/book/a/@id)element(/1/1)"/>')
+    with pytest.raises(XIncludeError, match="document element"):
+        compose(
+            Source(
+                f'<xi:include xmlns:xi="{XI}" href="missing"><xi:fallback/></xi:include>'.encode()
+            ),
+            version="1.0",
+        )

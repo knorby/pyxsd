@@ -1,7 +1,10 @@
 """Inspect and explicitly process XML Inclusions."""
 
+from pyxsd.xinclude._compose import compose
 from pyxsd.xinclude._inspect import inspect
 from pyxsd.xinclude._model import (
+    Composition,
+    IncludeAttempt,
     IncludeSite,
     Source,
     Version,
@@ -20,6 +23,8 @@ from pyxsd.xinclude._resources import (
 
 __all__ = [
     "AuthorizedResource",
+    "Composition",
+    "IncludeAttempt",
     "IncludeSite",
     "Reader",
     "ResourceRequest",
@@ -31,5 +36,6 @@ __all__ = [
     "XIncludeError",
     "XIncludeLimits",
     "XmlSource",
+    "compose",
     "inspect",
 ]

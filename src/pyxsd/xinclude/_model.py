@@ -6,8 +6,8 @@ from urllib.parse import urlsplit
 
 from pyxsd.document import Document
 from pyxsd.locations import IssueLocation
-from pyxsd.xdm.nodes import XdmDocument
-from pyxsd.xpointer import PointerLimits
+from pyxsd.xdm.nodes import XdmDocument, XdmNode
+from pyxsd.xpointer import PartObservation, PointerLimits
 
 Version = Literal["1.0", "1.1"]
 
@@ -71,12 +71,41 @@ class XIncludeLimits:
                 raise ValueError(f"{item.name} must be a positive integer")
 
 
+@dataclass(frozen=True, slots=True)
+class IncludeAttempt:
+    """One attempted inclusion, in visit order."""
+
+    site: IncludeSite
+    chain: tuple[IssueLocation, ...]
+    outcome: Literal["included", "fallback", "fatal", "aborted"]
+    reason: str | None = None
+    resource_uri: str | None = None
+    resource_identity: str | None = None
+    parts: tuple[PartObservation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Contribution:
+    source: XdmNode
+    chain: tuple[IssueLocation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Composition:
+    """A composed XDM snapshot and evidence of the inclusion attempts."""
+
+    document: XdmDocument
+    trace: tuple[IncludeAttempt, ...]
+    _contributions: dict[XdmNode, _Contribution] = field(repr=False, compare=False)
+
+
 class XIncludeError(ValueError):
     """A fatal XInclude error with a stable code and optional source site."""
 
     def __init__(self, code: str, message: str, site: IssueLocation | None = None) -> None:
         self.code = code
         self.site = site
+        self.trace: tuple[IncludeAttempt, ...] = ()
         super().__init__(message)
 
 

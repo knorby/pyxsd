@@ -39,6 +39,7 @@ def _capture(
     xml_policy: XmlParserPolicy | None,
     xml_limits: XmlLimits | None,
     budget: _Budget,
+    acquired: bool = False,
 ) -> _Snapshot:
     if isinstance(source, Document):
         source = source.to_xdm()
@@ -46,7 +47,8 @@ def _capture(
         return _Snapshot(source, source.document_uri, None)
     if not isinstance(source, Source):
         raise TypeError("use Source, XdmDocument, or a document with a coherent XDM capture")
-    budget.consume("max_input_bytes", len(source.content))
+    if not acquired:
+        budget.consume("max_input_bytes", len(source.content))
     # Meter parsing before allocating trees, then meter actual tree operations.
     budget.charge(len(source.content))
     policy = (
