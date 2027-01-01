@@ -11,7 +11,7 @@ from ..document import Document
 from ..locations import ParseProvenance
 from ..schemaless.tree import SchemalessElement
 from .limits import _DTDReport
-from .model import DeclarationSet, DoctypeInfo
+from .model import DeclarationSet, DoctypeInfo, DTDAttributeValue
 from .resources import DTDInput
 
 if TYPE_CHECKING:
@@ -39,6 +39,7 @@ class DTDDocument(Document):
         declarations: DeclarationSet,
         doctype: DoctypeInfo | None,
         provenance: ParseProvenance,
+        attribute_values: tuple[DTDAttributeValue, ...],
     ) -> None:
         super().__init__(None, root, source, report, provenance=provenance)  # type: ignore[arg-type]
         self.grammar = grammar
@@ -46,6 +47,7 @@ class DTDDocument(Document):
         self.exclusions = grammar.exclusions
         self._effective_declarations = declarations
         self.doctype = doctype
+        self.attribute_values = attribute_values
         self._dtd_report = report
 
     @property

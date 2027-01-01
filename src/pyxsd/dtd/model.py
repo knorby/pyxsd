@@ -12,6 +12,7 @@ from ..locations import IssueLocation
 __all__ = [
     "AttributeDeclaration",
     "ContentModel",
+    "DTDAttributeValue",
     "DTDDeclaration",
     "DTDDependency",
     "DTDReference",
@@ -84,6 +85,22 @@ class AttributeDeclaration:
     source: DTDSource
     values: tuple[str, ...] = ()
     default: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DTDAttributeValue:
+    """An effective attribute and the evidence of how it entered the tree.
+
+    The location identifies the containing element and attribute name. A
+    defaulted value has no original attribute span. Undeclared specified
+    attributes have no declaration.
+    """
+
+    name: str
+    value: str
+    origin: Literal["specified", "default"]
+    location: IssueLocation
+    declaration: AttributeDeclaration | None
 
 
 @dataclass(frozen=True, slots=True)

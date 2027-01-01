@@ -223,6 +223,7 @@ class ValidationReport:
         constraint: ConstraintInfo | None = None,
         details: dict[str, object] | None = None,
         location_precision: LocationPrecision = "unknown",
+        related_locations: tuple[IssueLocation, ...] = (),
     ) -> None:
         """Record a fatal-severity issue."""
         if location is None:
@@ -241,6 +242,7 @@ class ValidationReport:
                 constraint=constraint,
                 details=details,
                 location_precision=location_precision if location is not None else "unknown",
+                related_locations=related_locations,
             )
         )
 

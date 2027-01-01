@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
-from ..locations import IssueLocation, ParseProvenance
+from ..locations import ConstraintInfo, IssueLocation, ParseProvenance
 from ..pipeline.errors import CapabilityUnavailable
 from ..resource_policy import (
     MEMORY_SOURCE,
@@ -24,12 +26,19 @@ from ..resource_policy import (
 from ..resource_refs import require_local_reference, resolve_reference
 from ..validation import ValidationReport
 from ..xml_policy import XmlLimits, XmlParserPolicy, XmlTreeLimitError
+from ..xsd_data_types import NMTOKEN, Name
 from .automata import ContentAutomaton
 from .document import DTDDocument, _LexicalDTDNode
 from .errors import DTDIncompleteError, DTDInputError, DTDSyntaxError
 from .grammar import validate_declarations
 from .limits import DTDLimits, _Budget, new_dtd_report
-from .model import DeclarationSet, DoctypeInfo, DTDDependency
+from .model import (
+    AttributeDeclaration,
+    DeclarationSet,
+    DoctypeInfo,
+    DTDAttributeValue,
+    DTDDependency,
+)
 from .reader import DTDReader, _ReaderRun
 from .resources import DTDInput, DTDResolver
 
@@ -151,6 +160,7 @@ class _SelectedInstance:
         parser = expat.ParserCreate(encoding="UTF-8" if is_text else None)
         self.parser = parser
         parser.SetBase(data.source_id)
+        parser.specified_attributes = True
         self.parameter = state.configure(parser, data.source_id, 0, subset="internal")
         parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
         # Expat requires enabling this before parsing starts. All actual
@@ -272,12 +282,6 @@ class _SelectedInstance:
         tree = self.tree.close()
         provenance = ParseProvenance(tree, self.data.source_id)
         location = provenance.source_location(tree)
-        root = _LexicalDTDNode.from_etree(tree, source=location, base_uri=self.data.source_id)
-        pending = [(tree, root)]
-        while pending:
-            original, bound = pending.pop()
-            provenance.bind(original, bound)
-            pending.extend(zip(original, bound._children_, strict=True))
         report = new_dtd_report(self.reader.limits)
         report.metadata = {
             "dtd_mode": "application-selected",
@@ -304,8 +308,15 @@ class _SelectedInstance:
                 location=location,
             )
         self.validate_content(tree, provenance, declarations, automata, report)
+        attributes = _apply_attributes(tree, provenance, declarations, report, self.state.budget)
+        root = _LexicalDTDNode.from_etree(tree, source=location, base_uri=self.data.source_id)
+        pending = [(tree, root)]
+        while pending:
+            original, bound = pending.pop()
+            provenance.bind(original, bound)
+            pending.extend(zip(original, bound._children_, strict=True))
         return DTDDocument(
-            self.grammar, root, source, report, declarations, self.doctype, provenance
+            self.grammar, root, source, report, declarations, self.doctype, provenance, attributes
         )
 
     def validate_content(
@@ -345,3 +356,113 @@ class _SelectedInstance:
                     code="dtd-element-content",
                     location=location,
                 )
+
+
+_NAME_TYPES = {"ID", "IDREF", "ENTITY"}
+_NAME_LIST_TYPES = {"IDREFS", "ENTITIES"}
+
+
+def _valid_attribute_value(declaration: AttributeDeclaration, value: str) -> bool:
+    kind = declaration.type
+    if kind == "CDATA":
+        return True
+    if kind in {"ENUMERATION", "NOTATION"}:
+        return value in declaration.values
+    if kind in _NAME_TYPES:
+        return Name._pattern.fullmatch(value) is not None
+    if kind in _NAME_LIST_TYPES:
+        return all(Name._pattern.fullmatch(token) for token in value.split(" "))
+    if kind == "NMTOKEN":
+        return NMTOKEN._pattern.fullmatch(value) is not None
+    return all(NMTOKEN._pattern.fullmatch(token) for token in value.split(" "))
+
+
+def _related_attribute(declaration: AttributeDeclaration) -> tuple[IssueLocation, ...]:
+    location = declaration.source.location
+    return (location,) if location is not None else ()
+
+
+def _check_attribute(attribute: DTDAttributeValue, report: ValidationReport) -> None:
+    name, value = attribute.name, attribute.value
+    declaration = attribute.declaration
+    details: dict[str, object] = {"dtd_attribute_origin": attribute.origin}
+    if declaration is None:
+        report.add_error(
+            f"Undeclared attribute {name!r}",
+            code="dtd-undeclared-attribute",
+            location=attribute.location,
+            details=details,
+        )
+        return
+    related = _related_attribute(declaration)
+    if not _valid_attribute_value(declaration, value):
+        report.add_error(
+            f"Value of {name!r} is not valid for {declaration.type}",
+            code="dtd-attribute-value",
+            location=attribute.location,
+            details=details,
+            constraint=ConstraintInfo(
+                declaration.type, declaration.values or declaration.type, value
+            ),
+            related_locations=related,
+        )
+    if declaration.default_kind == "fixed" and value != declaration.default:
+        report.add_error(
+            f"Value of {name!r} differs from its fixed declaration",
+            code="dtd-attribute-fixed",
+            location=attribute.location,
+            details=details,
+            constraint=ConstraintInfo("fixed", declaration.default, value),
+            related_locations=related,
+        )
+
+
+def _apply_attributes(
+    root: ET.Element,
+    provenance: ParseProvenance,
+    declarations: DeclarationSet,
+    report: ValidationReport,
+    budget: _Budget,
+) -> tuple[DTDAttributeValue, ...]:
+    by_element: dict[str, list[AttributeDeclaration]] = defaultdict(list)
+    for declaration in declarations.attributes.values():
+        by_element[declaration.element].append(declaration)
+    attributes: list[DTDAttributeValue] = []
+    for element in root.iter():
+        if not isinstance(element.tag, str):
+            continue
+        location = provenance.source_location(element)
+        assert location is not None
+        for name, value in element.attrib.items():
+            budget.consume("max_validation_steps")
+            attribute = DTDAttributeValue(
+                name,
+                value,
+                "specified",
+                replace(location, attribute=name),
+                declarations.attributes.get((element.tag, name)),
+            )
+            _check_attribute(attribute, report)
+            attributes.append(attribute)
+        for declaration in by_element.get(element.tag, ()):
+            budget.consume("max_validation_steps")
+            name = declaration.name
+            if name in element.attrib:
+                continue
+            if declaration.default_kind == "required":
+                report.add_error(
+                    f"Missing required attribute {name!r}",
+                    code="dtd-attribute-required",
+                    location=location,
+                    related_locations=_related_attribute(declaration),
+                )
+            default = declaration.default
+            if default is not None:
+                budget.consume("max_expanded_characters", len(default))
+                attribute = DTDAttributeValue(
+                    name, default, "default", replace(location, attribute=name), declaration
+                )
+                _check_attribute(attribute, report)
+                attributes.append(attribute)
+                element.set(name, default)
+    return tuple(attributes)
