@@ -61,6 +61,7 @@ def test_literal_text_decoding_is_strict():
         ("char=99,", "", ()),
         ("line=0", "", ()),
         ("char=3,2", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
+        ("char=987654321,123456789", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
         ("line=0,1;length=8", "a\r\n", ("unverified-fragment-integrity",)),
     ],
 )
@@ -70,6 +71,13 @@ def test_rfc5147_ranges(fragment, expected, warnings):
     )
     assert result.document.root_element.string_value == expected
     assert result.trace[0].warnings == warnings
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_xinclude_11_non_mime_xml_recognizes_bom_and_encoded_markup(encoding):
+    xml = "<chapter>caf\u00e9</chapter>"
+    result = _include('href="entry" parse="text" encoding="ascii"', xml.encode(encoding))
+    assert result.document.root_element.string_value == xml
 
 
 def test_same_document_text_uses_original_bytes():

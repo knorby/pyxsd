@@ -99,8 +99,16 @@ def _encoding(resource: _Resource, version: Version, supplied: str | None) -> st
             )
         if version == "1.1":
             return bom or charset or supplied or "utf-8"
-    if version == "1.1" and resource.content.startswith(b"<?xml "):
-        return _xml_encoding(resource.content, bom)
+    if version == "1.1":
+        data = resource.content
+        if bom:
+            prefix = data[:64].decode(bom, errors="ignore")
+            if prefix.lstrip(" \t\r\n").startswith("<"):
+                return bom
+        else:
+            xml_encoding = _xml_encoding(data, None)
+            if xml_encoding != "utf-8" or _DECLARATION.match(data):
+                return xml_encoding
     return supplied or "utf-8"
 
 
@@ -113,14 +121,16 @@ def _range(text: str, fragid: str | None) -> tuple[int, int, tuple[str, ...]]:
     if match is None or not (match[2] or match[4]):
         return 0, end, ("ignored-text-fragment",)
 
-    def position(value: str) -> int:
-        digits = value.lstrip("0")
+    first_digits = match[2].lstrip("0")
+    last_digits = match[4].lstrip("0") if match[4] else first_digits
+    if (len(last_digits), last_digits) < (len(first_digits), first_digits):
+        return 0, end, ("ignored-text-fragment",)
+
+    def position(digits: str) -> int:
         return end + 1 if len(digits) > len(str(end)) else int(digits or "0")
 
-    first = position(match[2])
-    last = position(match[4]) if match[4] else (end + 1 if match[3] else first)
-    if last < first:
-        return 0, end, ("ignored-text-fragment",)
+    first = position(first_digits)
+    last = end + 1 if match[3] and not match[4] else position(last_digits)
     if match[1] == "line":
         start_offset = 0 if first == 0 else end
         end_offset = 0 if last == 0 else end
