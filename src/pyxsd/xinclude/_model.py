@@ -82,12 +82,14 @@ class IncludeAttempt:
     resource_uri: str | None = None
     resource_identity: str | None = None
     parts: tuple[PartObservation, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class _Contribution:
     source: XdmNode
     chain: tuple[IssueLocation, ...]
+    text_origin: tuple[str | None, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,81 @@
+import pytest
+
+from pyxsd.xdm.nodes import XdmDocument
+from pyxsd.xinclude import Source, XIncludeError, compose
+
+URI = "https://books.example/book"
+ENTRY = "https://books.example/entry"
+XI = "http://www.w3.org/2001/XInclude"
+
+
+def _include(attributes, content=b"<chapter/>", *, version="1.1", fallback="<safe/>"):
+    xml = f'<book xmlns:xi="{XI}"><xi:include {attributes}><xi:fallback>{fallback}</xi:fallback></xi:include></book>'
+    return compose(Source(xml.encode(), URI), version=version, resources={ENTRY: content})
+
+
+@pytest.mark.parametrize("mode", ["xml", "text/example+xml", "application/example+xml"])
+def test_editions_dispatch_xml_by_type_and_suffix(mode):
+    assert (
+        _include(f'href="entry" parse="{mode}"').document.root_element.children[0].name == "chapter"
+    )
+
+
+def test_editions_switch_meaning_not_namespace():
+    with pytest.raises(XIncludeError, match="parse"):
+        _include('href="entry" parse="text/plain"', version="1.0")
+    assert (
+        _include('href="entry" parse="application/example"').document.root_element.children[0].name
+        == "safe"
+    )
+    result = _include('href="entry" parse="text/example"', b"<&")
+    assert result.document.root_element.string_value == "<&"
+
+
+def test_selector_precedence_and_illegal_combinations():
+    result = _include('href="entry" fragid="element(/1/1)"', b"<chapter><part/></chapter>")
+    assert result.document.root_element.children[0].name == "part"
+    result = _include(
+        'href="entry" xpointer="element(/1)" fragid="element(/1/1)"', b"<chapter><part/></chapter>"
+    )
+    assert result.document.root_element.children[0].name == "chapter"
+    assert "selector-conflict" in result.trace[0].warnings
+    for attr in ('xpointer="a"', 'set-xml-id="a"'):
+        with pytest.raises(XIncludeError, match="text"):
+            _include(f'href="entry" parse="text" {attr}')
+
+
+def test_literal_text_decoding_is_strict():
+    result = _include('href="entry" parse="text" encoding="latin-1"', b"\xe9<&")
+    assert result.document.root_element.string_value == "\xe9<&"
+    for data in (b"\xff", b"\x01"):
+        result = _include('href="entry" parse="text"', data)
+        assert result.document.root_element.children[0].name == "safe"
+
+
+@pytest.mark.parametrize(
+    ("fragment", "expected", "warnings"),
+    [
+        ("line=1,3", "b\rc\n", ()),
+        ("char=1,3", "\r\n", ()),
+        ("char=6,", "\n\u00e9", ()),
+        ("char=99,", "", ()),
+        ("line=0", "", ()),
+        ("char=3,2", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
+        ("line=0,1;length=8", "a\r\n", ("unverified-fragment-integrity",)),
+    ],
+)
+def test_rfc5147_ranges(fragment, expected, warnings):
+    result = _include(
+        f'href="entry" parse="text" fragid="{fragment}"', "a\r\nb\rc\n\u00e9".encode()
+    )
+    assert result.document.root_element.string_value == expected
+    assert result.trace[0].warnings == warnings
+
+
+def test_same_document_text_uses_original_bytes():
+    xml = f'<book xmlns:xi="{XI}"><xi:include parse="text" fragid="char=0,5"><xi:fallback><safe/></xi:fallback></xi:include></book>'.encode()
+    assert compose(Source(xml), version="1.1").document.root_element.string_value == "<book"
+    assert (
+        compose(XdmDocument.parse(xml), version="1.1").document.root_element.children[0].name
+        == "safe"
+    )

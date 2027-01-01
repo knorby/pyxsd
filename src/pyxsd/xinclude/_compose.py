@@ -31,7 +31,8 @@ from pyxsd.xinclude._model import (
     _Budget,
     _Contribution,
 )
-from pyxsd.xinclude._resources import Reader, ResourceUnavailable, _acquire, _request
+from pyxsd.xinclude._resources import Reader, ResourceUnavailable, _acquire, _request, _Resource
+from pyxsd.xinclude._text import _decode_text, _parse_mode, _TextSelection
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpointer import PointerProfile, Selection, XPointerLimitError
 from pyxsd.xpointer._framework import _select
@@ -112,6 +113,34 @@ class _Build:
             )
         self.document._root_element = elements[0]
         self.document._finalize_document_order()
+
+    def append_text(
+        self,
+        source: XdmNode,
+        parent: _Frame,
+        selection: _TextSelection,
+        chain: _Chain,
+        budget: _Budget,
+    ) -> None:
+        if not selection.text:
+            return
+        budget.consume("max_nodes", 1)
+        node = XdmNode(
+            NodeKind.TEXT,
+            document=self.document,
+            node_id=self.next_id,
+            source_name=self.document.source_name,
+            source_index=self.document._source_index,
+            parent=parent.node,
+            value=selection.text,
+            base_uri=parent.node.base_uri,
+            document_uri=self.document.document_uri,
+        )
+        self.next_id += 1
+        self.origins[node] = _Contribution(
+            source, chain, (selection.uri, selection.start, selection.end)
+        )
+        parent.node._append_child(node)
 
 
 _Work: TypeAlias = Iterator["_Work"]
@@ -228,17 +257,34 @@ class _Composer:
         fatal = next((issue for issue in issues if issue != "ignored-1.1-attributes"), None)
         if fatal:
             raise XIncludeError(fatal, f"Invalid XInclude markup: {fatal}")
-        if site.parse not in (None, "xml"):
-            raise XIncludeError("invalid-parse", "Unsupported XInclude parse mode")
+        reason = None
+        mode = None
+        try:
+            mode = _parse_mode(self.version, site.parse)
+        except ResourceUnavailable as exc:
+            reason = str(exc)
+        fragid = site.fragid if self.version == "1.1" else None
+        pointer = site.xpointer
+        if mode == "text" and (
+            pointer is not None or (self.version == "1.1" and site.set_xml_id is not None)
+        ):
+            raise XIncludeError(
+                "invalid-text-selector", "xpointer and set-xml-id are not allowed on text"
+            )
+        if mode == "xml" and fragid is not None:
+            if pointer is not None and pointer != fragid:
+                self.trace[index] = replace(self.trace[index], warnings=("selector-conflict",))
+            if pointer is None:
+                pointer = fragid
+        if href is None and pointer is None and fragid is None:
+            raise XIncludeError("missing-href", "XInclude requires href or a selector")
         source_identity = snapshot.identity or snapshot.document
         source_key = (source_identity, location.path)
         if source_key in self.sites:
             raise XIncludeError("inclusion-loop", "XInclude revisits an active instruction")
         self.sites.add(source_key)
-        reason = None
-        pointer = site.xpointer
         resource = None
-        if href:
+        if href and reason is None:
             try:
                 request = _request(
                     href,
@@ -261,7 +307,29 @@ class _Composer:
                 )
             except ResourceUnavailable:
                 reason = "resource-unavailable"
-        if reason is None:
+        if reason is None and mode == "text":
+            if resource is None:
+                if snapshot.content is None:
+                    reason = "original-bytes-unavailable"
+                else:
+                    resource = _Resource(
+                        snapshot.identity or "", snapshot.identity or "", snapshot.content
+                    )
+            if resource is not None:
+                try:
+                    selection_text = _decode_text(
+                        resource,
+                        version=self.version,
+                        encoding=_attr(node, "encoding"),
+                        fragid=fragid,
+                        budget=self.budget,
+                    )
+                except ResourceUnavailable as exc:
+                    reason = str(exc)
+                else:
+                    self.trace[index] = replace(self.trace[index], warnings=selection_text.warnings)
+                    build.append_text(node, parent, selection_text, chain, self.budget)
+        elif reason is None:
             identity = resource.identity if resource is not None else source_identity
             acquired = resource is not None and identity != source_identity
             if not acquired and pointer is None:
