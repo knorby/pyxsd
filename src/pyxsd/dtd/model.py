@@ -42,6 +42,8 @@ class DTDSource:
     subset: Literal["internal", "external"]
     location: IssueLocation | None = None
     byte_index: int | None = None
+    line: int | None = None
+    column: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
