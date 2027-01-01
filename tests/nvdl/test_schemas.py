@@ -1570,6 +1570,58 @@ def test_direct_catalog_resource_media_type_detects_rnc(tmp_path, policy_factory
     assert entry.diagnostics == ()
 
 
+def test_catalog_resource_media_type_detects_dtd(tmp_path, policy_factory):
+    content = b"<!ELEMENT r EMPTY>"
+    (tmp_path / "root.dtd").write_bytes(content)
+    catalog = _catalog(
+        tmp_path, [_entry("root", content, path="root.dtd", media_type="application/xml-dtd")]
+    )
+    policy = policy_factory(_both_spellings(tmp_path / "root.dtd", content))
+    store = VerifiedResourceStore(ResourceCache(tmp_path / "cache"))
+    loader = NvdlSchemaLoader(resource_policy=policy, catalog=catalog, resource_store=store)
+    entry = loader.load(ref_uri("catalog:demo/resource/root@1"))
+    assert entry.language == "dtd"
+    assert entry.native.elements["r"].content.kind == "empty"
+
+
+def test_dtd_parameter_entity_closure_is_limited_and_rechecked_on_cache_hit(tmp_path):
+    root = tmp_path / "root.dtd"
+    part = tmp_path / "part.dtd"
+    leaf = tmp_path / "leaf.dtd"
+    root.write_text('<!ENTITY % part SYSTEM "part.dtd">%part;')
+    part.write_text('<!ENTITY % leaf SYSTEM "leaf.dtd">%leaf;')
+    leaf.write_text("<!ELEMENT r EMPTY>")
+    ref = ref_uri(str(root), "application/xml-dtd")
+    loader = NvdlSchemaLoader()
+    first = loader.load(ref)
+    assert [item.location for item in loader.closure] == [str(root), str(part), str(leaf)]
+    assert loader.load(ref) is first
+    leaf.write_text("<!ELEMENT r ANY>")
+    second = loader.load(ref)
+    assert second.key != first.key
+    assert second.native.elements["r"].content.kind == "any"
+    limited = NvdlSchemaLoader(limits=NvdlLimits(max_schema_resources=2))
+    with pytest.raises(NvdlLimitError, match="max_schema_resources"):
+        limited.load(ref)
+    with pytest.raises(NvdlLimitError, match="max_schema_depth"):
+        NvdlSchemaLoader(limits=NvdlLimits(max_schema_depth=2)).load(ref)
+
+
+def test_dtd_unknown_required_option_is_operational():
+    with pytest.raises(CapabilityUnavailable) as failure:
+        NvdlSchemaLoader().load(
+            ref_text("<!ELEMENT r EMPTY>", "application/xml-dtd"),
+            options=(SimpleOption("urn:unsupported", must_support=True),),
+        )
+    assert failure.value.code == "nvdl-option-unsupported"
+
+
+def test_inline_dtd_without_base_does_not_resolve_parameter_entities_against_cwd():
+    reference = ref_text('<!ENTITY % local SYSTEM "local.dtd">%local;', "application/xml-dtd")
+    with pytest.raises(ResourcePolicyError, match="named source base"):
+        NvdlSchemaLoader().load(reference)
+
+
 def test_direct_catalog_resource_legacy_rnc_media_type_warns(tmp_path, policy_factory):
     catalog, content = _rnc_catalog(tmp_path, media_type="application/x-rnc")
     policy = policy_factory(_both_spellings(tmp_path / "root.rnc", content))

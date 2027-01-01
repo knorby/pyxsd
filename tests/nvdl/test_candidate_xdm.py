@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 from typing import cast
 
 import pytest
@@ -13,10 +14,13 @@ from pyxsd.nvdl.candidates import CandidateBuilder, CandidateKind, CandidateSet,
 from pyxsd.nvdl.interpretations import InterpretationBuilder, InterpretationSet
 from pyxsd.nvdl.model import SimpleNvdlScript
 from pyxsd.nvdl.parser import parse_script
+from pyxsd.nvdl.schemas import CandidateContext, NvdlSchemaLoader
 from pyxsd.nvdl.sections import ElementSection, SectionBuilder, SectionSet
 from pyxsd.nvdl.simplify import simplify_script
 from pyxsd.nvdl.xdm import CandidateXdmFactory
 from pyxsd.pipeline import DocumentProvenance, FormatRef, PipelineDocument, SourceRef
+from pyxsd.pipeline.errors import AdapterExecutionError, CapabilityUnavailable
+from pyxsd.pipeline.values import Validity
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xslt.serialization import Serializer
 
@@ -46,6 +50,40 @@ def build_all(
     interpreted = InterpretationBuilder(script, effective).build(sections)
     candidates = CandidateBuilder(effective).build(sections, interpreted)
     return candidates, sections, interpreted, document
+
+
+@pytest.mark.parametrize(
+    ("child", "validity"), [("q:item", Validity.VALID), ("p:item", Validity.INVALID)]
+)
+def test_inline_dtd_validates_preserved_candidate_prefixes(child, validity):
+    script = f"""
+    <rules xmlns="{NVDL_NS}">
+      <namespace ns="urn:example">
+        <validate schemaType="application/xml-dtd">
+          <schema><![CDATA[<!ELEMENT p:r (q:item)><!ELEMENT q:item EMPTY>]]></schema>
+        </validate>
+      </namespace>
+    </rules>
+    """
+    candidates, _, _, original = build_all(
+        script, f'<p:r xmlns:p="urn:example" xmlns:q="urn:example"><{child}/></p:r>'
+    )
+    (candidate,) = candidates
+    simple = simplified(script)
+    action = simple.modes[simple.start_mode].rules[0].actions[0]
+    assert action.schema is not None
+    loader = NvdlSchemaLoader()
+    entry = loader.load(action.schema)
+    adapter = loader.registry.require(entry.language)
+    context = CandidateContext(compiled=entry, original_document=original)
+    outcome = adapter.validate(candidate, context)
+    assert outcome.validity == validity
+    assert outcome.native_report.metadata["dtd_id_scope"] == "candidate"
+    with pytest.raises(CapabilityUnavailable) as failure:
+        adapter.validate(candidate, replace(context, attribute_mode=True))
+    assert failure.value.code == "dtd-attribute-candidate-unsupported"
+    with pytest.raises(AdapterExecutionError, match="compiled DTDSchema"):
+        adapter.validate(candidate, replace(context, compiled=replace(entry, native=None)))
 
 
 def element_section(sections: SectionSet, local: str) -> ElementSection:

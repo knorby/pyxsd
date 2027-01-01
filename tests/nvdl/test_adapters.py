@@ -247,6 +247,7 @@ def assert_unchanged(
 def test_default_registry_registers_the_concrete_adapters():
     registry = default_candidate_adapter_registry()
     assert [a.adapter_id for a in registry.adapters] == [
+        "pyxsd.nvdl.dtd",
         "pyxsd.nvdl.nested",
         "pyxsd.nvdl.predefined",
         "pyxsd.nvdl.relaxng",
@@ -260,7 +261,7 @@ def test_default_registry_registers_the_concrete_adapters():
     assert isinstance(registry.get("schematron"), SchematronCandidateAdapter)
     assert isinstance(registry.get("nvdl"), NestedNvdlCandidateAdapter)
     assert registry.languages == frozenset(
-        {"nvdl", "predefined", "xsd", "relaxng", "relaxng-compact", "schematron"}
+        {"dtd", "nvdl", "predefined", "xsd", "relaxng", "relaxng-compact", "schematron"}
     )
     assert default_candidate_adapter_registry() is not registry
 

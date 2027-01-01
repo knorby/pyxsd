@@ -49,6 +49,7 @@ from xml.etree import ElementTree as ET
 from pyxsd.catalog.errors import CatalogDefinitionError
 from pyxsd.exceptions import PyXSDError, ValidationError
 from pyxsd.locations import IssueLocation
+from pyxsd.media_types import DTD_MEDIA_TYPES
 from pyxsd.media_types import RNC_MEDIA_TYPES as _SHARED_RNC_MEDIA_TYPES
 from pyxsd.media_types import XML_MEDIA_TYPES as _SHARED_XML_MEDIA_TYPES
 from pyxsd.namespaces import (
@@ -81,6 +82,7 @@ from pyxsd.resource_policy import (
     ResourceData,
     ResourcePolicy,
     ResourcePolicyError,
+    policy_compilation,
     reject_parser_override,
 )
 from pyxsd.resource_refs import MEMORY_SOURCE, require_local_reference, resolve_reference
@@ -89,6 +91,7 @@ from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 
 if TYPE_CHECKING:
     from pyxsd.catalog import Catalog, VerifiedResourceStore, XmlCatalogResolver
+    from pyxsd.dtd.schema import DTDSchema
     from pyxsd.pipeline.documents import PipelineDocument
 
 __all__ = [
@@ -928,8 +931,13 @@ class NvdlSchemaLoader:
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
-            self._record_identity(schema.identity)
-            return cached
+            from pyxsd.dtd.schema import DTDSchema
+
+            if not isinstance(cached.native, DTDSchema) or self._verify_dtd_dependencies(
+                cached.native
+            ):
+                self._record_identity(schema.identity)
+                return cached
         adapter = self._registry.require(schema.language)
         counted = self._counted_resource_keys()
         if resource_key not in counted and len(counted) >= self._limits.max_schema_resources:
@@ -974,6 +982,7 @@ class NvdlSchemaLoader:
             effective_options = dict(compiled.effective_options)
             for option in requested:
                 self._negotiate(adapter.adapter_id, option, effective_options, warnings)
+            dtd_closure = self._dtd_dependencies(native, schema)
             final = replace(
                 compiled,
                 identity=schema.identity,
@@ -987,15 +996,76 @@ class NvdlSchemaLoader:
                 resource_policy=self._effective_policy,
                 xml_policy=None if self._effective_policy is not None else XmlParserPolicy.strict(),
                 xml_limits=None if self._effective_policy is not None else _STRICT_XML_LIMITS,
-                cache_key=cache_key,
+                cache_key=(*cache_key, dtd_closure) if dtd_closure else cache_key,
             )
         finally:
             self._active.pop()
         self._cache[cache_key] = final
         self._record_identity(schema.identity)
+        for identity in dtd_closure:
+            self._record_identity(identity)
         return final
 
     # -- context and bookkeeping -----------------------------------------------------
+
+    def _dtd_dependencies(
+        self, native: object, schema: SchemaInput
+    ) -> tuple[SchemaResourceIdentity, ...]:
+        from pyxsd.dtd.schema import DTDSchema
+
+        if not isinstance(native, DTDSchema):
+            return ()
+        parents = {native.dependencies[0].source_id: schema.identity}
+        identities: list[SchemaResourceIdentity] = []
+        counted = self._counted_resource_keys()
+        for edge in native.dependencies[1:]:
+            base = edge.reference.base_uri
+            assert base is not None
+            parent = parents[base]
+            identity = SchemaResourceIdentity(
+                edge.source_id, edge.sha256, "dtd", parent.chain, schema.media_type
+            )
+            depth = len(identity.chain)
+            if depth > self._limits.max_schema_depth:
+                raise NvdlLimitError(
+                    "schema-load",
+                    "max_schema_depth",
+                    self._limits.max_schema_depth,
+                    depth,
+                    location=schema.location,
+                )
+            counted.add((identity.location, identity.digest, identity.language))
+            if len(counted) > self._limits.max_schema_resources:
+                raise NvdlLimitError(
+                    "schema-load",
+                    "max_schema_resources",
+                    self._limits.max_schema_resources,
+                    len(counted),
+                    location=schema.location,
+                )
+            identities.append(identity)
+            parents[edge.source_id] = identity
+        return tuple(identities)
+
+    def _verify_dtd_dependencies(self, native: DTDSchema) -> bool:
+        from pyxsd.dtd.limits import _Budget
+        from pyxsd.dtd.resources import _DTDResources
+
+        reader = native._reader
+        resources = _DTDResources(
+            reader.resource_policy, reader.uri_resolver, _Budget(reader.limits, "grammar")
+        )
+        with policy_compilation(reader.resource_policy, root_read=False):
+            for edge in native.dependencies[1:]:
+                reference = edge.reference
+                assert reference.system_id is not None and reference.base_uri is not None
+                mapped = resources.mapping(
+                    reference.public_id, reference.system_id, reference.base_uri
+                )
+                resources.read(mapped or reference.system_id, reference)
+                if resources.dependencies[-1] != edge:
+                    return False
+        return True
 
     def _current_parents(self) -> tuple[SchemaResourceIdentity, ...]:
         if self._active:
@@ -1210,10 +1280,11 @@ class NvdlSchemaLoader:
                 diagnostics=tuple(warnings),
             )
         if media is not None and media not in _XML_MEDIA_TYPES:
-            identity = SchemaResourceIdentity(location, digest, media, parents, media)
+            non_xml_language = "dtd" if media in DTD_MEDIA_TYPES else media
+            identity = SchemaResourceIdentity(location, digest, non_xml_language, parents, media)
             return SchemaInput(
                 identity=identity,
-                language=media,
+                language=non_xml_language,
                 content=content,
                 media_type=media,
                 namespace_context=None,
@@ -1267,10 +1338,11 @@ class NvdlSchemaLoader:
                 diagnostics=tuple(warnings),
             )
         if media not in _XML_MEDIA_TYPES:
-            identity = SchemaResourceIdentity(location, digest, media, parents, media)
+            non_xml_language = "dtd" if media in DTD_MEDIA_TYPES else media
+            identity = SchemaResourceIdentity(location, digest, non_xml_language, parents, media)
             return SchemaInput(
                 identity=identity,
-                language=media,
+                language=non_xml_language,
                 content=content,
                 media_type=media,
                 namespace_context=reference.namespace_context,

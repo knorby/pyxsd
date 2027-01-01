@@ -11,6 +11,7 @@ including the legacy ``application/x-rnc`` alias, declare compact syntax.
 from __future__ import annotations
 
 __all__ = [
+    "DTD_MEDIA_TYPES",
     "RNC_MEDIA_TYPES",
     "XML_MEDIA_TYPES",
     "normalize_media_type",
@@ -20,6 +21,9 @@ __all__ = [
 #: specific schema language: the language stays undetermined until actual
 #: retrieval metadata or XML root evidence decides it.
 XML_MEDIA_TYPES = frozenset({"application/xml", "text/xml"})
+
+#: Media types that explicitly identify an XML DTD rather than an XML document.
+DTD_MEDIA_TYPES = frozenset({"application/xml-dtd"})
 
 #: RELAX NG compact syntax media types, including the legacy
 #: ``application/x-rnc`` spelling accepted as an alias.  These are the

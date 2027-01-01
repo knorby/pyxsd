@@ -111,7 +111,9 @@ class _DTDResources:
                 return ResourceData(target, self._read_stream(stream))
         name = getattr(source, "name", None)
         identity = (
-            resolve_reference(name, base=base) if isinstance(name, str) else (base or MEMORY_SOURCE)
+            resolve_reference(name, base=base)
+            if isinstance(name, str) and name != MEMORY_SOURCE
+            else (base or MEMORY_SOURCE)
         )
         return ResourceData(identity, self._read_stream(source))
 
