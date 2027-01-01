@@ -89,6 +89,16 @@ class SourceIndex:
             raise PyXSDError(f"{source}: malformed XML: {exc}") from exc
         self._spans = state.spans
 
+    @classmethod
+    def _unindexed(cls, source: str) -> SourceIndex:
+        """Represent a constructed tree with no backing lexical XML."""
+        index = cls.__new__(cls)
+        index.source = source
+        index._content = b""
+        index._digest = hashlib.sha256(b"").hexdigest()
+        index._spans = {}
+        return index
+
     @property
     def digest(self) -> str:
         """The SHA-256 of the indexed source bytes."""

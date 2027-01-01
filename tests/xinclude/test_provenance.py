@@ -25,6 +25,22 @@ def _book(count):
     )
 
 
+def test_result_span_never_points_to_an_unrelated_authored_node():
+    content = (
+        f'<book xmlns:xi="{XI}"><xi:include href="chapter"/><chapter>local</chapter></book>'
+    ).encode()
+    composed = compose(
+        Source(content, BASE + "book"),
+        version="1.1",
+        resources={BASE + "chapter": b"<chapter>included</chapter>"},
+    )
+    included, local = composed.document.root_element.children
+    assert included.source_span() is None
+    assert local.source_span() is None
+    assert composed.origin(included).excerpt == b"<chapter>included</chapter>"
+    assert composed.origin(local).excerpt == b"<chapter>local</chapter>"
+
+
 def test_same_origin_different_include_occurrences():
     schema = RelaxNGSchema.compile(StringIO(GRAMMAR))
     composed = _book("bad")

@@ -39,6 +39,18 @@ def test_copy_overwrite_strip_namespace_and_set_id():
     assert result.document.root_element.children[0].attribute(XML + "id") is None
 
 
+def test_copied_attribute_cannot_create_a_namespace_declaration():
+    from pyxsd.xinclude import XIncludeError
+
+    with pytest.raises(XIncludeError) as caught:
+        _book(
+            '<xi:include href="chapter" '
+            'xmlns:l="http://www.w3.org/2001/XInclude/local-attributes" l:xmlns="urn:chapter"/>',
+            {"chapter": b"<chapter/>"},
+        )
+    assert caught.value.code == "unrepresentable-attribute"
+
+
 def test_fixup_preserves_uri_and_language_through_serialization():
     result = _book(
         '<xi:include href="sub/chapter" fragid="element(/1/1)"/>',

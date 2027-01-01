@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape
 
 from pyxsd.xdm.nodes import NodeKind, XdmNode
 from pyxsd.xinclude._inspect import _XML, _attr
-from pyxsd.xinclude._model import XIncludeAbort, _Budget
+from pyxsd.xinclude._model import XIncludeAbort, XIncludeError, _Budget
 
 _LOCAL = "{http://www.w3.org/2001/XInclude/local-attributes}"
 _TEXT_ESCAPE = {"\r": "&#13;"}
@@ -48,7 +48,14 @@ def _copied_attributes(site: XdmNode) -> Iterator[tuple[str, XdmNode]]:
     for attribute in site.attributes:
         name = attribute.name
         if name and name.startswith("{") and not name.startswith(_XML):
-            yield name.removeprefix(_LOCAL), attribute
+            target = name.removeprefix(_LOCAL)
+            if target == "xmlns":
+                raise XIncludeError(
+                    "unrepresentable-attribute",
+                    "A copied unqualified xmlns attribute would declare a namespace",
+                    site.source_location(),
+                )
+            yield target, attribute
 
 
 def _qname(node: XdmNode) -> str:

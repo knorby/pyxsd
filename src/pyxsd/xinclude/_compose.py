@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TypeAlias
 
 from pyxsd.locations import IssueLocation, PathStep
+from pyxsd.source_spans import SourceIndex
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xinclude._fixup import _context_attributes, _copied_attributes, _serialize
 from pyxsd.xinclude._inspect import (
@@ -55,7 +56,7 @@ class _Build:
         source = snapshot.document
         self.document = XdmDocument(
             source_name=source.source_name,
-            source_index=source._source_index,
+            source_index=SourceIndex._unindexed(source.source_name),
             document_uri=source.document_uri,
             base_uri=source.base_uri,
         )
