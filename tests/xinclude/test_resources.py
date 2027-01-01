@@ -98,12 +98,13 @@ def test_bad_href_is_fatal(href):
         _request(href, "https://books.example/book.xml", "1.1")
 
 
-def test_absolute_http_reference_requires_host():
+@pytest.mark.parametrize("base", [None, "https://books.example/book.xml"])
+def test_absolute_http_reference_requires_host(base):
     from pyxsd.xinclude import XIncludeError
     from pyxsd.xinclude._resources import _request
 
     with pytest.raises(XIncludeError, match="Invalid XInclude resource URI"):
-        _request("https:/absent", None, "1.1")
+        _request("https:/absent", base, "1.1")
 
 
 def test_supplied_resource_content_requires_bytes():

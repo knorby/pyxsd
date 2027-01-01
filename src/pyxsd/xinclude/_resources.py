@@ -94,7 +94,9 @@ def _request(
     # dispatch for an absent or empty href is handled before dereferencing.
     escaped = quote(href, safe=_URI_SAFE, encoding="utf-8", errors="strict")
     try:
-        uri = urljoin(base or "", escaped)
+        # urljoin treats some same-scheme absolute references as relative.
+        # Validate an explicit scheme without borrowing the base's authority.
+        uri = escaped if urlsplit(escaped).scheme else urljoin(base or "", escaped)
         parts = urlsplit(uri)
         if parts.scheme in ("https", "http") and not parts.hostname:
             raise ValueError("missing host")
