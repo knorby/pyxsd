@@ -1,5 +1,7 @@
 from io import StringIO
 
+from pyxsd import Schema
+from pyxsd.binding import ParseModes
 from pyxsd.relaxng import RelaxNGSchema
 from pyxsd.xinclude import Source, compose
 
@@ -49,3 +51,21 @@ def test_reject_foreign_or_stale_including_equal_issues():
     assert b.explain(issue).status == "unavailable"
     a.document.root._children_.reverse()
     assert a.explain(issue).status == "unavailable"
+
+
+def test_xsd_maps_invalid_scalars_to_their_own_include():
+    schema = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="book"><xs:complexType><xs:sequence>
+          <xs:element name="chapter" maxOccurs="unbounded"><xs:complexType><xs:sequence>
+            <xs:element name="count" type="xs:integer"/>
+          </xs:sequence><xs:anyAttribute processContents="skip"/></xs:complexType></xs:element>
+        </xs:sequence></xs:complexType></xs:element></xs:schema>"""),
+        mode=ParseModes.LAX,
+    )
+    checked = _book("bad").bind(schema)
+    issues = tuple(checked.document.report)
+    assert len(issues) == 2
+    origins = [checked.explain(issue).origin for issue in issues]
+    assert [item.chain[0].path[-1].index for item in origins] == [1, 2]
+    assert [item.excerpt for item in origins] == [b"<count>bad</count>"] * 2

@@ -66,3 +66,40 @@ def test_work_is_charged_inside_predicates():
             "xpath(//a[contains(., 'load')])element(/1)",
             limits=PointerLimits(max_work=200),
         )
+
+
+@pytest.mark.parametrize(
+    ("expression", "values"),
+    [
+        ("/", ("  start  middle end7",)),
+        ("/r/a/../a[position() = last()]", ("7",)),
+        ("/r/a/parent::r/a[1]", ("  start  middle end",)),
+        ("/r/descendant::processing-instruction('target')", ("yes",)),
+        ("/r/descendant-or-self::r/@class", ("listed",)),
+        ("/r/a[starts-with(normalize-space(.), 'start')]", ("  start  middle end",)),
+        ("/r/a[contains(., 'middle') and @n > -2]", ("  start  middle end",)),
+        ("/r/a[@n = 7 or @n = 'missing']", ("7",)),
+        ("/r/a[@n != not(@n)]", ("  start  middle end", "7")),
+        ("/r/a[namespace-uri() = '' and local-name(nope) = '']", ("  start  middle end", "7")),
+        ("/r/a[not(@n > nope)]", ("  start  middle end", "7")),
+        ("/r/a[@n > 'not a number']", ()),
+        ("/r/a[normalize-space(-2) = '-2']", ("  start  middle end", "7")),
+        (
+            "/r/a[normalize-space(1.5) = '1.5' and contains(not(nope), 'true')]",
+            ("  start  middle end", "7"),
+        ),
+        (
+            "/r/a[normalize-space(0) = '0' and normalize-space(nope) = '']",
+            ("  start  middle end", "7"),
+        ),
+        ("/r/a[@n = @n]", ("  start  middle end", "7")),
+        ("(/r/a)[2]", ("7",)),
+    ],
+)
+def test_bounded_xpath_value_and_axis_semantics(expression, values):
+    document = XdmDocument.parse(
+        b'<r class="listed"><a n="-1">  start  <b>middle</b> end</a>'
+        b'<a n="7">7</a><?target yes?><?other no?></r>'
+    )
+    actual = select(document, f"xpath({expression})")
+    assert tuple(node.string_value for node in actual.nodes) == values
