@@ -76,6 +76,21 @@ def test_serialization_keeps_order_and_literal_cr():
     assert caught.value.budget == "max_output_bytes"
 
 
+def test_namespace_reset_for_unqualified_include_and_empty_pi():
+    result = _book(
+        '<xi:include href="chapter"/><?empty?>',
+        {"chapter": b"<chapter/>"},
+        root='xmlns="urn:book"',
+    )
+    assert b'xmlns=""' in result.to_bytes()
+    assert b"<?empty?>" in result.to_bytes()
+    parsed = XdmDocument.parse(result.to_bytes())
+    chapter, instruction = parsed.root_element.children
+    assert chapter.name == "chapter"
+    assert instruction.target == "empty"
+    assert result.origin(chapter) is None
+
+
 def test_output_budget_does_not_escape_large_text_all_at_once(monkeypatch):
     def bounded_escape(value, entities):
         assert len(value) <= 16 * 1024
