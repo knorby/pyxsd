@@ -1,4 +1,5 @@
 import anyio
+import pytest
 from tests.mcp.test_server import connected, create_workspace, structured
 
 
@@ -75,5 +76,75 @@ def test_mcp_explains_second_copy_with_python_parity(tmp_path):
             assert issue["origin"]["source_location"]["source"] == "chapter"
             assert issue["origin"]["chain"][0]["path"][-1]["index"] == 2
             assert len(envelope["artifacts"]) == 2
+
+    anyio.run(scenario)
+
+
+def test_mcp_inspection_redacts_negotiated_uri_and_never_opens_it(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, _):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "book",
+                            "text": '<book xmlns:xi="http://www.w3.org/2001/XInclude">'
+                            '<xi:include href="https://user:password@example.test/doc?secret=opaque"/>'
+                            '<xi:include href="https://[invalid"/><xi:include xpointer="part"/></book>',
+                        }
+                    ],
+                },
+            )
+            assert not saved.is_error
+            observed = await client.call_tool(
+                "pyxsd_xinclude_inspect",
+                {"workspace_id": workspace, "document": {"path": "book"}, "version": "1.1"},
+            )
+            assert not observed.is_error, observed
+            assert [site["href"] for site in structured(observed)["data"]["sites"]] == [
+                "https://example.test/doc",
+                None,
+                None,
+            ]
+
+    anyio.run(scenario)
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ('<xi:include href="missing"/>', "resource-unavailable"),
+        ('<xi:include href="../outside"/>', "resource-unavailable"),
+        ('<xi:include href="https://example.test/never"/>', "resource-unavailable"),
+        ('<xi:include href="missing#"/>', "href-fragment"),
+    ],
+)
+def test_mcp_composition_faults_do_not_publish_artifacts(tmp_path, body, reason):
+    async def scenario():
+        async with connected(tmp_path) as (client, _):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {
+                            "path": "book",
+                            "text": f'<book xmlns:xi="http://www.w3.org/2001/XInclude">{body}</book>',
+                        }
+                    ],
+                },
+            )
+            assert not saved.is_error
+            result = await client.call_tool(
+                "pyxsd_xinclude_compose",
+                {"workspace_id": workspace, "document": {"path": "book"}, "version": "1.1"},
+            )
+            assert result.is_error, result
+            assert structured(result)["data"]["fault"]["details"]["reason"] == reason
+            assert not structured(result).get("artifacts")
 
     anyio.run(scenario)
