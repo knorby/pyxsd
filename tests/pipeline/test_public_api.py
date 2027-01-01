@@ -27,6 +27,7 @@ PUBLIC_EXPORTS = {
     "CallableTransform",
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
+    "DTDValidator",
     "Destination",
     "DestinationError",
     "DetectionEvidence",

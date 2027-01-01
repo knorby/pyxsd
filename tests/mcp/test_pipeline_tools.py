@@ -657,6 +657,29 @@ def test_catalog_fetch_verify_and_network_gate(tmp_path, core_catalog_only):
     anyio.run(scenario)
 
 
+def test_pipeline_compiles_dtd_profile_offline(tmp_path):
+    async def scenario():
+        async with connected(tmp_path) as (client, _services):
+            workspace = await create_workspace(client)
+            files = base_files()
+            grammar = "<!ELEMENT invoice ANY>"
+            files["invoice.dtd"] = grammar
+            files["catalog.toml"] = (
+                files["catalog.toml"]
+                .replace("invoice.xsd", "invoice.dtd")
+                .replace('language = "xsd"', 'language = "dtd"')
+                .replace(sha(XSD), sha(grammar))
+            )
+            await upload_files(client, workspace, files)
+            result, compiled = await call(
+                client, "pyxsd_pipeline_compile", pipeline_args(workspace, profile=PROFILE_ID)
+            )
+            assert not result.is_error, compiled
+            assert "check-invoice" in {node["id"] for node in compiled["data"]["plan"]["nodes"]}
+
+    anyio.run(scenario)
+
+
 def test_pipeline_compile_and_run_use_fetched_catalog_schema_offline(tmp_path):
     async def scenario():
         async with connected(tmp_path) as (client, services):

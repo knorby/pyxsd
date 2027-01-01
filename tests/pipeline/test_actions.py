@@ -32,6 +32,7 @@ NVDL = b"""<rules xmlns="http://purl.oclc.org/dsdl/nvdl/ns/structure/1.0">
   <anyNamespace><validate schema="base.xsd"/></anyNamespace>
 </rules>"""
 SOURCES = {
+    "dtd": ("base.dtd", b"<!ELEMENT root EMPTY>"),
     "xsd": ("base.xsd", XSD),
     "rng": ("base.rng", RNG),
     "rnc": ("base.rnc", RNC),
@@ -218,6 +219,9 @@ def test_profile_preserves_provenance_and_compiles_every_action_kind(
     ("language", "xml", "options", "validity"),
     [
         ("xsd", b"<root/>", {}, Validity.VALID),
+        ("dtd", b"<root/>", {}, Validity.VALID),
+        ("dtd", b"<root/>", {"root": "other"}, Validity.INVALID),
+        ("dtd", b"<wrong/>", {}, Validity.INVALID),
         ("xsd", b"<root/>", {"xsd_version": "1.0"}, Validity.VALID),
         ("rng", b"<wrong/>", {}, Validity.INVALID),
         ("rnc", b"<root/>", {}, Validity.VALID),
@@ -238,6 +242,30 @@ def test_built_in_schema_factories(
     assert result.validity is validity
     if language == "nvdl":
         assert result.native_reports["root-check"][0].native_reports
+
+
+def test_dtd_profile_rejects_unknown_options(action_policy, document_from_xml):
+    with pytest.raises(PlanDefinitionError, match=r"dtd.*unsupported"):
+        ProfileCompiler(resource_policy=action_policy).compile(
+            profile(validate(language="dtd", options={"unsafe": True})),
+            document=document_from_xml(b"<root/>"),
+        )
+
+
+def test_dtd_factory_rejects_extensions(action_policy, document_from_xml):
+    from pyxsd import Extensions
+    from pyxsd.resource_policy import ResourceData
+
+    factory = ActionAdapterRegistry().schemas["dtd"]
+    inputs = {
+        "resource": ResourceData("base.dtd", SOURCES["dtd"][1]),
+        "options": {},
+        "resource_policy": action_policy,
+        "document": document_from_xml(b"<root/>"),
+    }
+    with pytest.raises(PlanDefinitionError, match="extensions"):
+        factory(**inputs, extensions=Extensions())
+    assert factory(**inputs).adapter_id == "pyxsd:validate/dtd"
 
 
 def test_nvdl_dispatch_bound_to_compile_document(action_policy, document_from_xml):

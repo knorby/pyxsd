@@ -36,6 +36,7 @@ EXPECTED_PIPELINE_ALL = (
     "CallableTransform",
     "CapabilityFallbackNode",
     "CapabilityUnavailable",
+    "DTDValidator",
     "Destination",
     "DestinationError",
     "DetectionEvidence",

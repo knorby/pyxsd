@@ -52,6 +52,54 @@ _INVOICE = (PathStep("invoice", 1),)
 _SECOND_AMOUNT = (*_INVOICE, PathStep("amount", 2))
 
 
+def test_dtd_validator_preserves_lexical_evidence_and_candidate_scope(source_document, monkeypatch):
+    from pyxsd.dtd.document import DTDDocument
+    from pyxsd.dtd.errors import DTDInputError
+    from pyxsd.dtd.schema import DTDSchema
+    from pyxsd.pipeline import CapabilityUnavailable, DTDValidator
+
+    schema = DTDSchema.compile(BytesIO(b"<!ELEMENT r EMPTY><!ELEMENT p:r EMPTY>"))
+    context = AdapterContext("check")
+    validator = DTDValidator(schema, root="r")
+    assert validator.adapter_id == "pyxsd:validate/dtd"
+    with pytest.raises(TypeError):
+        DTDValidator(None)
+    with pytest.raises(TypeError):
+        DTDValidator(schema, root=1)
+    with pytest.raises(TypeError):
+        DTDValidator(schema, allow_external_subset_override=1)
+
+    def lexical(xml):
+        return AdapterInput(source_document.replace_xdm(as_xdm(xml), action_id="text"))
+
+    with pytest.raises(DTDInputError, match="root"):
+        DTDValidator(schema).validate(lexical("<r/>"), context)
+    xml = lexical("<r/>")
+    outcome = validator.validate(xml, context)
+    assert outcome.validity is Validity.VALID
+    assert isinstance(outcome.native_document, DTDDocument)
+    assert outcome.validated_view.checked_document is outcome.native_document
+    assert outcome.validated_view.source is xml.document.provenance
+    assert outcome.native_report.metadata["dtd_mode"] == "application-selected"
+    assert outcome.native_report.metadata["dtd_exclusions"] == ("proper-group-pe-nesting",)
+    assert not outcome.native_report.metadata["dtd_external_subset_override"]
+    unbound = DTDValidator(schema, root="p:r").validate(lexical("<p:r/>"), context)
+    assert unbound.validity is Validity.VALID and unbound.validated_view is None
+    assert unbound.native_document is not None
+    candidate = validator.validate(AdapterInput(source_document), context)
+    assert candidate.validity is Validity.INVALID
+    assert candidate.native_document is candidate.validated_view is None
+    assert candidate.native_report.metadata["dtd_id_scope"] == "candidate"
+    assert candidate.native_report.metadata["dtd_mode"] == "application-selected"
+
+    def unavailable(self):
+        raise CapabilityUnavailable("other", "unrelated failure")
+
+    monkeypatch.setattr(DTDDocument, "to_xdm", unavailable)
+    with pytest.raises(CapabilityUnavailable, match="unrelated"):
+        validator.validate(xml, context)
+
+
 def test_xml_validators_do_not_annotate_shared_source(xsd, relaxng, schematron, source_document):
     source = source_document.tree
     before = source.root_element.annotations

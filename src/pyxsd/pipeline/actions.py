@@ -210,6 +210,25 @@ def _xsd(
     return XsdValidator(schema)
 
 
+def _dtd(
+    *,
+    resource: ResourceData,
+    options: Mapping[str, NativeValue],
+    resource_policy: ResourcePolicy,
+    document: PipelineDocument,
+    extensions: Extensions | None = None,
+    extension_policy: ExtensionPolicy | None = None,
+) -> ValidatorAdapter:
+    from pyxsd.dtd.schema import DTDSchema
+    from pyxsd.pipeline.native import DTDValidator
+
+    _options(options, {}, "dtd")
+    if extensions is not None or extension_policy is not None:
+        raise PlanDefinitionError("dtd: extensions are unsupported")
+    with _SchemaStream(resource) as stream:
+        return DTDValidator(DTDSchema.compile(stream, resource_policy=resource_policy))
+
+
 def _relaxng(syntax: str) -> SchemaFactory:
     def compile_schema(
         *,
@@ -429,6 +448,7 @@ def _native_binding(language: str) -> BindingFactory:
 
 
 _SCHEMAS: Mapping[str, SchemaFactory] = {
+    "dtd": _dtd,
     "xsd": _xsd,
     "rng": _relaxng("xml"),
     "rnc": _relaxng("compact"),
@@ -1073,7 +1093,7 @@ class _ProfileActions:
         factory = _factory(self.actions.schemas, schema.language, "schema language", action.id)
         options = {**schema.engine_settings, **_table(action, "options")}
         extensions = self._extension_builder(action.id)
-        if schema.language in ("xsd", "rng", "rnc") and factory is _SCHEMAS[schema.language]:
+        if schema.language in ("xsd", "rng", "rnc", "dtd") and factory is _SCHEMAS[schema.language]:
             return self._declarative_xml_validator(action, schema, options, extensions)
         # Custom schema factories and non-XML profile languages keep their
         # explicit adapter boundary; declarative XSD/RNG/RNC profiles compile
@@ -1102,7 +1122,8 @@ class _ProfileActions:
         options: Mapping[str, NativeValue],
         extensions: Extensions | None,
     ) -> ValidatorAdapter:
-        from pyxsd.pipeline.native import RelaxNgValidator, XsdValidator
+        from pyxsd.dtd.schema import DTDSchema
+        from pyxsd.pipeline.native import DTDValidator, RelaxNgValidator, XsdValidator
         from pyxsd.relaxng import RelaxNGSchema
         from pyxsd.schema import Schema
 
@@ -1110,6 +1131,8 @@ class _ProfileActions:
             _options(options, {"xsd_version": str}, "xsd")
             if options.get("xsd_version", "1.1") not in ("1.0", "1.1"):
                 raise PlanDefinitionError("xsd_version must be '1.0' or '1.1'")
+        elif schema.language == "dtd":
+            _options(options, {"root": str, "allow_external_subset_override": bool}, "dtd")
         else:
             _options(options, {}, "relaxng")
         source = self.policy.catalog.schema_source(schema.id, resource_policy=self.policy)
@@ -1117,10 +1140,16 @@ class _ProfileActions:
             allow_network=False,
             extensions=extensions,
             extension_policy=getattr(extensions, "extension_policy", None),
-            engine_settings=dict(options),
+            engine_settings={} if schema.language == "dtd" else dict(options),
         )
         adapter: ValidatorAdapter = (
-            XsdValidator(cast(Schema, compiled))
+            DTDValidator(
+                compiled,
+                cast(str | None, options.get("root")),
+                cast(bool, options.get("allow_external_subset_override", False)),
+            )
+            if isinstance(compiled, DTDSchema)
+            else XsdValidator(cast(Schema, compiled))
             if schema.language == "xsd"
             else RelaxNgValidator(cast(RelaxNGSchema, compiled))
         )

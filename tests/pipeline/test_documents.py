@@ -523,7 +523,7 @@ def test_pipeline_import_only_loads_the_package_until_access():
                     "TransformInput", "TransformAdapter", "CallableTransform", "SinkAdapter",
                 }
                 native = {
-                    "XsdValidator", "RelaxNgValidator", "SchematronValidator",
+                    "DTDValidator", "XsdValidator", "RelaxNgValidator", "SchematronValidator",
                     "XsdBinding", "RelaxNgBinding", "JsonSchemaValidator", "JsonTextImporter",
                 }
                 sinks = {"Destination", "FileDestination", "SinkReceipt", "XmlFileSink", "BinaryFileSink"}

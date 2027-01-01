@@ -20,6 +20,7 @@ def validate_candidate(
     candidate: XdmDocument | XdmNode,
     *,
     limits: DTDLimits | None = None,
+    expected_root: str | None = None,
 ) -> _DTDReport:
     """Assess a document element or an element candidate against *schema*.
 
@@ -37,10 +38,20 @@ def validate_candidate(
     effective = schema._reader.limits if limits is None else limits
     budget = _Budget(effective, "candidate")
     report = new_dtd_report(effective)
-    report.metadata["dtd_id_scope"] = "candidate"
+    report.metadata.update(
+        dtd_id_scope="candidate",
+        dtd_exclusions=schema.exclusions,
+        dtd_external_subset_override=False,
+    )
     tree = _lexical_tree(root, schema, budget)
     occurrence = root.source_location()
     provenance = ParseProvenance(tree, occurrence.source if occurrence is not None else None)
+    if expected_root is not None and tree.tag != expected_root:
+        report.add_error(
+            f"Expected root {expected_root!r}, found {tree.tag!r}",
+            code="dtd-root-mismatch",
+            location=provenance.source_location(tree),
+        )
     _validate_content(tree, provenance, schema.declarations, schema._automata, report, budget)
     values = _apply_attributes(tree, provenance, schema.declarations, report, budget)
     _check_identity(values, schema.declarations, report, budget)
