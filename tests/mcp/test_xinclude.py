@@ -148,3 +148,48 @@ def test_mcp_composition_faults_do_not_publish_artifacts(tmp_path, body, reason)
             assert not structured(result).get("artifacts")
 
     anyio.run(scenario)
+
+
+@pytest.mark.parametrize(
+    "grammar",
+    [
+        '<element xmlns="http://relaxng.org/ns/structure/1.0" name="r"><empty/></element>',
+        "<malformed>",
+    ],
+)
+def test_mcp_binding_publishes_xml_only_for_valid_schema(tmp_path, grammar):
+    async def scenario():
+        async with connected(tmp_path) as (client, _):
+            workspace = await create_workspace(client)
+            saved = await client.call_tool(
+                "pyxsd_put_files",
+                {
+                    "workspace_id": workspace,
+                    "files": [
+                        {"path": "book", "text": "<r/>"},
+                        {"path": "grammar", "text": grammar},
+                    ],
+                },
+            )
+            assert not saved.is_error
+            result = await client.call_tool(
+                "pyxsd_xinclude_compose",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "book"},
+                    "version": "1.1",
+                    "schema_ref": {"source": {"path": "grammar"}, "format": "relax-ng"},
+                },
+            )
+            envelope = structured(result)
+            if grammar == "<malformed>":
+                assert result.is_error
+                assert envelope["data"]["fault"]["code"] == "invalid_schema"
+                assert not envelope.get("artifacts")
+            else:
+                assert not result.is_error
+                assert envelope["data"]["valid"] is True
+                assert envelope["data"]["report"] is None
+                assert len(envelope["artifacts"]) == 1
+
+    anyio.run(scenario)
