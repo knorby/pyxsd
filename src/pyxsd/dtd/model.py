@@ -45,6 +45,12 @@ class DTDSource:
     byte_index: int | None = None
     line: int | None = None
     column: int | None = None
+    in_parameter_entity: bool = False
+
+    @property
+    def external_markup(self) -> bool:
+        """XML 1.0 §2.9 includes declarations inside internal parameter entities."""
+        return self.subset == "external" or self.in_parameter_entity
 
 
 @dataclass(frozen=True, slots=True)

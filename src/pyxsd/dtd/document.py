@@ -40,7 +40,7 @@ class DTDDocument(Document):
 
     def __init__(
         self,
-        grammar: DTDSchema,
+        grammar: DTDSchema | None,
         root: SchemalessElement,
         source: DTDInput,
         report: _DTDReport,
@@ -51,8 +51,15 @@ class DTDDocument(Document):
     ) -> None:
         super().__init__(None, root, source, report, provenance=provenance)  # type: ignore[arg-type]
         self.grammar = grammar
-        self.mode: Literal["application-selected", "document-declared"] = "application-selected"
-        self.exclusions = grammar.exclusions
+        from .schema import DTDSchema
+
+        self.mode: Literal["application-selected", "document-declared"] = (
+            "document-declared" if grammar is None else "application-selected"
+        )
+        self.exclusions = DTDSchema.exclusions
+        report.metadata.update(
+            dtd_mode=self.mode, dtd_exclusions=self.exclusions, dtd_id_scope="document"
+        )
         self._effective_declarations = declarations
         self.doctype = doctype
         self.attribute_values = attribute_values

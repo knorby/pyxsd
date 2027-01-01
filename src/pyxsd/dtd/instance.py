@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
@@ -39,7 +40,9 @@ from .model import (
     DoctypeInfo,
     DTDAttributeValue,
     DTDDependency,
+    DTDReference,
 )
+from .raw_attributes import read_raw_attributes
 from .reader import DTDReader, _ReaderRun
 from .resources import DTDInput, DTDResolver, canonical_uri
 
@@ -95,8 +98,8 @@ def _closure_key(
     return [(edge.canonical_uri, edge.sha256) for edge in dependencies]
 
 
-def parse_selected(
-    grammar: DTDSchema,
+def parse_instance(
+    grammar: DTDSchema | None,
     source: DTDInput,
     *,
     root: str | None,
@@ -107,18 +110,22 @@ def parse_selected(
     xml_policy: XmlParserPolicy | None,
     xml_limits: XmlLimits | None,
 ) -> DTDDocument:
-    reader = DTDReader(
-        resource_policy if resource_policy is not None else grammar._reader.resource_policy,
-        uri_resolver=uri_resolver if uri_resolver is not None else grammar._reader.uri_resolver,
-        limits=limits if limits is not None else grammar._reader.limits,
-    )
+    if grammar is not None:
+        if resource_policy is None:
+            resource_policy = grammar._reader.resource_policy
+        if uri_resolver is None:
+            uri_resolver = grammar._reader.uri_resolver
+        if limits is None:
+            limits = grammar._reader.limits
+    reader = DTDReader(resource_policy, uri_resolver=uri_resolver, limits=limits)
+    reader.require_support()
     budget = _Budget(reader.limits, "instance")
     parser_policy = xml_policy if xml_policy is not None else XmlParserPolicy.default()
     state = _ReaderRun(reader, budget, forbid_entities=parser_policy.forbid_entities)
     tree_limits = xml_limits if xml_limits is not None else XmlLimits()
     with policy_compilation(reader.resource_policy, root_read=is_root_read_source(source)):
         data, is_text = _read_instance(source, state, tree_limits)
-        instance = _SelectedInstance(
+        instance = _Instance(
             grammar,
             reader,
             state,
@@ -132,10 +139,10 @@ def parse_selected(
         return instance.parse(source)
 
 
-class _SelectedInstance:
+class _Instance:
     def __init__(
         self,
-        grammar: DTDSchema,
+        grammar: DTDSchema | None,
         reader: DTDReader,
         state: _ReaderRun,
         data: ResourceData,
@@ -154,6 +161,10 @@ class _SelectedInstance:
         self.expected_root = root
         self.allow_override = allow_override
         self.overridden = False
+        self.standalone = False
+        self.is_text = is_text
+        self.encoding = "utf-16" if data.content.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+        self.literals: dict[ET.Element, dict[str, str]] = {}
         self.doctype: DoctypeInfo | None = None
         self.depth = 0
         self.elements = 0
@@ -162,11 +173,11 @@ class _SelectedInstance:
         self.parser = parser
         parser.SetBase(data.source_id)
         parser.specified_attributes = True
-        self.parameter = state.configure(parser, data.source_id, 0, subset="internal")
+        self.parameter = state.configure(parser, data, 0, subset="internal")
         parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_ALWAYS)
         # Expat requires enabling this before parsing starts. All actual
         # resource selection is deferred to the gated external callback.
-        parser.UseForeignDTD(True)
+        parser.UseForeignDTD(grammar is not None)
         parser.StartDoctypeDeclHandler = self.start_doctype
         parser.ExternalEntityRefHandler = self.external
         parser.XmlDeclHandler = self.xml_declaration
@@ -176,7 +187,10 @@ class _SelectedInstance:
         parser.CommentHandler = self.tree.comment
         parser.ProcessingInstructionHandler = self.tree.pi
 
-    def xml_declaration(self, version: str | None, _encoding: str | None, _standalone: int) -> None:
+    def xml_declaration(self, version: str | None, encoding: str | None, standalone: int) -> None:
+        self.standalone = standalone == 1
+        if encoding and not self.is_text:
+            self.encoding = encoding
         if version not in (None, "1.0"):
             raise CapabilityUnavailable(
                 "dtd-xml-1-1-unsupported", f"DTD processing does not support XML {version}"
@@ -196,7 +210,7 @@ class _SelectedInstance:
                 location=location,
             )
         self.expected_root = name
-        if system is not None:
+        if system is not None and self.grammar is not None:
             authored = self.authored_identity(public, system)
             self.overridden = authored != self.grammar._root_identity
             if self.overridden and not self.allow_override:
@@ -232,6 +246,13 @@ class _SelectedInstance:
         offset = self.parser.CurrentByteIndex
         if self.data.content.startswith((b"%", b"\x00%"), offset):
             return self.parameter(context, base, system, public)
+        if self.grammar is None:
+            assert system is not None and self.doctype is not None
+            resources = self.state.resources
+            target = resources.mapping(public, system, self.data.source_id) or system
+            reference = DTDReference("external-subset", system, public, base, self.doctype.location)
+            data = resources.read(target, reference)
+            return self.state.parse(self.parser.ExternalEntityParserCreate(context), data, 0)
         if self.expected_root is None:
             raise DTDInputError("A root is required without a DOCTYPE", code="dtd-root-required")
         return self.selected_subset(context)
@@ -261,6 +282,7 @@ class _SelectedInstance:
             )
         child = parent.ExternalEntityParserCreate(context)
         child.SetBase(data.source_id)
+        child.XmlDeclHandler = None
         child.ExternalEntityRefHandler = partial(self.general_entity, child, depth + 1)
         active.add(identity)
         try:
@@ -274,6 +296,7 @@ class _SelectedInstance:
             active.remove(identity)
 
     def selected_subset(self, context: str | None) -> int:
+        assert self.grammar is not None
         resources = self.state.resources
         root_dependency = self.grammar.dependencies[0]
         start = len(resources.dependencies)
@@ -300,7 +323,21 @@ class _SelectedInstance:
         self.state.budget.consume(
             "max_expanded_characters", sum(len(value) for value in attributes.values())
         )
-        self.tree.start(name, attributes)
+        node = self.tree.start(name, attributes)
+        if (
+            self.standalone
+            and attributes
+            and self.data.content.startswith((b"<", b"\0<"), self.parser.CurrentByteIndex)
+        ):
+            self.literals[node] = {
+                a.name: a.value
+                for a in read_raw_attributes(
+                    self.data.content,
+                    self.parser.CurrentByteIndex,
+                    encoding=self.encoding,
+                    max_bytes=self.reader.limits.max_expanded_bytes,
+                )
+            }
 
     def end(self, name: str) -> None:
         self.tree.end(name)
@@ -319,16 +356,16 @@ class _SelectedInstance:
                 location=IssueLocation(self.data.source_id, ()),
             ) from exc
         tree = self.tree.close()
+        if self.grammar is None and self.doctype is None:
+            raise DTDInputError("a DOCTYPE is required", code="dtd-doctype-required")
         provenance = ParseProvenance(tree, self.data.source_id)
         location = provenance.source_location(tree)
         report = new_dtd_report(self.reader.limits)
-        report.metadata = {
-            "dtd_mode": "application-selected",
-            "dtd_external_subset_override": self.overridden,
-        }
+        report.metadata["dtd_external_subset_override"] = self.overridden
+        self.state.check_nesting(report)
         dependencies = tuple(self.state.resources.dependencies)
-        automata: Mapping[str, ContentAutomaton] = self.grammar._automata
-        if self.doctype is not None and self.doctype.has_internal_subset:
+        automata: Mapping[str, ContentAutomaton]
+        if self.grammar is None or (self.doctype is not None and self.doctype.has_internal_subset):
             composed: dict[str, ContentAutomaton] = {}
             declarations = validate_declarations(
                 tuple(self.state.events),
@@ -339,6 +376,7 @@ class _SelectedInstance:
             )
             automata = composed
         else:
+            automata = self.grammar._automata
             declarations = DeclarationSet(self.grammar.declarations.events, dependencies)
         if tree.tag != self.expected_root:
             report.add_error(
@@ -346,8 +384,23 @@ class _SelectedInstance:
                 code="dtd-root-mismatch",
                 location=location,
             )
-        _validate_content(tree, provenance, declarations, automata, report, self.state.budget)
-        attributes = _apply_attributes(tree, provenance, declarations, report, self.state.budget)
+        _validate_content(
+            tree,
+            provenance,
+            declarations,
+            automata,
+            report,
+            self.state.budget,
+            standalone=self.standalone,
+        )
+        attributes = _apply_attributes(
+            tree,
+            provenance,
+            declarations,
+            report,
+            self.state.budget,
+            literals=self.literals if self.standalone else None,
+        )
         _check_identity(attributes, declarations, report, self.state.budget)
         root = _LexicalDTDNode.from_etree(tree, source=location, base_uri=self.data.source_id)
         pending = [(tree, root)]
@@ -367,6 +420,8 @@ def _validate_content(
     automata: Mapping[str, ContentAutomaton],
     report: ValidationReport,
     budget: _Budget,
+    *,
+    standalone: bool = False,
 ) -> None:
     for element in tree.iter():
         if not isinstance(element.tag, str):
@@ -385,6 +440,17 @@ def _validate_content(
         kind = declaration.content.kind
         child_names = (child.tag for child in element if isinstance(child.tag, str))
         text = (element.text, *(child.tail for child in element))
+        if (
+            standalone
+            and declaration.source.external_markup
+            and kind not in {"empty", "mixed", "any"}
+            and any(chunk and re.search(r"[ \t\r\n]", chunk) for chunk in text)
+        ):
+            report.add_error(
+                "Whitespace depends on an external element declaration",
+                code="dtd-standalone-whitespace",
+                location=location,
+            )
         invalid_text = (
             bool(len(element)) or any(text)
             if kind == "empty"
@@ -458,12 +524,47 @@ def _check_attribute(attribute: DTDAttributeValue, report: ValidationReport) -> 
         )
 
 
+_PREDEFINED = {"lt": "<", "gt": ">", "amp": "&", "apos": "'", "quot": '"'}
+
+
+def _cdata_value(literal: str, declarations: DeclarationSet, budget: _Budget) -> str:
+    """Apply XML 3.3.3 before tokenized space folding, including nested entities."""
+    chunks: list[str] = []
+    pending = [iter(re.finditer(r"[^&]+|&([^;]+);", literal))]
+    while pending:
+        match = next(pending[-1], None)
+        if match is None:
+            pending.pop()
+            continue
+        token = match[1]
+        if token is None:
+            text = re.sub(r"[\t\r\n]", " ", match[0].replace("\r\n", "\n"))
+        elif token.startswith("#x"):
+            text = chr(int(token[2:], 16))
+        elif token.startswith("#"):
+            text = chr(int(token[1:]))
+        elif token in _PREDEFINED:
+            text = _PREDEFINED[token]
+        else:
+            budget.consume("max_entity_expansions")
+            budget.observe("max_entity_depth", len(pending))
+            value = declarations.entities["general", token].value
+            assert value is not None
+            pending.append(iter(re.finditer(r"[^&]+|&([^;]+);", value)))
+            continue
+        budget.consume("max_validation_steps", len(text))
+        chunks.append(text)
+    return "".join(chunks)
+
+
 def _apply_attributes(
     root: ET.Element,
     provenance: ParseProvenance,
     declarations: DeclarationSet,
     report: ValidationReport,
     budget: _Budget,
+    *,
+    literals: dict[ET.Element, dict[str, str]] | None = None,
 ) -> tuple[DTDAttributeValue, ...]:
     by_element: dict[str, list[AttributeDeclaration]] = defaultdict(list)
     for declaration in declarations.attributes.values():
@@ -484,6 +585,24 @@ def _apply_attributes(
                 declarations.attributes.get((element.tag, name)),
             )
             _check_attribute(attribute, report)
+            declared = attribute.declaration
+            if (
+                literals is not None
+                and declared is not None
+                and declared.type != "CDATA"
+                and declared.source.external_markup
+            ):
+                if element not in literals:
+                    raise DTDIncompleteError(
+                        "Missing standalone attribute literal in entity markup"
+                    )
+                if _cdata_value(literals[element][name], declarations, budget) != value:
+                    report.add_error(
+                        f"Normalization of {name!r} depends on an external declaration",
+                        code="dtd-standalone-normalization",
+                        location=attribute.location,
+                        related_locations=_related_attribute(declared),
+                    )
             attributes.append(attribute)
         for declaration in by_element.get(element.tag, ()):
             budget.consume("max_validation_steps")
@@ -499,6 +618,13 @@ def _apply_attributes(
                 )
             default = declaration.default
             if default is not None:
+                if literals is not None and declaration.source.external_markup:
+                    report.add_error(
+                        f"Default for {name!r} depends on an external declaration",
+                        code="dtd-standalone-default",
+                        location=location,
+                        related_locations=_related_attribute(declaration),
+                    )
                 budget.consume("max_expanded_characters", len(default))
                 attribute = DTDAttributeValue(
                     name, default, "default", replace(location, attribute=name), declaration

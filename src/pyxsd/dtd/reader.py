@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cache
@@ -128,17 +129,21 @@ class DTDReader:
             return None
         return canonical_uri(resolve_reference(target, base=base, resolve_symlinks=False))
 
+    def require_support(self) -> None:
+        """Reject an Expat build without working DTD callbacks."""
+        if not _has_dtd_support():
+            raise CapabilityUnavailable(
+                "dtd-expat-unavailable",
+                "The Python Expat runtime cannot read DTD declarations",
+            )
+
     def read_external(self, source: DTDInput, *, base_uri: str | None = None) -> DTDReadResult:
         """Read *source* and its external parameter-entity closure.
 
         :raises DTDSyntaxError: A resource contains malformed DTD markup.
         :raises DTDIncompleteError: A required resource or declaration was unavailable.
         """
-        if not _has_dtd_support():
-            raise CapabilityUnavailable(
-                "dtd-expat-unavailable",
-                "The Python Expat runtime cannot read DTD declarations",
-            )
+        self.require_support()
         state = _ReaderRun(self, _Budget(self.limits, "grammar"))
         return state.read(source, base_uri)
 
@@ -152,6 +157,16 @@ class _ReaderRun:
         self.events: list[DTDDeclaration] = []
         self.active: set[str] = set()
         self.forbid_entities = forbid_entities
+        self.split_declaration: IssueLocation | None = None
+        self.parameters: dict[str, str] = {}
+
+    def check_nesting(self, report: ValidationReport) -> None:
+        if self.split_declaration is not None:
+            report.add_error(
+                "A declaration crosses a parameter entity boundary",
+                code="dtd-declaration-pe-nesting",
+                location=self.split_declaration,
+            )
 
     def read(self, source: DTDInput, base_uri: str | None) -> DTDReadResult:
         parent = expat.ParserCreate()
@@ -177,6 +192,7 @@ class _ReaderRun:
         dependencies = tuple(self.resources.dependencies)
         report = new_dtd_report(self.budget.limits)
         report.phase = "schema"
+        self.check_nesting(report)
         return DTDReadResult(
             DeclarationSet(tuple(self.events), dependencies), dependencies, report, stream_root
         )
@@ -189,9 +205,15 @@ class _ReaderRun:
         self.active.add(identity)
         try:
             parser.SetBase(name)
-            self.configure(parser, name, depth)
+            parser.XmlDeclHandler = None
+            self.configure(parser, data, depth)
             return parser.Parse(data.content, True)
         except expat.ExpatError as exc:
+            if exc.code == expat.errors.codes[
+                expat.errors.XML_ERROR_INCOMPLETE_PE
+            ] and data.content.startswith((b"%", b"\0%"), parser.ErrorByteIndex):
+                self.split_declaration = IssueLocation(name, ())
+                return 1
             raise DTDSyntaxError(
                 f"{name}:{exc.lineno}:{exc.offset + 1}: {exc}",
                 location=IssueLocation(name, ()),
@@ -202,11 +224,13 @@ class _ReaderRun:
     def configure(
         self,
         parser: expat.XMLParserType,
-        name: str,
+        data: ResourceData,
         depth: int,
         *,
         subset: Literal["internal", "external"] = "external",
     ) -> Callable[[str | None, str | None, str | None, str | None], int]:
+        name = data.source_id
+
         def origin() -> DTDSource:
             self.budget.consume("max_declarations")
             return DTDSource(
@@ -216,6 +240,8 @@ class _ReaderRun:
                 parser.CurrentByteIndex,
                 parser.CurrentLineNumber,
                 parser.CurrentColumnNumber + 1,
+                subset == "internal"
+                and data.content.startswith((b"%", b"\0%"), parser.CurrentByteIndex),
             )
 
         def external(
@@ -239,6 +265,15 @@ class _ReaderRun:
 
         def element(element_name: str, particle: _Particle) -> None:
             source = origin()
+            # Expat emits the model at its final particle. A PE supplying
+            # the closing '>' alone can escape XML_ERROR_INCOMPLETE_PE.
+            closing = re.compile(rb"(?:\)[*+?]?|EMPTY|ANY)?\s*%([^;]+);").match(
+                data.content, parser.CurrentByteIndex
+            )
+            if closing:
+                value = self.parameters.get(closing[1].decode("utf-8", "replace"), "")
+                if ">" in value and "<" not in value:
+                    self.split_declaration = source.location
             self.events.append(
                 ElementDeclaration(element_name, self.content_model(particle), source)
             )
@@ -278,6 +313,8 @@ class _ReaderRun:
             form: EntityForm
             if value is not None:
                 form = "internal"
+                if parameter:
+                    self.parameters.setdefault(entity_name, value)
                 self.budget.consume("max_expanded_characters", len(value))
             else:
                 form = "external-parsed" if notation is None else "unparsed"

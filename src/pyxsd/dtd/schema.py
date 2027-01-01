@@ -122,13 +122,13 @@ class DTDSchema:
         the explicit override is enabled. Each parse gets a fresh overlay.
         The same schema cannot be parsed concurrently or reentrantly.
         """
-        from .instance import parse_selected
+        from .instance import parse_instance
 
         self.require_valid()
         if not self._guard.acquire(blocking=False):
             raise RuntimeError("this DTDSchema is already parsing a document")
         try:
-            return parse_selected(
+            return parse_instance(
                 self,
                 source,
                 root=root,
