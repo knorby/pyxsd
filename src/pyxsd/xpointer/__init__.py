@@ -8,8 +8,10 @@ from pyxsd.xpointer._framework import (
     XPointerLimitError,
     select,
 )
+from pyxsd.xpointer._ids import IdEvidence
 
 __all__ = [
+    "IdEvidence",
     "PartObservation",
     "PointerLimits",
     "PointerProfile",

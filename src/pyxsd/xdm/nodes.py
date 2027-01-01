@@ -647,7 +647,7 @@ class _Builder:
         kind = type_name.strip().upper()
         if kind not in {"ID", "IDREF", "IDREFS"}:
             return
-        self._attlist_types[(_local_dtd_name(element_name), _local_dtd_name(attribute_name))] = kind
+        self._attlist_types[(element_name, attribute_name)] = kind
 
     def start_doctype(
         self,
@@ -717,7 +717,11 @@ class _Builder:
             if name.clark == f"{{{XML_NS}}}id":
                 id_kind = "ID"
             else:
-                id_kind = self._attlist_types.get((expanded.local, name.local))
+                element_name = (
+                    f"{expanded.prefix}:{expanded.local}" if expanded.prefix else expanded.local
+                )
+                attribute_name = f"{name.prefix}:{name.local}" if name.prefix else name.local
+                id_kind = self._attlist_types.get((element_name, attribute_name))
             attribute = self._new_node(
                 NodeKind.ATTRIBUTE,
                 parent=element,
@@ -945,17 +949,6 @@ def _decode_name(raw_name: str) -> _ExpandedName:
 
 def _namespace_sort_key(prefix: str) -> tuple[bool, str]:
     return (prefix != "", prefix)
-
-
-def _local_dtd_name(name: str) -> str:
-    """The local part of one DTD declaration name.
-
-    Expat reports ATTLIST names as authored, without namespace expansion.
-    ID/IDREF attributes in real documents are unqualified; a prefixed
-    declaration loses its prefix here so the same attribute still matches the
-    element whose expanded name the XML parser reports.
-    """
-    return name.rpartition(":")[2]
 
 
 def _apply_xml_base(parent_base: str | None, xml_base: str | None) -> str | None:

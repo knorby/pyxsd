@@ -1,11 +1,12 @@
 """XPointer Framework syntax and ordered scheme evaluation."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields
 from typing import Literal
 
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
+from pyxsd.xpointer._ids import IdEvidence, _IdIndex
 
 PointerProfile = Literal["standard", "xpath"]
 _WS = " \t\r\n"
@@ -67,6 +68,7 @@ class Selection:
     status: Literal["selected", "no-target", "invalid"]
     winning_part: int | None = None
     parts: tuple[PartObservation, ...] = ()
+    ids: tuple[IdEvidence, ...] = ()
 
 
 class _SyntaxError(ValueError):
@@ -119,11 +121,25 @@ def _parse(pointer: str, limits: PointerLimits) -> list[tuple[str, str]]:
     return parts
 
 
-def _element(document: XdmDocument, data: str, charge: Callable[[int], None]) -> XdmNode | None:
-    if _CHILD_SEQUENCE.fullmatch(data) is None:
-        return None
+def _element(
+    document: XdmDocument, data: str, ids: _IdIndex, charge: Callable[[int], None]
+) -> tuple[XdmNode | None, tuple[IdEvidence, ...]]:
+    name, separator, tail = data.partition("/")
+    sequence = f"/{tail}" if separator else ""
+    if sequence and _CHILD_SEQUENCE.fullmatch(sequence) is None:
+        return None, ()
+    evidence: tuple[IdEvidence, ...] = ()
     node: XdmNode = document
-    for position in data[1:].split("/"):
+    if name:
+        if _NCNAME.fullmatch(name) is None:
+            return None, ()
+        evidence = ids.matching(name)
+        if not evidence:
+            return None, ()
+        node = evidence[0].element
+    elif not sequence:
+        return None, ()
+    for position in sequence.split("/")[1:]:
         needed = 0
         for child in node.children:
             charge(1)
@@ -133,8 +149,8 @@ def _element(document: XdmDocument, data: str, charge: Callable[[int], None]) ->
                     node = child
                     break
         else:
-            return None
-    return node
+            return None, evidence
+    return node, evidence
 
 
 def _bind(data: str, namespaces: dict[str, str]) -> str:
@@ -153,12 +169,16 @@ def _select(
     pointer: str,
     *,
     limits: PointerLimits,
+    ids: _IdIndex,
     charge: Callable[[int], None],
 ) -> Selection:
     _limit("max_bytes", limits.max_bytes, len(pointer))
     _limit("max_bytes", limits.max_bytes, len(pointer.encode("utf-8")))
     charge(len(pointer))
     if _NCNAME.fullmatch(pointer):
+        matching = ids.matching(pointer)
+        if matching:
+            return Selection((matching[0].element,), "selected", ids=matching)
         return Selection((), "no-target")
     try:
         parts = _parse(pointer, limits)
@@ -166,12 +186,16 @@ def _select(
         return Selection((), "invalid")
     namespaces = {"xml": _XML}
     observations: list[PartObservation] = []
+    evidence: list[IdEvidence] = []
     for position, (scheme, data) in enumerate(parts, 1):
         if scheme == "element":
-            node = _element(document, data, charge)
+            node, examined = _element(document, data, ids, charge)
+            evidence.extend(examined)
             if node is not None:
                 observations.append(PartObservation(position, scheme, "selected", "element"))
-                return Selection((node,), "selected", position, tuple(observations))
+                return Selection(
+                    (node,), "selected", position, tuple(observations), tuple(evidence)
+                )
             observation = PartObservation(position, scheme, "no-target", "element-not-found")
         elif scheme == "xmlns":
             observation = PartObservation(position, scheme, "context", _bind(data, namespaces))
@@ -182,7 +206,7 @@ def _select(
             )
             observation = PartObservation(position, scheme, "unsupported", reason)
         observations.append(observation)
-    return Selection((), "no-target", parts=tuple(observations))
+    return Selection((), "no-target", parts=tuple(observations), ids=tuple(evidence))
 
 
 def select(
@@ -191,6 +215,7 @@ def select(
     *,
     profile: PointerProfile = "xpath",
     limits: PointerLimits | None = None,
+    ids: Iterable[IdEvidence] = (),
 ) -> Selection:
     """Select nodes in an existing XDM document without reading resources.
 
@@ -208,4 +233,6 @@ def select(
         work += units
         _limit("max_work", limits.max_work, work)
 
-    return _select(document, pointer, limits=limits, charge=charge)
+    return _select(
+        document, pointer, limits=limits, ids=_IdIndex(document, ids, charge), charge=charge
+    )
