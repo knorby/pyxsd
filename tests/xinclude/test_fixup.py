@@ -91,6 +91,17 @@ def test_namespace_reset_for_unqualified_include_and_empty_pi():
     assert result.origin(chapter) is None
 
 
+def test_selected_element_keeps_its_own_language():
+    result = _book(
+        '<xi:include href="chapter"/>',
+        {"chapter": b'<chapter xml:lang="fr"/>'},
+        root='xml:lang="en"',
+    )
+    attribute = result.document.root_element.children[0].attribute(XML + "lang")
+    assert attribute.string_value == "fr"
+    assert result.origin(attribute).generated is None
+
+
 def test_output_budget_does_not_escape_large_text_all_at_once(monkeypatch):
     def bounded_escape(value, entities):
         assert len(value) <= 16 * 1024

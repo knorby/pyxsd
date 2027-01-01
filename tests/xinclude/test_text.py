@@ -63,6 +63,7 @@ def test_literal_text_decoding_is_strict():
         ("char=6,", "\n\u00e9", ()),
         ("char=99,", "", ()),
         ("line=0", "", ()),
+        ("example=0,1", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
         ("char=3,2", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
         ("char=987654321,123456789", "a\r\nb\rc\n\u00e9", ("ignored-text-fragment",)),
         ("line=0,1;length=8", "a\r\n", ("unverified-fragment-integrity",)),
@@ -81,6 +82,23 @@ def test_xinclude_11_non_mime_xml_recognizes_bom_and_encoded_markup(encoding):
     xml = "<chapter>caf\u00e9</chapter>"
     result = _include('href="entry" parse="text" encoding="ascii"', xml.encode(encoding))
     assert result.document.root_element.string_value == xml
+
+
+def test_xinclude_10_xml_media_without_charset_recognizes_bom():
+    class Reader:
+        def authorize(self, request):
+            return AuthorizedResource(request.uri, request.uri)
+
+        @contextmanager
+        def open(self, grant):
+            with BytesIO("<p>caf\u00e9</p>".encode("utf-16")) as stream:
+                yield ResourceStream(stream, media_type="application/xml")
+
+    source = Source(
+        f'<book xmlns:xi="{XI}"><xi:include href="entry" parse="text"/></book>'.encode(), URI
+    )
+    result = compose(source, version="1.0", reader=Reader())
+    assert result.document.root_element.string_value == "<p>caf\u00e9</p>"
 
 
 def test_same_document_text_uses_original_bytes():

@@ -118,6 +118,26 @@ def test_supplied_resource_content_requires_bytes():
         compose(source, version="1.1", resources={"https://book.example/part": "<p/>"})
 
 
+def test_acquisition_io_failure_activates_fallback():
+    from pyxsd.xinclude import AuthorizedResource, Source, compose
+
+    class Reader:
+        def authorize(self, request):
+            return AuthorizedResource(request.uri, request.uri)
+
+        def open(self, grant):
+            raise FileNotFoundError("Resource vanished after authorization")
+
+    source = Source(
+        b'<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="part">'
+        b"<xi:fallback><safe/></xi:fallback></xi:include></r>",
+        uri="https://book.example/root",
+    )
+    result = compose(source, version="1.1", reader=Reader())
+    assert result.document.root_element.children[0].name == "safe"
+    assert result.trace[0].reason == "resource-unavailable"
+
+
 def test_iri_and_escaped_fragment_data():
     from pyxsd.xinclude._resources import _request
 

@@ -45,7 +45,19 @@ def test_union_is_unique_and_in_document_order():
 
 @pytest.mark.parametrize(
     "expression",
-    ["$x", "doc('x')", "collection()", "here()", "1", "()", "/nope", "1, 2", "/p:r", "2 * 3"],
+    [
+        "$x",
+        "doc('x')",
+        "collection()",
+        "here()",
+        "1",
+        "()",
+        "/nope",
+        "1, 2",
+        "/p:r",
+        "/p:*",
+        "2 * 3",
+    ],
 )
 def test_xpath_unsupported_or_empty_results_try_next_part(expression):
     document = XdmDocument.parse(b"<r/>")
@@ -57,6 +69,12 @@ def test_standard_profile_skips_xpath():
     result = select(document, "xpath(/r)element(/1)", profile="standard")
     assert result.winning_part == 2
     assert result.parts[0].outcome == "unsupported"
+
+
+def test_xpath_selects_namespace_nodes_and_indexes_multiple_ids():
+    document = XdmDocument.parse(b'<r xmlns:p="urn:p"><a xml:id="a"/><b xml:id="b"/></r>')
+    assert select(document, "xpath(/r/namespace::p)").nodes[0].string_value == "urn:p"
+    assert select(document, "xpath(id('b a a'))").nodes == document.root_element.children
 
 
 def test_work_is_charged_inside_predicates():
