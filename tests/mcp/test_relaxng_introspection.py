@@ -220,7 +220,7 @@ def test_capabilities_add_schema_languages_without_changing_old_keys(tmp_path):
                     },
                 },
             }
-            assert list(data) == [*expected, "schema_languages", "xslt", "extensions"]
+            assert list(data) == [*expected, "schema_languages", "xinclude", "xslt", "extensions"]
             assert {key: data[key] for key in expected} == expected
 
             languages = data["schema_languages"]

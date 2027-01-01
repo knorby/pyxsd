@@ -89,13 +89,32 @@ def test_limits_and_integrity_are_abort_not_unavailable():
         )
 
 
-@pytest.mark.parametrize("href", ["a.xml#", "a%G0", "https://[bad"])
+@pytest.mark.parametrize("href", ["a.xml#", "a%G0", "https://[bad", "a\n.xml"])
 def test_bad_href_is_fatal(href):
     from pyxsd.xinclude import XIncludeError
     from pyxsd.xinclude._resources import _request
 
     with pytest.raises(XIncludeError):
         _request(href, "https://books.example/book.xml", "1.1")
+
+
+def test_absolute_http_reference_requires_host():
+    from pyxsd.xinclude import XIncludeError
+    from pyxsd.xinclude._resources import _request
+
+    with pytest.raises(XIncludeError, match="Invalid XInclude resource URI"):
+        _request("https:/absent", None, "1.1")
+
+
+def test_supplied_resource_content_requires_bytes():
+    from pyxsd.xinclude import Source, compose
+
+    source = Source(
+        b'<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="part"/></r>',
+        uri="https://book.example/root",
+    )
+    with pytest.raises(TypeError, match="contain bytes"):
+        compose(source, version="1.1", resources={"https://book.example/part": "<p/>"})
 
 
 def test_iri_and_escaped_fragment_data():

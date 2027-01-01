@@ -68,3 +68,36 @@ def test_raw_path_string_is_not_a_source():
 
     with pytest.raises(TypeError, match="Source"):
         inspect("missing.xml", version="1.1")
+
+
+def test_inspection_preserves_edition_specific_markup_findings():
+    from pyxsd.xinclude import Source, inspect
+
+    source = Source(
+        f'<r xmlns:xi="{XI}"><xi:include href="part" fragid="a"><xi:unknown/>'
+        "</xi:include></r>".encode()
+    )
+    assert inspect(source, version="1.0")[0].issues == (
+        "invalid-include-child",
+        "ignored-1.1-attributes",
+    )
+    assert inspect(source, version="1.1")[0].issues == ("invalid-include-child",)
+
+
+def test_invalid_public_configuration_fails_before_processing():
+    from pyxsd.xinclude import Source, XIncludeLimits, compose, inspect
+
+    source = Source(b"<r/>")
+    with pytest.raises(TypeError, match="bytes"):
+        Source("<r/>")
+    with pytest.raises(ValueError, match="absolute"):
+        Source(b"<r/>", uri="relative.xml")
+    with pytest.raises(TypeError, match="PointerLimits"):
+        XIncludeLimits(pointer=1)
+    with pytest.raises(ValueError, match="max_work"):
+        XIncludeLimits(max_work=0)
+    for processor in (compose, inspect):
+        with pytest.raises(ValueError, match="unknown XInclude version"):
+            processor(source, version="2.0")
+    with pytest.raises(ValueError, match="unknown pointer profile"):
+        compose(source, version="1.1", profile="other")
