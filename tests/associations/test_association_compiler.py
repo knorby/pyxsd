@@ -160,6 +160,27 @@ def rich_policy():
 # -- settings surface --------------------------------------------------------------------
 
 
+def test_explicit_dtd_media_authorizes_only_enabled_candidate_checks():
+    from pyxsd.pipeline import AssociationPlanCompiler, Validity
+    from pyxsd.pipeline.executor import execute_plan
+
+    document = document_with_uris(f'<?xml-model href="{MAIN}" type="application/xml-dtd"?><root/>')
+    compiler, policy = counting_compiler({MAIN: b"<!ELEMENT root EMPTY>"})
+    assert not compiler.compile(document).validations
+    assert policy.reads == []
+    program = compiler.compile(document, settings=AssociationSettings(hints=HintMode.ADDITIVE))
+    (validation,) = program.validations
+    assert validation.language == "dtd"
+    assert validation.provenance.root_element is None
+    plan = AssociationPlanCompiler(resource_policy=policy).compile(program, document=document)
+    result = execute_plan(plan, document)
+    assert result.validity is Validity.VALID
+    assert [purpose for _, _, purpose in policy.reads] == ["schema-hint", "schema-hint"]
+    report = result.native_reports[validation.id][0]
+    assert report.metadata["dtd_mode"] == "application-selected"
+    assert report.metadata["dtd_id_scope"] == "candidate"
+
+
 def test_settings_defaults_are_inspect_without_document_catalogs():
     settings = AssociationSettings()
     assert settings.hints is HintMode.INSPECT
@@ -393,7 +414,7 @@ def test_caller_oasis_resolver_wins_over_document_catalogs(xml_document):
 @pytest.mark.parametrize("mode", [HintMode.ADDITIVE, HintMode.DOCUMENT])
 def test_selected_unsupported_validation_raises(xml_document, mode):
     compiler, policy = counting_compiler()
-    doc = xml_document(f'<?xml-model href="{MAIN}" type="application/xml-dtd"?><root/>')
+    doc = xml_document(f'<?xml-model href="{MAIN}" type="application/x-unknown"?><root/>')
     with pytest.raises(AssociationResolutionError) as caught:
         compiler.compile(doc, settings=AssociationSettings(hints=mode))
     error = caught.value

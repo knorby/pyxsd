@@ -105,6 +105,8 @@ def test_default_group_decisions_explain_grouped_exclusions(xml_document):
         (f'href="s.xsd" schematypens="{XSD_NS}"', "xsd"),
         (f'href="s.rng" schematypens="{RNG_NS}"', "rng"),
         (f'href="s.rnc" type="{RNC_MEDIA_TYPE}"', "rnc"),
+        ('href="s" type="application/xml-dtd"', "dtd"),
+        ('href="s.dtd"', None),
         (f'href="s.sch" schematypens="{SCHEMATRON_NS}"', "schematron"),
         (f'href="s.sch" schematypens="{LEGACY_SCHEMATRON_NS}"', "schematron"),
         (f'href="s.nvdl" schematypens="{NVDL_NS}"', "nvdl"),
@@ -155,12 +157,12 @@ def test_bare_xml_with_normalized_media_type_is_supported(xml_document):
         assert model.supported is True
 
 
-def test_dtd_media_type_remains_visible_but_unsupported(xml_document):
+def test_dtd_media_type_is_supported_without_a_schema_namespace(xml_document):
     report = discover(xml_document('<?xml-model href="s.dtd" type="application/xml-dtd"?><root/>'))
     assert [a.href for a in report.xml_models] == ["s.dtd"]
     model = report.xml_models[0]
-    assert infer_declared_language(model) is None
-    assert model.supported is False
+    assert infer_declared_language(model) == "dtd"
+    assert model.supported is True
     assert report.issues == ()
 
 

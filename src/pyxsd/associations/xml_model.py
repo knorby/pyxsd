@@ -29,7 +29,12 @@ from pyxsd.associations.model import (
     XmlModelAssociation,
 )
 from pyxsd.locations import IssueLocation
-from pyxsd.media_types import RNC_MEDIA_TYPES, XML_MEDIA_TYPES, normalize_media_type
+from pyxsd.media_types import (
+    DTD_MEDIA_TYPES,
+    RNC_MEDIA_TYPES,
+    XML_MEDIA_TYPES,
+    normalize_media_type,
+)
 from pyxsd.namespaces import XSD_NS
 
 __all__ = [
@@ -89,6 +94,7 @@ _KNOWN_PSEUDO_ATTRIBUTES = frozenset(
 #: is known not to declare a supported schema language.
 _MEDIA_LANGUAGES: Mapping[str, SchemaLanguage | None] = {
     **dict.fromkeys(RNC_MEDIA_TYPES, "rnc"),
+    **dict.fromkeys(DTD_MEDIA_TYPES, "dtd"),
     **dict.fromkeys(XML_MEDIA_TYPES, None),
 }
 
@@ -113,7 +119,8 @@ def media_language_evidence(value: str | None) -> MediaLanguageEvidence:
     """Classify one media type through the shared evidence table.
 
     RELAX NG compact types (including the ``application/x-rnc`` alias)
-    declare ``rnc``.  Generic XML types (``application/xml`` and
+    declare ``rnc``. ``application/xml-dtd`` declares ``dtd``.
+    Generic XML types (``application/xml`` and
     ``text/xml``, with any parameters or case) and a missing type are the
     explicit undetermined state: supported, but with no declared language.
     Every other type is unsupported.
