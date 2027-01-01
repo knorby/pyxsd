@@ -1,0 +1,10 @@
+{
+  "release": "xmlts20130923",
+  "outside_profile": ["XML1.1", "NS1.0", "NS1.1"],
+  "exclusions": {
+    "invalid--002": "proper-group-pe-nesting",
+    "ibm-invalid-P49-ibm49i01.xml": "proper-group-pe-nesting",
+    "ibm-invalid-P50-ibm50i01.xml": "proper-group-pe-nesting",
+    "ibm-invalid-P51-ibm51i01.xml": "proper-group-pe-nesting"
+  }
+}

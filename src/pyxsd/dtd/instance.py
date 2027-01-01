@@ -28,11 +28,10 @@ from ..resource_policy import (
 from ..resource_refs import require_local_reference, resolve_reference
 from ..validation import ValidationReport
 from ..xml_policy import XmlLimits, XmlParserPolicy, XmlTreeLimitError
-from ..xsd_data_types import NMTOKEN, Name
 from .automata import ContentAutomaton
 from .document import DTDDocument, _LexicalDTDNode
 from .errors import DTDIncompleteError, DTDInputError, DTDSyntaxError
-from .grammar import validate_declarations
+from .grammar import _valid_attribute_value, validate_declarations
 from .limits import DTDLimits, _Budget, new_dtd_report
 from .model import (
     AttributeDeclaration,
@@ -43,7 +42,7 @@ from .model import (
     DTDReference,
 )
 from .raw_attributes import read_raw_attributes
-from .reader import DTDReader, _ReaderRun
+from .reader import DTDReader, _ReaderRun, _text_declaration
 from .resources import DTDInput, DTDResolver, canonical_uri
 
 if TYPE_CHECKING:
@@ -169,6 +168,9 @@ class _Instance:
         self.depth = 0
         self.elements = 0
         self.tree = ET.TreeBuilder(insert_comments=True, insert_pis=True)
+        self.open_elements: list[tuple[ET.Element, int]] = []
+        self.character_markup: set[ET.Element] = set()
+        self.nonempty: set[ET.Element] = set()
         parser = expat.ParserCreate(encoding="UTF-8" if is_text else None)
         self.parser = parser
         parser.SetBase(data.source_id)
@@ -184,14 +186,19 @@ class _Instance:
         parser.StartElementHandler = self.start
         parser.EndElementHandler = self.end
         parser.CharacterDataHandler = self.text
+        parser.StartCdataSectionHandler = self.cdata
         parser.CommentHandler = self.tree.comment
-        parser.ProcessingInstructionHandler = self.tree.pi
+        parser.ProcessingInstructionHandler = lambda name, text: self.tree.pi(
+            state.names.restore(name), text
+        )
 
     def xml_declaration(self, version: str | None, encoding: str | None, standalone: int) -> None:
         self.standalone = standalone == 1
         if encoding and not self.is_text:
             self.encoding = encoding
-        if version not in (None, "1.0"):
+            if self.data.content.startswith(b"\xef\xbb\xbf") and encoding.lower() != "utf-8":
+                raise DTDSyntaxError("XML declaration conflicts with UTF-8 byte order mark")
+        if version == "1.1":
             raise CapabilityUnavailable(
                 "dtd-xml-1-1-unsupported", f"DTD processing does not support XML {version}"
             )
@@ -202,6 +209,7 @@ class _Instance:
         if self.policy.forbid_dtd:
             raise ResourcePolicyError("XML DOCTYPE declarations are forbidden")
         location = IssueLocation(self.data.source_id, ())
+        name = self.state.names.restore(name)
         self.doctype = DoctypeInfo(name, system, public, bool(internal), location)
         if self.expected_root is not None and self.expected_root != name:
             raise DTDInputError(
@@ -282,11 +290,11 @@ class _Instance:
             )
         child = parent.ExternalEntityParserCreate(context)
         child.SetBase(data.source_id)
-        child.XmlDeclHandler = None
+        child.XmlDeclHandler = _text_declaration
         child.ExternalEntityRefHandler = partial(self.general_entity, child, depth + 1)
         active.add(identity)
         try:
-            return child.Parse(data.content, True)
+            return child.Parse(self.state.names.prepare(data.content), True)
         except expat.ExpatError as exc:
             raise DTDSyntaxError(
                 f"{data.source_id}:{exc.lineno}:{exc.offset + 1}: {exc}",
@@ -323,7 +331,11 @@ class _Instance:
         self.state.budget.consume(
             "max_expanded_characters", sum(len(value) for value in attributes.values())
         )
-        node = self.tree.start(name, attributes)
+        restore = self.state.names.restore
+        node = self.tree.start(
+            restore(name), {restore(key): value for key, value in attributes.items()}
+        )
+        self.open_elements.append((node, self.parser.CurrentByteIndex))
         if (
             self.standalone
             and attributes
@@ -340,16 +352,34 @@ class _Instance:
             }
 
     def end(self, name: str) -> None:
-        self.tree.end(name)
+        element, start = self.open_elements.pop()
+        # A reference to an empty entity leaves no text or child callback.
+        # The gap between the two tags still records the reference.
+        if not len(element) and not element.text:
+            end = self.parser.CurrentByteIndex
+            if self.data.content[start:end].rstrip(b"\0").endswith(b";"):
+                self.nonempty.add(element)
+        self.tree.end(self.state.names.restore(name))
         self.depth -= 1
+
+    def cdata(self) -> None:
+        self.character_markup.add(self.open_elements[-1][0])
 
     def text(self, value: str) -> None:
         self.state.budget.consume("max_expanded_characters", len(value))
+        offset = self.parser.CurrentByteIndex
+        if self.data.content.startswith(b"&", offset):
+            reference = re.compile(rb"&([^;]+);").match(self.data.content, offset)
+            if reference and (
+                reference[1].startswith(b"#")
+                or reference[1].decode("utf-8", "replace") in self.state.character_references
+            ):
+                self.character_markup.add(self.open_elements[-1][0])
         self.tree.data(value)
 
     def parse(self, source: DTDInput) -> DTDDocument:
         try:
-            self.parser.Parse(self.data.content, True)
+            self.parser.Parse(self.state.names.prepare(self.data.content), True)
         except expat.ExpatError as exc:
             raise DTDSyntaxError(
                 f"{self.data.source_id}:{exc.lineno}:{exc.offset + 1}: {exc}",
@@ -392,6 +422,8 @@ class _Instance:
             report,
             self.state.budget,
             standalone=self.standalone,
+            character_markup=self.character_markup,
+            nonempty=self.nonempty,
         )
         attributes = _apply_attributes(
             tree,
@@ -422,6 +454,8 @@ def _validate_content(
     budget: _Budget,
     *,
     standalone: bool = False,
+    character_markup: set[ET.Element] | frozenset[ET.Element] = frozenset(),
+    nonempty: set[ET.Element] | frozenset[ET.Element] = frozenset(),
 ) -> None:
     for element in tree.iter():
         if not isinstance(element.tag, str):
@@ -452,10 +486,13 @@ def _validate_content(
                 location=location,
             )
         invalid_text = (
-            bool(len(element)) or any(text)
+            bool(len(element)) or any(text) or element in nonempty or element in character_markup
             if kind == "empty"
             else kind not in {"mixed", "any"}
-            and any(chunk and chunk.strip(" \t\r\n") for chunk in text)
+            and (
+                element in character_markup
+                or any(chunk and chunk.strip(" \t\r\n") for chunk in text)
+            )
         )
         if invalid_text or not automaton.accepts(child_names, budget=budget):
             report.add_error(
@@ -463,25 +500,6 @@ def _validate_content(
                 code="dtd-element-content",
                 location=location,
             )
-
-
-_NAME_TYPES = {"ID", "IDREF", "ENTITY"}
-_NAME_LIST_TYPES = {"IDREFS", "ENTITIES"}
-
-
-def _valid_attribute_value(declaration: AttributeDeclaration, value: str) -> bool:
-    kind = declaration.type
-    if kind == "CDATA":
-        return True
-    if kind in {"ENUMERATION", "NOTATION"}:
-        return value in declaration.values
-    if kind in _NAME_TYPES:
-        return Name._pattern.fullmatch(value) is not None
-    if kind in _NAME_LIST_TYPES:
-        return all(Name._pattern.fullmatch(token) for token in value.split(" "))
-    if kind == "NMTOKEN":
-        return NMTOKEN._pattern.fullmatch(value) is not None
-    return all(NMTOKEN._pattern.fullmatch(token) for token in value.split(" "))
 
 
 def _related_attribute(declaration: AttributeDeclaration) -> tuple[IssueLocation, ...]:

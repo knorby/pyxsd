@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from ..validation import ValidationReport
+from ..xsd_data_types import NMTOKEN, Name
 from .automata import ContentAutomaton, _AmbiguousContent
 from .limits import _Budget
 from .model import (
+    AttributeDeclaration,
     DeclarationSet,
     DTDDeclaration,
     DTDDependency,
@@ -94,10 +96,8 @@ def _check_attributes(
                     )
         if len(attribute.values) != len(set(attribute.values)):
             _finding(report, attribute, "dtd-duplicate-token", "Repeated attribute value token")
-        if (
-            attribute.values
-            and attribute.default is not None
-            and attribute.default not in attribute.values
+        if attribute.default is not None and not _valid_attribute_value(
+            attribute, attribute.default
         ):
             _finding(report, attribute, "dtd-attribute-default", "Default is not an allowed value")
     for entity in declarations.entities.values():
@@ -109,6 +109,21 @@ def _check_attributes(
                 "dtd-undeclared-notation",
                 f"Undeclared notation {entity.notation!r}",
             )
+
+
+def _valid_attribute_value(declaration: AttributeDeclaration, value: str) -> bool:
+    kind = declaration.type
+    if kind == "CDATA":
+        return True
+    if kind in {"ENUMERATION", "NOTATION"}:
+        return value in declaration.values
+    if kind in {"ID", "IDREF", "ENTITY"}:
+        return Name._pattern.fullmatch(value) is not None
+    if kind in {"IDREFS", "ENTITIES"}:
+        return all(Name._pattern.fullmatch(token) for token in value.split(" "))
+    if kind == "NMTOKEN":
+        return NMTOKEN._pattern.fullmatch(value) is not None
+    return all(NMTOKEN._pattern.fullmatch(token) for token in value.split(" "))
 
 
 def _finding(report: ValidationReport, event: DTDDeclaration, code: str, message: str) -> None:
