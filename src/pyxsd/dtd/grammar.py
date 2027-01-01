@@ -10,6 +10,7 @@ from .limits import _Budget
 from .model import (
     DeclarationSet,
     DTDDeclaration,
+    DTDDependency,
     ElementDeclaration,
     NotationDeclaration,
 )
@@ -20,9 +21,11 @@ def validate_declarations(
     *,
     report: ValidationReport,
     budget: _Budget,
+    automata: dict[str, ContentAutomaton] | None = None,
+    dependencies: tuple[DTDDependency, ...] = (),
 ) -> DeclarationSet:
     """Record grammar findings and preserve the first-effective declarations."""
-    declarations = DeclarationSet(tuple(events))
+    declarations = DeclarationSet(tuple(events), dependencies)
     elements: set[str] = set()
     notations: set[str] = set()
     for event in declarations.events:
@@ -40,9 +43,12 @@ def validate_declarations(
     declared_names = frozenset(declarations.elements)
     for element in declarations.elements.values():
         try:
-            ContentAutomaton.compile(element.content, declared_names, budget=budget)
+            machine = ContentAutomaton.compile(element.content, declared_names, budget=budget)
         except _AmbiguousContent as exc:
             _finding(report, element, "dtd-nondeterministic-content", str(exc))
+        else:
+            if automata is not None:
+                automata[element.name] = machine
     return declarations
 
 
