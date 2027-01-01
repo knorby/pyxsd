@@ -173,3 +173,36 @@ def test_known_notation_reference_cannot_silently_lose_declarations():
     assert caught.value.code == "unrepresentable-declarations"
     result = _compose('<xi:include href="chapter" xpointer="element(/1/2)"/>', {"chapter": chapter})
     assert result.document.root_element.children[0].name == "plain"
+
+
+def test_external_loop_is_reported_at_attempt_that_repeats_resource():
+    with pytest.raises(XIncludeError) as caught:
+        _compose(
+            '<xi:include href="a"/>',
+            {
+                "a": f'<a xmlns:xi="{XI}"><xi:include href="b"/></a>'.encode(),
+                "b": f'<b xmlns:xi="{XI}"><xi:include href="a"/></b>'.encode(),
+            },
+        )
+    assert caught.value.code == "inclusion-loop"
+    assert [attempt.resource_uri for attempt in caught.value.trace] == [
+        BASE + "a",
+        BASE + "b",
+        BASE + "a",
+    ]
+
+
+def test_copied_attribute_namespace_collision_preserves_result_and_origin():
+    result = _compose(
+        '<xi:include href="a" xmlns:p="urn:outer" p:label="new"/>',
+        {"a": b'<a xmlns:p="urn:inner" xmlns:ns1="urn:reserved" p:label="old"/>'},
+    )
+    (node,) = result.document.root_element.children
+    new = node.attribute("{urn:outer}label")
+    assert new.prefix not in ("p", "ns1")
+    assert node.in_scope_namespaces[new.prefix] == "urn:outer"
+    assert node.attribute("{urn:inner}label").string_value == "old"
+    origin = result.origin(new)
+    assert origin.source_location.attribute == "{urn:outer}label"
+    binding = next(item for item in node.namespace_nodes if item.prefix == new.prefix)
+    assert result.origin(binding).result_location == node.source_location()

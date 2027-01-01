@@ -80,3 +80,29 @@ def test_pointer_work_is_charged_before_reaching_an_alternative():
     )
     with pytest.raises(XPointerLimitError, match="max_work"):
         select(document, pointer, limits=PointerLimits(max_work=len(pointer) + 1))
+
+
+@pytest.mark.parametrize(
+    ("pointer", "status", "winner"),
+    [
+        ("", "invalid", None),
+        ("element(missing) \t element(/1)", "selected", 2),
+        ("element()element(/1)", "selected", 2),
+        ("xmlns(n)element(/1)", "selected", 2),
+    ],
+)
+def test_empty_and_inert_pointer_parts(pointer, status, winner):
+    from pyxsd.xpointer import select
+
+    result = select(XdmDocument.parse(b"<r/>"), pointer)
+    assert result.status == status
+    assert result.winning_part == winner
+
+
+def test_invalid_pointer_configuration():
+    from pyxsd.xpointer import PointerLimits, select
+
+    with pytest.raises(ValueError, match="positive integer"):
+        PointerLimits(max_work=0)
+    with pytest.raises(ValueError, match="unknown pointer profile"):
+        select(XdmDocument.parse(b"<r/>"), "element(/1)", profile="draft")

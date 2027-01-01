@@ -1,5 +1,8 @@
+from io import StringIO
+
 import pytest
 
+from pyxsd import Schema
 from pyxsd.xdm.nodes import XdmDocument
 
 
@@ -52,3 +55,34 @@ def test_id_anchored_element_uses_child_position():
     result = select(document, "element(intro/2)")
     assert result.nodes[0].name == "b"
     assert result.ids[0].element.name == "s"
+
+
+def test_schema_evidences_id_attributes_and_element_parent():
+    from pyxsd.xpointer import select
+
+    schema = Schema.compile(
+        StringIO("""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="address"><xs:complexType><xs:sequence>
+          <xs:element name="anchor" type="xs:ID"/>
+        </xs:sequence><xs:attribute name="key" type="xs:ID"/></xs:complexType></xs:element>
+      </xs:sequence></xs:complexType></xs:element></xs:schema>""")
+    )
+    document = schema.parse(
+        StringIO('<r><address key="attribute"><anchor>element</anchor></address></r>'),
+        capture_xdm=True,
+    ).to_xdm()
+    (address,) = document.root_element.children
+    for value in ("attribute", "element"):
+        result = select(document, value)
+        assert result.nodes == (address,)
+        assert result.ids[0].source == "schema"
+
+
+def test_caller_cannot_pass_off_supplied_id_as_schema_evidence():
+    from pyxsd.xpointer import IdEvidence, select
+
+    document = XdmDocument.parse(b"<r/>")
+    evidence = IdEvidence("item", document.root_element, "schema")
+    with pytest.raises(ValueError, match="must be external"):
+        select(document, "item", ids=[evidence])
