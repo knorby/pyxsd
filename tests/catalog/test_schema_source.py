@@ -1435,6 +1435,93 @@ def test_oasis_resolver_uses_resource_url_base_and_child_catalog(tmp_path):
     assert schema.parse(StringIO(INVALID_XML)).report.has_errors
 
 
+def test_dtd_verified_closure_limits_and_resolver(tmp_path):
+    from pyxsd.catalog.policy import CatalogResourcePolicy
+    from pyxsd.dtd.errors import DTDLimitError
+    from pyxsd.dtd.schema import DTDSchema
+    from pyxsd.relaxng import RelaxNGLimits
+    from pyxsd.remote import RemoteLimits
+
+    files = {
+        "entry": b'<!ENTITY % part SYSTEM "https://lookup.invalid/part">%part;',
+        "part": b'<!ENTITY % leaf SYSTEM "leaf.dtd">%leaf;',
+        "leaf": b"<!ELEMENT r EMPTY>",
+        "map": (
+            f'<catalog xmlns="{OASIS_CATALOG_NS}">'
+            f'<system systemId="https://lookup.invalid/part" uri="{(tmp_path / "part.dtd").as_uri()}"/>'
+            "</catalog>"
+        ).encode(),
+    }
+    manifest = tmp_path / "catalog.toml"
+    manifest.write_text(
+        HEADER
+        + "".join(
+            resource_block(
+                name,
+                path=f"{name}.dtd",
+                content=data,
+                media_type="application/xml" if name == "map" else "application/xml-dtd",
+            )
+            for name, data in files.items()
+        )
+        + schema_block(
+            closure='["resource/entry@1","resource/part@1","resource/leaf@1","resource/map@1"]',
+            resolver='{ kind = "oasis-xml-catalog", resource = "resource/map@1", base_uri = "https://a.example/catalog.xml" }',
+        ).replace('language = "xsd"', 'language = "dtd"')
+    )
+    catalog = Catalog.load([FileCatalogSource(manifest)])
+    source = catalog.schema_source(SCHEMA_ID, cache_root=tmp_path / "cache")
+    assert source.record.language == "dtd"
+    assert len(source.closure) == 4
+    with pytest.raises(CatalogDefinitionError, match="binding"):
+        replace(source.record, binding=SchemaBinding())
+    with pytest.raises(CatalogDefinitionError, match="extensions"):
+        replace(source.record, extensions="declared")
+    for options in (
+        {"extensions": Extensions()},
+        {"extensions": "declared"},
+        {"extension_policy": ExtensionPolicy()},
+        {"relaxng_limits": RelaxNGLimits()},
+        {"engine_settings": {"max_entity_depth": 99}},
+    ):
+        with pytest.raises(CatalogDefinitionError, match="dtd"):
+            source.compile(**options)
+    for name, data in files.items():
+        (tmp_path / f"{name}.dtd").write_bytes(data)
+    schema = source.compile()
+    assert isinstance(schema, DTDSchema)
+    assert [edge.purpose for edge in schema.dependencies] == ["schema"] * 3
+    assert not schema.parse(BytesIO(b"<r/>"), root="r").report.has_errors
+    assert source.compile() is schema
+    tight = catalog.schema_source(
+        SCHEMA_ID,
+        cache_root=tmp_path / "cache",
+        remote_policy=RemoteResourcePolicy(limits=RemoteLimits(depth=1)),
+    )
+    with pytest.raises(DTDLimitError, match="max_entity_depth"):
+        tight.compile()
+    tiny = catalog.schema_source(
+        SCHEMA_ID,
+        cache_root=tmp_path / "cache",
+        remote_policy=RemoteResourcePolicy(limits=RemoteLimits(response_bytes=8, closure_bytes=8)),
+    )
+    with pytest.raises(DTDLimitError, match="max_expanded_bytes"):
+        tiny.compile()
+    host = CatalogResourcePolicy(
+        catalog,
+        RemoteResourcePolicy(limits=RemoteLimits(depth=1)),
+        store=VerifiedResourceStore(ResourceCache(tmp_path / "cache")),
+    )
+    with pytest.raises(DTDLimitError, match="max_entity_depth"):
+        catalog.schema_source(SCHEMA_ID, resource_policy=host).compile()
+    (tmp_path / "leaf.dtd").write_bytes(b"<!ELEMENT r ANY>")
+    with pytest.raises(ResourceVerificationError):
+        source.compile(fresh=True)
+    (tmp_path / "entry.dtd").write_bytes(b"<!ELEMENT r ANY>")
+    with pytest.raises(ResourceVerificationError):
+        schema.parse(BytesIO(b"<r/>"), root="r")
+
+
 def test_oasis_resolver_local_catalog_uses_declared_base_uri(tmp_path):
     catalog_xml = (
         f'<catalog xmlns="{OASIS_CATALOG_NS}">'

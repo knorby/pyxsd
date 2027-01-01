@@ -40,6 +40,8 @@ from pyxsd.catalog.resources import (
     _package_source,
 )
 from pyxsd.catalog.settings import FetchMode
+from pyxsd.dtd.limits import DTDLimits
+from pyxsd.dtd.schema import DTDSchema
 from pyxsd.extension_policy import ExtensionPolicy
 from pyxsd.extensions import Extensions
 from pyxsd.namespaces import NamespaceContext
@@ -53,7 +55,7 @@ from pyxsd.schema import Schema
 __all__ = ["SchemaSource"]
 
 _Origin = tuple[str, str, int]
-_CompiledSchema = Schema | RelaxNGSchema
+_CompiledSchema = Schema | RelaxNGSchema | DTDSchema
 _COMPILE_CACHE: dict[tuple[object, ...], _CompiledSchema] = {}
 _COMPILE_CACHE_LOCK = threading.Lock()
 
@@ -68,7 +70,7 @@ class SchemaSource:
 
     :meth:`compile` compiles the declared grammar offline under its binding,
     engine settings, resolver, and extension policy, without degrading to the
-    network. It supports XSD and RELAX NG XML or compact grammars, builds a
+    network. It supports DTD, XSD and RELAX NG XML or compact grammars, builds a
     declarative ``oasis-xml-catalog`` resolver from the closure resource URL or
     declared local ``base_uri``, defaults to grammar-only compilation, and
     accepts explicit ``extensions="declared"`` activation or
@@ -170,7 +172,7 @@ class SchemaSource:
         extension_policy: ExtensionPolicy | Literal["off"] | None = None,
         relaxng_limits: RelaxNGLimits | None = None,
         engine_settings: Mapping[str, NativeValue] | None = None,
-    ) -> Schema | RelaxNGSchema:
+    ) -> Schema | RelaxNGSchema | DTDSchema:
         """Compile this schema offline from its verified declared closure.
 
         ``allow_network=True`` is the explicit convenience that fetches the
@@ -182,7 +184,9 @@ class SchemaSource:
         ``extension_policy="off"`` selects grammar-only policy and overrides a
         declared selection without importing a supplier. Private caller
         builders bypass shared process caching. Supported languages are XSD,
-        RELAX NG XML, and compact RELAX NG. A declared OASIS resolver is built
+        DTD, RELAX NG XML, and compact RELAX NG. DTD compilation uses finite
+        budgets constrained by host closure limits and rejects extension
+        selections and language-specific overrides. A declared OASIS resolver is built
         from its pinned closure resource, using the resource URL or a declared
         local ``base_uri`` as the resolver base.
 
@@ -223,10 +227,16 @@ class SchemaSource:
         if engine_settings is not None and not isinstance(engine_settings, Mapping):
             raise TypeError("engine_settings must be a mapping or None")
         record = self._record
-        if record.language not in ("xsd", "rng", "rnc"):
+        if record.language == "dtd" and (
+            extensions is not None
+            or isinstance(extension_policy, ExtensionPolicy)
+            or relaxng_limits is not None
+        ):
+            raise CatalogDefinitionError("dtd: extensions and RELAX NG limits are unsupported")
+        if record.language not in ("xsd", "rng", "rnc", "dtd"):
             raise CatalogDefinitionError(
                 f"schema {record.id} language {record.language!r} is not supported "
-                "for direct compilation; supported languages are xsd, rng, and rnc"
+                "for direct compilation; supported languages are xsd, rng, rnc, and dtd"
             )
         settings: object = (
             record.engine_settings if engine_settings is None else dict(engine_settings)
@@ -269,6 +279,26 @@ class SchemaSource:
         entry = cast(ResourceRecord, self._catalog._resolve_ref(record.resource))
         resolver_info = self._resolver_info(record, closure)
         resolver = record.resolver
+        budgets = None
+        if record.language == "dtd":
+            defaults = DTDLimits()
+            # Local asset capacity may widen the transport policy. Keep the
+            # original host ceiling for the cumulative DTD expansion budget.
+            host = (
+                cast(RemoteResourcePolicy, self._resource_policy.policy)
+                if self._resource_policy is not None
+                else self._remote_policy or effective
+            )
+            assert defaults.max_entity_depth is not None and defaults.max_expanded_bytes is not None
+            budgets = replace(
+                defaults,
+                max_entity_depth=min(defaults.max_entity_depth, effective.limits.depth),
+                max_expanded_bytes=min(
+                    defaults.max_expanded_bytes,
+                    effective.limits.closure_bytes,
+                    host.limits.closure_bytes,
+                ),
+            )
         cache_key: tuple[object, ...] | None = None
         if extension_key is not None and self._resource_policy is None:
             cache_key = (
@@ -286,6 +316,7 @@ class SchemaSource:
                 extension_key,
                 _relaxng_limits_key(relaxng_limits) if record.language != "xsd" else None,
                 _remote_policy_key(effective, limits),
+                budgets,
             )
             if not fresh:
                 with _COMPILE_CACHE_LOCK:
@@ -301,6 +332,7 @@ class SchemaSource:
             schema_id=record.id,
         )
         policy = base_policy
+        location_resolver = None
         if resolver_info is not None:
             location_resolver = self._build_location_resolver(resolver_info, base_policy)
             policy = _SchemaResourcePolicy(
@@ -339,6 +371,13 @@ class SchemaSource:
                 resource_policy=policy,
                 extensions=builder,
                 extension_policy=effective_policy,
+            )
+        elif budgets is not None:
+            compiled = DTDSchema.compile(
+                str(entry.id),
+                resource_policy=policy,
+                uri_resolver=location_resolver,
+                limits=budgets,
             )
         else:
             compiled = RelaxNGSchema.compile(

@@ -69,7 +69,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _LOWER_TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _MEDIA_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
 _MEDIA_TYPE = re.compile(rf"{_MEDIA_TOKEN}/{_MEDIA_TOKEN}")
-_LANGUAGES = ("xsd", "rng", "rnc", "schematron", "nvdl", "json-schema")
+_LANGUAGES = ("xsd", "rng", "rnc", "dtd", "schematron", "nvdl", "json-schema")
 _REPRESENTATIONS = ("xdm-document", "xdm-map", "xdm-sequence", "resource-package", "binary")
 _MALFORMED_URL = re.compile(r"[#\\\x00-\x20\x7f-\U0010ffff]|%(?![A-Fa-f0-9]{2})")
 _HTTPS_AUTHORITY = re.compile(
@@ -1096,7 +1096,7 @@ class SchemaResolver:
 class SchemaRecord(_Record):
     """A schema grammar, ordered resource closure, and direct-compile recipe.
 
-    ``language`` is ``xsd``, ``rng``, ``rnc``, ``schematron``, ``nvdl``, or
+    ``language`` is ``xsd``, ``rng``, ``rnc``, ``dtd``, ``schematron``, ``nvdl``, or
     ``json-schema``. Reference values take a :class:`CatalogRef` or a string
     parsed relative to this namespace; ``resource`` refers to the entry
     resource and ``suggested_for`` to formats. ``closure`` is the ordered
@@ -1195,6 +1195,10 @@ class SchemaRecord(_Record):
                 path=("binding",),
             )
         if self.extensions is not None:
+            if language == "dtd":
+                raise CatalogDefinitionError(
+                    "dtd: extensions are unsupported", path=("extensions",)
+                )
             extension_ref = _nonblank_text(self.extensions, "extensions", ("extensions",))
             if extension_ref != "declared":
                 raise CatalogDefinitionError(
