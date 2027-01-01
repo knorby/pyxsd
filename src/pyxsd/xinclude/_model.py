@@ -1,13 +1,22 @@
 """Input, observations, and operation budgets for XInclude."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field, fields
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from pyxsd.document import Document
 from pyxsd.locations import IssueLocation
 from pyxsd.xdm.nodes import XdmDocument, XdmNode
+from pyxsd.xinclude._provenance import OccurrenceOrigin, _address
+from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpointer import PartObservation, PointerLimits
+
+if TYPE_CHECKING:
+    from pyxsd.relaxng import RelaxNGSchema
+    from pyxsd.schema import Schema
+    from pyxsd.xinclude._binding import BoundComposition
 
 Version = Literal["1.0", "1.1"]
 
@@ -105,6 +114,41 @@ class Composition:
     def to_bytes(self) -> bytes:
         """Return the composed document's frozen UTF-8 XML serialization."""
         return self._serialized
+
+    def origin(self, node: XdmNode) -> OccurrenceOrigin | None:
+        """Return source evidence for this snapshot's occurrence, if known."""
+        contribution = self._contributions.get(node)
+        if contribution is None:
+            return None
+        original = contribution.source
+        result_location, result_child = _address(node)
+        source_location, source_child = _address(original)
+        span = original.source_span() if contribution.generated is None else None
+        excerpt = None if span is None else original._source_index.content[span.start : span.end]
+        return OccurrenceOrigin(
+            node,
+            result_location,
+            source_location,
+            source_child,
+            result_child,
+            span,
+            excerpt,
+            contribution.chain,
+            contribution.generated,
+            contribution.text_origin,
+        )
+
+    def bind(
+        self,
+        schema: Schema | RelaxNGSchema,
+        *,
+        xml_policy: XmlParserPolicy | None = None,
+        xml_limits: XmlLimits | None = None,
+    ) -> BoundComposition:
+        """Validate and bind the exact serialized XML with the supplied schema."""
+        from pyxsd.xinclude._binding import _bind
+
+        return _bind(self, schema, xml_policy=xml_policy, xml_limits=xml_limits)
 
 
 class XIncludeError(ValueError):
