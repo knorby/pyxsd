@@ -15,6 +15,7 @@ external-resource fetcher.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from xml.parsers import expat
 
@@ -56,6 +57,7 @@ class SourceIndex:
         *,
         policy: XmlParserPolicy | None = None,
         limits: XmlLimits | None = None,
+        _charge_structure: Callable[[int], None] | None = None,
     ) -> None:
         self.source = source
         self._content = content
@@ -69,7 +71,15 @@ class SourceIndex:
         # guards are the ones that actually decide; no fetcher is installed.
         configure_expat_security(parser, effective)
         state = _IndexState(
-            parser, source, content, unit, open_marker, close_marker, terminator, limits
+            parser,
+            source,
+            content,
+            unit,
+            open_marker,
+            close_marker,
+            terminator,
+            limits,
+            _charge_structure,
         )
         parser.StartElementHandler = state.start
         parser.EndElementHandler = state.end
@@ -88,6 +98,16 @@ class SourceIndex:
         except expat.ExpatError as exc:
             raise PyXSDError(f"{source}: malformed XML: {exc}") from exc
         self._spans = state.spans
+
+    @classmethod
+    def _unindexed(cls, source: str) -> SourceIndex:
+        """Represent a constructed tree with no backing lexical XML."""
+        index = cls.__new__(cls)
+        index.source = source
+        index._content = b""
+        index._digest = hashlib.sha256(b"").hexdigest()
+        index._spans = {}
+        return index
 
     @property
     def digest(self) -> str:
@@ -124,6 +144,7 @@ class _IndexState:
         close_marker: bytes,
         terminator: bytes,
         limits: XmlLimits | None,
+        charge_structure: Callable[[int], None] | None,
     ) -> None:
         self._parser = parser
         self._source = source
@@ -133,6 +154,7 @@ class _IndexState:
         self._close_marker = close_marker
         self._terminator = terminator
         self._limits = limits
+        self._charge_structure = charge_structure
         self.spans: dict[tuple[PathStep, ...], SourceSpan] = {}
         self._path: list[PathStep] = []
         self._counts: list[dict[str, int]] = [{}]
@@ -141,6 +163,9 @@ class _IndexState:
         self._pending: tuple[tuple[PathStep, ...], int, int] | None = None
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
+        if self._charge_structure is not None:
+            # Reserve work for the occurrence path retained when this tag closes.
+            self._charge_structure(1 + len(self._path) + len(attrs))
         self._advance()
         self._elements += 1
         limits = self._limits

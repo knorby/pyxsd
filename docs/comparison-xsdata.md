@@ -203,6 +203,8 @@ PSVI behavior, security, W3C certification, or correctness on untested inputs.
 
 ## See also
 
+- {ref}`xinclude`: explicit composition, fragment selection, and validation origins.
+
 - {doc}`why-pyxsd` — the schema-driven workflow and its intended uses.
 - {doc}`xsts` — pyxsd's XSTS methodology and reviewed results.
 - {doc}`mcp` — the optional local agent interface and its response limits.

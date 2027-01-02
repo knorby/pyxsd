@@ -557,6 +557,7 @@ name, using the bound descriptor when legacy local-name binding stored only
 the local part. `pyxsd.nodes.index_by_id(root, *, attribute="id")` groups
 matching nodes in document order, preserving duplicates and ignoring blank
 values. These helpers do not implement XML ID typing, XLink, or XInclude.
+For inspection and composition, see {ref}`xlink` and {ref}`xinclude`.
 
 (xlink)=
 ## XLink inspection and local references

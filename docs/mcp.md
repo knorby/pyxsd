@@ -318,6 +318,19 @@ both schemas. MCP supports the built-in and XSD datatype libraries; custom
 factories are available only through Python. MCP rejects XSD-only compile options
 before reading the input. See {doc}`relax-ng` for details.
 
+## XInclude composition
+
+Use `pyxsd_xinclude_inspect` with a `document` reference and `version` to
+report authored include sites. `pyxsd_xinclude_compose` uses the same
+arguments, admits secondary resources from the captured workspace, and
+returns the composed XML as an artifact. Upload the include closure with
+the primary document; `--source-root` capture does not discover XInclude
+targets. Supply `schema_ref` to validate with XSD or RELAX NG. Each captured
+file in a finding’s origin carries its digest. Findings are paged separately
+from the complete validation report artifact.
+Both tools use the clean worker and are available with execution disabled.
+See {ref}`xinclude` for the supported editions and fragment syntax.
+
 (mcp-schematron)=
 ## Schematron schemas
 
@@ -399,6 +412,8 @@ dedicated tools are registered. `SchemaRef.format` remains `xsd` or `relax-ng`;
 | `pyxsd_find_schema_components` | Searches literal text, kind, name and namespace filters, or traverses `uses` / `used_by` relationships. |
 | `pyxsd_validate_document` | Clean XML grammar validation by default (`report: null` and no artifact on valid XML); with catalog `target` or policy narrowing returns separate base, rule and effective verdicts, paged rule findings, and a retained full findings report on nonempty findings, including native JSON/YAML/TOML catalog targets. |
 | `pyxsd_validate_documents` | Batch validation in one capture; clean default or extended per-item `target`/batch policy narrowing with per-member verdicts, rule counts/statuses and `detail_ref` to a retained full findings report. |
+| `pyxsd_xinclude_inspect` | Lists authored inclusion sites without reading their targets. |
+| `pyxsd_xinclude_compose` | Composes captured XML and text, retains the XML, and optionally validates it with source origins. |
 | `pyxsd_schematron_validate` | Validates one document against a standalone ISO Schematron schema and retains SVRL plus an optional native JSON report. |
 | `pyxsd_schematron_validate_documents` | Validates independent documents against one Schematron schema with per-item outcomes and faults. |
 | `pyxsd_query_document` | Runs XPath over the bound projection or resolves one exact retained `location` (path/attribute/source) to its node summary, attribute value, or exact source subtree. |

@@ -181,6 +181,8 @@ for the populations, skips, scoring rules, and reproduction commands.
 
 ## See also
 
+- {ref}`xinclude`: explicit composition, fragment selection, and validation origins.
+
 - {doc}`supported` — pyxsd's feature inventory and known gaps.
 - {doc}`xsts` — verdict-agreement methodology, provenance, and results.
 - {doc}`xsd-validation` — XML/XSD versions and validation terminology.

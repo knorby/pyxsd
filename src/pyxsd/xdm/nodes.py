@@ -81,6 +81,7 @@ class XdmAnnotation:
     nil_lexical: str | None = None
     nil_declared: bool = False
     id_kind: str | None = None
+    dtd_attribute_type: str | None = None
 
     @property
     def actual_type(self) -> str | None:
@@ -519,6 +520,7 @@ class XdmDocument(XdmNode):
         base_uri: str | None = None,
         source_name: str | None = None,
         _charge_input: Callable[[int], None] | None = None,
+        _charge_structure: Callable[[int], None] | None = None,
         _xml_policy: XmlParserPolicy | None = None,
         _xml_limits: XmlLimits | None = None,
     ) -> XdmDocument:
@@ -545,6 +547,7 @@ class XdmDocument(XdmNode):
                 data,
                 policy=_xml_policy,
                 limits=_xml_limits,
+                _charge_structure=_charge_structure,
             )
         if source_name is None:
             source_name = source_index.source
@@ -559,7 +562,7 @@ class XdmDocument(XdmNode):
             base_uri=base_uri,
             schema_pool=schema_pool,
         )
-        builder = _Builder(document)
+        builder = _Builder(document, _charge_structure)
         parser = expat.ParserCreate(namespace_separator=_NAMESPACE_SEPARATOR)
         parser.namespace_prefixes = True
         parser.StartDoctypeDeclHandler = builder.start_doctype
@@ -620,8 +623,11 @@ class XdmDocument(XdmNode):
 class _Builder:
     """One parse's element stack, namespace frames, and sibling counters."""
 
-    def __init__(self, document: XdmDocument) -> None:
+    def __init__(
+        self, document: XdmDocument, charge_structure: Callable[[int], None] | None = None
+    ) -> None:
         self._document = document
+        self._charge_structure = charge_structure
         self._next_id = 1
         self._elements: list[XdmNode] = []
         self._namespaces: list[dict[str, str]] = [{"xml": XML_NS}]
@@ -629,10 +635,7 @@ class _Builder:
         self._paths: list[PathStep] = []
         self._counts: list[dict[str, int]] = [{}]
         self._in_doctype = False
-        #: DTD ATTLIST declarations: (element local name, attribute local name)
-        #: mapped to the declared attribute type.  Only the ID/IDREF family is
-        #: consumed here; every other declared type leaves the untyped
-        #: annotation unchanged.
+        #: Attribute type evidence keyed by lexical DTD declaration names.
         self._attlist_types: dict[tuple[str, str], str] = {}
 
     def attlist_declaration(
@@ -645,9 +648,11 @@ class _Builder:
     ) -> None:
         del default, required
         kind = type_name.strip().upper()
-        if kind not in {"ID", "IDREF", "IDREFS"}:
+        if kind.startswith("NOTATION("):
+            kind = "NOTATION"
+        if kind not in {"ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NOTATION"}:
             return
-        self._attlist_types[(_local_dtd_name(element_name), _local_dtd_name(attribute_name))] = kind
+        self._attlist_types[(element_name, attribute_name)] = kind
 
     def start_doctype(
         self,
@@ -666,6 +671,14 @@ class _Builder:
         self._pending_declarations.append((prefix or "", uri))
 
     def start_element(self, raw_name: str, raw_attributes: dict[str, str]) -> None:
+        if self._charge_structure is not None:
+            self._charge_structure(
+                1
+                + len(self._paths)
+                + len(raw_attributes)
+                + len(self._namespaces[-1])
+                + len(self._pending_declarations)
+            )
         expanded = _decode_name(raw_name)
         parent = self._elements[-1] if self._elements else self._document
 
@@ -712,18 +725,22 @@ class _Builder:
         if self._document._root_element is None:
             self._document._root_element = element
 
+        element_name = f"{expanded.prefix}:{expanded.local}" if expanded.prefix else expanded.local
         for name, value in decoded_attributes:
-            id_kind = None
+            attribute_name = f"{name.prefix}:{name.local}" if name.prefix else name.local
+            declared = self._attlist_types.get((element_name, attribute_name))
             if name.clark == f"{{{XML_NS}}}id":
-                id_kind = "ID"
+                id_kind: str | None = "ID"
             else:
-                id_kind = self._attlist_types.get((expanded.local, name.local))
+                id_kind = declared if declared in {"ID", "IDREF", "IDREFS"} else None
             attribute = self._new_node(
                 NodeKind.ATTRIBUTE,
                 parent=element,
                 name=name.clark,
                 value=value,
-                annotations=XdmAnnotation(_UNTYPED_ATOMIC, None, id_kind=id_kind),
+                annotations=XdmAnnotation(
+                    _UNTYPED_ATOMIC, None, id_kind=id_kind, dtd_attribute_type=declared
+                ),
                 base_uri=base_uri,
                 in_scope_namespaces=in_scope_namespaces,
                 path=path,
@@ -945,17 +962,6 @@ def _decode_name(raw_name: str) -> _ExpandedName:
 
 def _namespace_sort_key(prefix: str) -> tuple[bool, str]:
     return (prefix != "", prefix)
-
-
-def _local_dtd_name(name: str) -> str:
-    """The local part of one DTD declaration name.
-
-    Expat reports ATTLIST names as authored, without namespace expansion.
-    ID/IDREF attributes in real documents are unqualified; a prefixed
-    declaration loses its prefix here so the same attribute still matches the
-    element whose expanded name the XML parser reports.
-    """
-    return name.rpartition(":")[2]
 
 
 def _apply_xml_base(parent_base: str | None, xml_base: str | None) -> str | None:

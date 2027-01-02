@@ -196,6 +196,11 @@ def capability_data(services: "Services") -> dict[str, JsonValue]:
             },
         },
         "schema_languages": _schema_languages(schematron=_schematron_registered(settings)),
+        "xinclude": {
+            "available": "exploration" in settings.enabled_groups,
+            "versions": ["1.0", "1.1"],
+            "execution_role": "clean",
+        },
         "xslt": {
             "experimental": True,
             "profiles": ["xslt-1.0", "xslt-2.0", "xslt-3.0"],
@@ -388,6 +393,52 @@ def register_tools(server: "MCPServer", services: "Services") -> None:
     _register(server, "pyxsd_capabilities", capabilities, read_only=True)
 
     if exploration:
+        from .xinclude import XIncludeRequest, run_xinclude
+
+        async def xinclude_inspect(
+            workspace_id: str,
+            document: FileRef,
+            version: Literal["1.0", "1.1"],
+            page: Page = _PAGE,
+        ) -> types.CallToolResult:
+            """Inspect authored XInclude sites without reading their targets."""
+
+            async def operation() -> ToolEnvelope:
+                request = XIncludeRequest(
+                    workspace_id=workspace_id,
+                    action="inspect",
+                    document=document,
+                    version=version,
+                    page=page,
+                )
+                return await run_xinclude(services.exploration, request)
+
+            return await _invoke(services, operation)
+
+        async def xinclude_compose(
+            workspace_id: str,
+            document: FileRef,
+            version: Literal["1.0", "1.1"],
+            schema_ref: SchemaRef | None = None,
+            page: Page = _PAGE,
+        ) -> types.CallToolResult:
+            """Compose captured XML and optionally validate it with source origins."""
+
+            async def operation() -> ToolEnvelope:
+                request = XIncludeRequest(
+                    workspace_id=workspace_id,
+                    action="compose",
+                    document=document,
+                    version=version,
+                    schema_ref=schema_ref,
+                    page=page,
+                )
+                return await run_xinclude(services.exploration, request)
+
+            return await _invoke(services, operation)
+
+        _register(server, "pyxsd_xinclude_inspect", xinclude_inspect, read_only=True)
+        _register(server, "pyxsd_xinclude_compose", xinclude_compose, read_only=False)
 
         async def inspect_schema(
             workspace_id: str,

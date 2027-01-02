@@ -181,6 +181,8 @@ comparison-libxml2
 
 ## See also
 
+- {ref}`xinclude`: explicit composition, fragment selection, and validation origins.
+
 - {doc}`why-pyxsd`: reasons to choose the schema-driven workflow.
 - {doc}`comparison-xmlschema`: another Python XSD processor and its converters.
 - {doc}`quickstart`: runnable pyxsd validation, query, and edit examples.

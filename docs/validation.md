@@ -71,6 +71,12 @@ Validation settings do not authorize file access or harden XML parsing. See
 Parser profiles apply per parse; a custom resource policy instead remains
 attached to its compiled schema and owns subsequent reads and parsing.
 
+## Validate composed XML
+
+Use {ref}`xinclude` to expand explicit inclusions before binding with XSD or
+RELAX NG. A composed binding can trace a validation finding to the original
+occurrence and distinguish two copies of the same input.
+
 ## Troubleshoot an unexpected result
 
 Start with `schema.report` for compilation problems, then `document.report`

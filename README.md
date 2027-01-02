@@ -109,6 +109,9 @@ makes validation errors fail the command; a bare run does not write XML.
 - [Inspect XLink and resolve local targets](https://pyxsd.knorby.com/api.html#xlink):
   read Simple XLink attributes, find unique IDs, and locate expansion cycles
   with `pyxsd.xlink`.
+- [Compose XML with XInclude](https://pyxsd.knorby.com/xinclude.html): inspect
+  authors' inclusion sites, select fragments with XPointer, and trace findings
+  in the composed result.
 - [Select with CSS and inspect CSS](https://pyxsd.knorby.com/api.html#css):
   find original bound XML elements with `querySelector()` and
   `querySelectorAll()`, and inspect inline declarations and stylesheets

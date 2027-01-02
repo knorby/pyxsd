@@ -428,6 +428,22 @@ class DocumentJsonSchemaOperation(Operation):
         return self
 
 
+class XIncludeOperation(Operation):
+    kind: Literal["xinclude"] = "xinclude"
+    action: Literal["inspect", "compose"]
+    version: Literal["1.0", "1.1"]
+    document: FileRef
+    output_directory: Annotated[Nonempty, Field(max_length=2048)]
+    schema_ref: SchemaRef | None = None
+    offset: Annotated[int, Field(ge=0)] = 0
+    limit: Annotated[int, Field(gt=0)] | None = None
+
+    @model_validator(mode="after")
+    def check_output_directory(self) -> "XIncludeOperation":
+        validate_output_directory(self.output_directory)
+        return self
+
+
 class ComparisonOperation(Operation):
     kind: Literal["compare-schemas"] = "compare-schemas"
     old_schema: SchemaRef
@@ -449,6 +465,7 @@ CleanOperation = Annotated[
     | RecordsOperation
     | ExportOperation
     | ComparisonOperation
+    | XIncludeOperation
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
@@ -469,6 +486,7 @@ _OPERATION: TypeAdapter[
     | RecordsOperation
     | ExportOperation
     | ComparisonOperation
+    | XIncludeOperation
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
@@ -585,6 +603,7 @@ def decode_operation(
     | RecordsOperation
     | ExportOperation
     | ComparisonOperation
+    | XIncludeOperation
     | ExportDataOperation
     | ImportDataOperation
     | DocumentJsonSchemaOperation
