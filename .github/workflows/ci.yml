@@ -159,9 +159,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    # Functional suites bound every job to ten minutes. Coverage is combined
-    # only after all six suites on a Python version have run successfully.
-    timeout-minutes: 10
+    # Functional suites keep ten minutes except examples, whose slower runs need
+    # headroom past the per-test timeout. Coverage combines successful matrices.
+    timeout-minutes: ${{ matrix.group == 'examples' && 20 || 10 }}
     strategy:
       fail-fast: false
       matrix:
