@@ -300,11 +300,13 @@ def _write_pattern_head(out: bytearray, pattern: Pattern) -> tuple[Pattern, ...]
 class _IdentityContext:
     """Per-identity-work caches; never participates in encoded bytes."""
 
-    __slots__ = ("acyclic", "digests", "work")
+    __slots__ = ("acyclic", "digests", "heads", "ref_keys", "work")
 
     def __init__(self) -> None:
         self.acyclic: dict[int, bool] = {}
         self.digests: dict[int, bytes] = {}
+        self.heads: dict[int, tuple[Pattern, bytes, tuple[Pattern, ...]]] = {}
+        self.ref_keys: dict[int, tuple[Ref, bytes | int]] = {}
         self.work = 0
 
 
@@ -394,6 +396,79 @@ def _ref_key(target: Pattern, context: _IdentityContext) -> bytes | int:
     return id(target)
 
 
+_REF_LABEL = b"3:Ref"
+_REF_SHARED_LABEL = b"9:RefShared"
+_REF_BACK_LABEL = b"7:RefBack"
+_NODE_BACK_LABEL = b"8:NodeBack"
+_INT_BYTES: dict[int, bytes] = {}
+
+
+def _int_bytes(value: int) -> bytes:
+    """Return the length-prefixed encoding of a non-negative ordinal."""
+    cached = _INT_BYTES.get(value)
+    if cached is None:
+        out = bytearray()
+        _write_int(out, value)
+        cached = bytes(out)
+        _INT_BYTES[value] = cached
+    return cached
+
+
+def _cached_pattern_head(
+    node: Pattern, context: _IdentityContext
+) -> tuple[bytes, tuple[Pattern, ...]]:
+    """Return cached tag/payload bytes and children without encoding work."""
+    entry = context.heads.get(id(node))
+    if entry is not None:
+        return entry[1], entry[2]
+    out = bytearray()
+    children = _write_pattern_head(out, node)
+    encoded = bytes(out)
+    context.heads[id(node)] = (node, encoded, children)
+    return encoded, children
+
+
+def _cached_ref_key(node: Ref, context: _IdentityContext) -> bytes | int:
+    """Return a bound Ref's immutable expansion key once per context."""
+    entry = context.ref_keys.get(id(node))
+    if entry is not None:
+        return entry[1]
+    ref_key = _ref_key(node.target, context)
+    context.ref_keys[id(node)] = (node, ref_key)
+    return ref_key
+
+
+def _write_acyclic(
+    out: bytearray,
+    root: Pattern,
+    context: _IdentityContext,
+    expanded: dict[bytes | int, int],
+) -> None:
+    """Encode an acyclic subgraph without reference-chain bookkeeping.
+
+    Every node reachable from an acyclic root is itself acyclic, so traversal
+    cannot re-enter an active pattern or reference without forming a cycle.
+    """
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        context.work += 1
+        if isinstance(node, Ref):
+            ref_key = _cached_ref_key(node, context)
+            ordinal = expanded.get(ref_key)
+            if ordinal is not None:
+                out += _REF_SHARED_LABEL
+                out += _int_bytes(ordinal)
+            else:
+                expanded[ref_key] = len(expanded)
+                out += _REF_LABEL
+                stack.append(node.target)
+            continue
+        head, children = _cached_pattern_head(node, context)
+        out += head
+        stack.extend(reversed(children))
+
+
 def _write_pattern(
     out: bytearray,
     root: Pattern,
@@ -431,20 +506,23 @@ def _write_pattern(
             target = node.target
             target_key = id(target)
             if target_key in active:
-                _write_text(out, "RefBack")
-                _write_int(out, active[target_key][0])
+                out += _REF_BACK_LABEL
+                out += _int_bytes(active[target_key][0])
                 continue
             if key in reference_chain:
                 raise ValueError("cyclic RELAX NG reference chain without a pattern node")
-            ref_key = _ref_key(target, context)
+            ref_key = _cached_ref_key(node, context)
             ordinal = expanded.get(ref_key)
             if ordinal is not None:
-                _write_text(out, "RefShared")
-                _write_int(out, ordinal)
+                out += _REF_SHARED_LABEL
+                out += _int_bytes(ordinal)
                 continue
             expanded[ref_key] = len(expanded)
+            out += _REF_LABEL
+            if isinstance(ref_key, bytes):
+                _write_acyclic(out, target, context, expanded)
+                continue
             reference_chain.add(key)
-            _write_text(out, "Ref")
             pending.append(("unref", key))
             pending.append(("node", target))
             continue
@@ -452,13 +530,14 @@ def _write_pattern(
         if key in active:
             ordinal, entry_depth = active[key]
             if len(reference_chain) > entry_depth:
-                _write_text(out, "NodeBack")
-                _write_int(out, ordinal)
+                out += _NODE_BACK_LABEL
+                out += _int_bytes(ordinal)
                 continue
             raise ValueError("cyclic RELAX NG pattern outside a bound reference")
         active[key] = (len(active), len(reference_chain))
         pending.append(("close", key))
-        children = _write_pattern_head(out, node)
+        head, children = _cached_pattern_head(node, context)
+        out += head
         pending.extend(("node", child) for child in reversed(children))
 
 
