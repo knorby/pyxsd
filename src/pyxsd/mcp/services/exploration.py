@@ -954,12 +954,12 @@ class ExplorationService:
         return catalog
 
     @staticmethod
-    def _record_binding(record: Any) -> str:
+    def _record_binding(catalog: Any, record: Any, policy: Any) -> str:
         from pyxsd.catalog.errors import CatalogDefinitionError
         from pyxsd.operations_cli import _binding_for
 
         try:
-            return _binding_for(record)
+            return _binding_for(record, catalog=catalog, policy=policy)
         except CatalogDefinitionError as exc:
             raise ToolError("invalid_argument", str(exc)) from exc
 
@@ -1136,7 +1136,7 @@ class ExplorationService:
         record = resolve_catalog_target(
             catalog, request.target, request.schema_ref, capture, noun="validation"
         )
-        binding = self._record_binding(record)
+        binding = self._record_binding(catalog, record, policy)
         xml_binding = binding in ("xsd", "rng")
         clean_schema_ref = self._clean_schema_ref_for(
             catalog, record, request.schema_ref, capture, binding
@@ -1307,7 +1307,7 @@ class ExplorationService:
                     record = resolve_catalog_target(
                         catalog, item_target, item.schema_ref, capture, noun="validation"
                     )
-                    binding = self._record_binding(record)
+                    binding = self._record_binding(catalog, record, policy)
                     clean_schema_ref = self._clean_schema_ref_for(
                         catalog, record, item.schema_ref, capture, binding
                     )

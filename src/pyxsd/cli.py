@@ -518,7 +518,7 @@ def _catalog_stub_text(options: Any, compact: bool) -> str:
                 f"engine settings; remove {', '.join(overrides)}"
             )
         catalog = ctx.catalog()
-        binding = operations_cli._binding_for(record)
+        binding = operations_cli._binding_for(record, catalog=catalog, policy=policy)
         builder, effective = operations_cli._extensions_for(catalog, record, policy, binding)
         extension_policy = (
             effective if builder is None else getattr(builder, "extension_policy", None)

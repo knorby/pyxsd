@@ -465,7 +465,14 @@ def _resolve_target(ctx: _Context, text: str) -> SchemaRecord | FormatRecord:
     return record
 
 
-def _binding_for(record: SchemaRecord | FormatRecord) -> str:
+def _binding_for(
+    record: SchemaRecord | FormatRecord,
+    *,
+    catalog: Catalog,
+    policy: ExtensionPolicy,
+) -> str:
+    from pyxsd.media_types import XML_MEDIA_TYPES, normalize_media_type
+
     if isinstance(record, SchemaRecord):
         binding = {"xsd": "xsd", "rng": "rng", "rnc": "rng", "json-schema": "json"}.get(
             record.language
@@ -475,13 +482,47 @@ def _binding_for(record: SchemaRecord | FormatRecord) -> str:
                 f"schema language {record.language!r} does not support extension selections"
             )
         return binding
-    media = (record.media_type or "").lower()
-    if "json" in media:
-        return "json"
-    if "yaml" in media or "yml" in media:
-        return "yaml"
-    if "toml" in media:
-        return "toml"
+
+    media = normalize_media_type(record.media_type)
+    declared = {
+        collection.binding
+        for collection in catalog.extension_index.collections.values()
+        if str(collection.target) == str(record.id)
+    }
+    native: str | None = None
+    if media:
+        if "json" in media:
+            native = "json"
+        elif "yaml" in media or "yml" in media:
+            native = "yaml"
+        elif "toml" in media:
+            native = "toml"
+    xml_evidence = media in XML_MEDIA_TYPES or (media is not None and media.endswith("+xml"))
+    evidence = native or ("xml" if xml_evidence else None)
+    if evidence is not None:
+        if evidence == "xml" and record.representation != "xdm-document":
+            raise CatalogDefinitionError(
+                f"format {record.id} binding 'xml' is incompatible with "
+                f"representation {record.representation!r}"
+            )
+        if declared and evidence not in declared:
+            raise CatalogDefinitionError(
+                f"format {record.id} media type {media!r} conflicts with declared "
+                f"extension bindings {sorted(declared)!r}"
+            )
+        catalog.extension_selection(record.id, extension_policy=policy, binding=evidence)
+        return evidence
+
+    if media is None and declared == {"xml"}:
+        if record.representation != "xdm-document":
+            raise CatalogDefinitionError(
+                f"format {record.id} binding 'xml' is incompatible with "
+                f"representation {record.representation!r}"
+            )
+        catalog.extension_selection(record.id, extension_policy=policy, binding="xml")
+        return "xml"
+    if media is None and len(declared) > 1:
+        catalog.extension_selection(record.id, extension_policy=policy)
     raise CatalogDefinitionError(f"format {record.id} has no supported native inspection binding")
 
 
@@ -591,7 +632,7 @@ def _load_xml_document(
     from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
     from pyxsd.xdm.nodes import XdmDocument
 
-    binding = _binding_for(record)
+    binding = _binding_for(record, catalog=catalog, policy=policy)
     builder, effective = _extensions_for(catalog, record, policy, binding)
     data = Path(path).read_bytes()
     source_uri = getattr(ctx.args, "base_uri", None) or Path(path).absolute().as_uri()
@@ -640,9 +681,9 @@ def _load_native_document(
     policy: ExtensionPolicy,
     path: str,
 ) -> tuple[Any, str]:
-    from pyxsd.schemaless import from_json, from_toml, from_yaml
+    from pyxsd.schemaless import from_json, from_toml, from_yaml, parse_xml
 
-    binding = _binding_for(record)
+    binding = _binding_for(record, catalog=catalog, policy=policy)
     builder, _effective = _extensions_for(catalog, record, policy, binding)
     data = Path(path).read_bytes()
     if binding == "json":
@@ -677,13 +718,19 @@ def _load_native_document(
         else:
             document = from_json(data, resource_policy=ctx.catalog_policy(), extensions=builder)
         return document, binding
+    if binding == "xml":
+        if builder is None:
+            return parse_xml(data, extension_policy="off"), binding
+        return parse_xml(data, extensions=builder), binding
     if binding == "toml":
         if builder is None:
             return from_toml(data, extension_policy="off"), binding
         return from_toml(data, extensions=builder), binding
-    if builder is None:
-        return from_yaml(data, extension_policy="off"), binding
-    return from_yaml(data, extensions=builder), binding
+    if binding == "yaml":
+        if builder is None:
+            return from_yaml(data, extension_policy="off"), binding
+        return from_yaml(data, extensions=builder), binding
+    raise CatalogDefinitionError(f"format {record.id} unsupported reader {binding!r}")
 
 
 def _validate_document(
@@ -787,7 +834,7 @@ def _cmd_operations_describe(ctx: _Context, args: argparse.Namespace) -> int:
             decisions=_decision_map(catalog, record, policy),
         )
     else:
-        binding = _binding_for(record)
+        binding = _binding_for(record, catalog=catalog, policy=policy)
         selection = _document_selection(args, binding)
         document, _ = _load_operation_document(ctx, catalog, record, policy, args.input)
         try:
@@ -862,7 +909,7 @@ def _cmd_operations_call(ctx: _Context, args: argparse.Namespace) -> int:
     assert policy is not None
     record = _resolve_target(ctx, args.target)
     catalog = ctx.catalog()
-    binding = _binding_for(record)
+    binding = _binding_for(record, catalog=catalog, policy=policy)
     selection = _document_selection(args, binding)
     assert selection is not None
     arguments = _parse_call_arguments(ctx, record, policy, args.operation, args.arguments)

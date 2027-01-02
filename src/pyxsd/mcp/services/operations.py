@@ -340,6 +340,7 @@ def _load_capture_document(
     relaxng_limits: Any = None,
 ) -> tuple[Any, str]:
     from pyxsd.catalog.records import SchemaRecord
+    from pyxsd.extension_policy import ExtensionPolicy
     from pyxsd.operations_cli import (
         _binding_for,
         _compile_catalog_schema,
@@ -352,7 +353,9 @@ def _load_capture_document(
     from pyxsd.schemaless import from_json, from_toml, from_yaml
     from pyxsd.xdm.nodes import XdmDocument
 
-    binding = _binding_for(record)
+    binding = _binding_for(
+        record, catalog=catalog, policy=policy if policy is not None else ExtensionPolicy()
+    )
     data = capture_policy.read(path, base=None, purpose="instance").content
     builder = _load_extensions(catalog, record, policy, binding)
     document: Any
@@ -560,7 +563,15 @@ def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, J
             raise ToolError(
                 "invalid_argument", f"operation target {record.id} must be a schema or format"
             )
-        binding = _binding_for(record)
+        policy: ExtensionPolicy | None = (
+            request.extension_policy.to_policy() if request.extension_policy is not None else None
+        )
+        display_policy: ExtensionPolicy = (
+            policy
+            if policy is not None
+            else (host_policy if host_policy is not None else ExtensionPolicy())
+        )
+        binding = _binding_for(record, catalog=catalog, policy=display_policy)
         xml_target = binding in ("xsd", "rng", "xml")
         if xml_target:
             if request.pointers:
@@ -575,14 +586,6 @@ def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, J
                     "select applies to XML targets; use pointers for native data",
                 )
             selection = tuple(request.pointers) if request.pointers else None
-        policy: ExtensionPolicy | None = (
-            request.extension_policy.to_policy() if request.extension_policy is not None else None
-        )
-        display_policy: ExtensionPolicy = (
-            policy
-            if policy is not None
-            else (host_policy if host_policy is not None else ExtensionPolicy())
-        )
         if request.action == "call":
             assert request.operation_id is not None and selection is not None
             advertised = catalog.methods_for(record.id, extension_policy=display_policy)
@@ -641,7 +644,7 @@ def execute_operation_request(request: ExtensionOperationRequest) -> dict[str, J
             catalog,
             catalog_policy,
             record,
-            policy,
+            display_policy,
             capture_policy,
             request.document.path,
             relaxng_limits=relaxng_limits_for_mcp(request.limits),
@@ -955,13 +958,13 @@ class OperationsService:
         record = self._resolve_target(catalog, request, capture)
         from pyxsd.catalog.errors import CatalogDefinitionError
 
+        explicit = narrow_extension_policy(self.host_policy, request)
+        display = explicit if explicit is not None else self.host_policy
         try:
-            binding = _binding_for(record)
+            binding = _binding_for(record, catalog=catalog, policy=display)
         except CatalogDefinitionError as exc:
             raise ToolError("invalid_argument", str(exc)) from exc
         self._check_selection_shapes(request, binding)
-        explicit = narrow_extension_policy(self.host_policy, request)
-        display = explicit if explicit is not None else self.host_policy
         operation_id = getattr(request, "operation_id", None)
         if action == "call":
             assert isinstance(request, CallOperationRequest)
@@ -1221,13 +1224,13 @@ def _validate_one_item(context: _ValidationContext, item: Any) -> dict[str, Any]
         raise ToolError(
             "invalid_argument", f"validation target {record.id} must be a schema or format record"
         )
-    binding = _binding_for(record)
     policy = item.extension_policy.to_policy()
     if context.host_policy is not None:
         try:
             policy = _constrain(policy, context.host_policy)
         except ValueError as exc:
             raise ToolError("invalid_argument", f"extension policy: {exc}") from exc
+    binding = _binding_for(record, catalog=catalog, policy=policy)
 
     entry = context.entries.get(item.document.path)
     if entry is None:
