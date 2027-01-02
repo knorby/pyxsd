@@ -21,6 +21,8 @@ from tests.xslt.support import stylesheet as _shared_stylesheet
 from pyxsd.resource_policy import ResourceData, ResourcePolicyError
 from pyxsd.schema import Schema
 from pyxsd.xdm import XdmAtomic
+from pyxsd.xdm.document import parse_typed_document
+from pyxsd.xdm.nodes import NodeKind, XdmDocument
 from pyxsd.xdm.schema import SchemaPool
 from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
 from pyxsd.xpath.engine import XPathEngine
@@ -317,6 +319,237 @@ def _error_code(call: Any) -> str | None:
     with pytest.raises(XsltError) as caught:
         call()
     return caught.value.code
+
+
+def _constructed_demo_document() -> XdmDocument:
+    stylesheet = _stylesheet(
+        '<xsl:template match="/"><demo><xsl:copy-of select="source/*"/></demo></xsl:template>'
+    )
+    source = b"<source><amount>001.20</amount><item>A</item><item>B</item><item>A</item><note>N</note></source>"
+    result = XsltProcessor().compile(io.BytesIO(stylesheet)).transform(source)
+    return result.principal_tree
+
+
+def test_constructed_result_is_input_to_second_public_transformation() -> None:
+    first_stylesheet = _stylesheet(
+        '<xsl:template match="/"><demo><xsl:copy-of select="source/*"/></demo></xsl:template>'
+    )
+    second_stylesheet = _stylesheet(
+        '<xsl:template match="/"><copy><xsl:copy-of select="demo/*"/></copy></xsl:template>'
+    )
+    source = b"<source><amount>001.20</amount><item>A</item><item>B</item><item>A</item><note>N</note></source>"
+    intermediate = (
+        XsltProcessor().compile(io.BytesIO(first_stylesheet)).transform(source).principal_tree
+    )
+    result = XsltProcessor().compile(io.BytesIO(second_stylesheet)).transform(intermediate)
+
+    assert intermediate.root_element.string_value == "001.20ABAN"
+    assert intermediate.source_index.content == b""
+    assert result.principal_tree.root_element.string_value == "001.20ABAN"
+    assert [
+        node.string_value
+        for node in result.principal_tree.root_element.descendants
+        if node.local_name == "item"
+    ] == ["A", "B", "A"]
+    assert result.principal_tree.root_element.children[0].string_value == "001.20"
+    assert intermediate.root_element.string_value == "001.20ABAN"
+
+
+def test_constructed_xdm_strip_and_input_annotation_strip() -> None:
+    constructed = _constructed_demo_document()
+    cases = (
+        {"validation": "strip"},
+        {"validation": "preserve", "input_type_annotations": "strip"},
+    )
+    for options in cases:
+        fresh = parse_typed_document(constructed, **options)
+        assert fresh is not constructed
+        assert fresh.root_element.name == "demo"
+        assert fresh.root_element.string_value == "001.20ABAN"
+        assert fresh.source_index.content == b""
+
+
+def test_constructed_xdm_copy_preserves_document_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyxsd.source_spans import SourceIndex
+    from pyxsd.xdm.document import _copy_structural_document, strip_type_annotations
+
+    original = XdmDocument.parse(
+        b'<!--lead--><?before one?><demo xmlns="urn:demo" xml:id="doc-1" xml:base="sub/">'
+        b'<child xmlns="" code="k">001.20</child><!--inside--><?inner go?>'
+        b"</demo><?after two?><!--trail-->",
+        document_uri="https://source.example/original.xml",
+    )
+    index = SourceIndex._unindexed("structural-test")
+    stack: list[Any] = [original]
+    original_nodes: list[Any] = []
+    while stack:
+        node = stack.pop()
+        node._source_index = index
+        node._source_name = "structural-test"
+        original_nodes.append(node)
+        stack.extend(node.children)
+        stack.extend(node.attributes)
+        stack.extend(node.namespace_nodes)
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("structural copy must not parse or serialize XML")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    monkeypatch.setattr("pyxsd.xdm.document.ET.tostring", refuse)
+    monkeypatch.setattr("pyxsd.xslt.serialize.serialize_xdm", refuse)
+    monkeypatch.setattr("pyxsd.xslt.serialize.encode_xdm", refuse)
+
+    fresh = strip_type_annotations(
+        _copy_structural_document(
+            original,
+            schema_pool=original.schema_pool,
+            document_uri="https://target.example/new.xml",
+            base_uri="https://target.example/base/",
+            source_name="target-source",
+        )
+    )
+
+    assert fresh is not original
+    assert fresh.source_name == "target-source"
+    assert fresh.document_uri == "https://target.example/new.xml"
+    assert fresh.source_index.content == b""
+    assert [node.kind for node in fresh.children] == [node.kind for node in original.children]
+    assert [node.string_value for node in fresh.children] == [
+        node.string_value for node in original.children
+    ]
+    assert fresh.root_element.kind is NodeKind.ELEMENT
+    assert fresh.root_element.local_name == "demo"
+    assert fresh.root_element is fresh.children[2]
+    assert fresh.root_element.in_scope_namespaces[""] == "urn:demo"
+    assert fresh.root_element.base_uri == "https://target.example/base/sub/"
+    xml_id = fresh.root_element.attribute("{http://www.w3.org/XML/1998/namespace}id")
+    assert xml_id is not None and xml_id.annotation.id_kind == "ID"
+    element_children = [
+        node for node in fresh.root_element.children if node.kind is NodeKind.ELEMENT
+    ]
+    assert [node.string_value for node in element_children] == ["001.20"]
+    assert fresh.root_element.children[1].kind is NodeKind.COMMENT
+    assert fresh.root_element.children[2].kind is NodeKind.PROCESSING_INSTRUCTION
+    fresh_nodes = [fresh]
+    stack = [fresh]
+    while stack:
+        node = stack.pop()
+        fresh_nodes.extend(node.children)
+        fresh_nodes.extend(node.attributes)
+        fresh_nodes.extend(node.namespace_nodes)
+        stack.extend(node.children)
+        stack.extend(node.attributes)
+        stack.extend(node.namespace_nodes)
+    assert all(
+        fresh_node is not original_node
+        for fresh_node in fresh_nodes
+        for original_node in original_nodes
+    )
+    assert all(node.document is fresh and node.source_span() is None for node in fresh_nodes)
+    assert all(node.owner_document_uri == fresh.document_uri for node in fresh_nodes)
+    assert original.root_element.string_value == "001.20"
+
+
+def test_parsed_xdm_strip_retains_reparse_limits() -> None:
+    parsed = XdmDocument.parse(b"<root/>")
+    with pytest.raises(ResourcePolicyError):
+        parse_typed_document(parsed, validation="strip", _xml_limits=XmlLimits(max_bytes=1))
+
+    xml = b'<root code="k"><child>text</child></root>'
+    original = XdmDocument.parse(xml)
+    fresh = parse_typed_document(original, validation="strip")
+    assert fresh is not original
+    assert fresh.source_index.content == xml
+    assert fresh.root_element.source_span() is not None
+
+
+def test_constructed_xdm_lax_copy_uses_actual_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed = _constructed_demo_document()
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("lax structural input must not reparse lexical bytes")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    fresh = parse_typed_document(
+        constructed,
+        validation="lax",
+        document_uri="https://target.example/lax.xml",
+        base_uri="https://target.example/lax/",
+        source_name="lax-source",
+    )
+
+    assert fresh is not constructed
+    assert fresh.document_uri == "https://target.example/lax.xml"
+    assert fresh.root_element.base_uri == "https://target.example/lax/"
+    assert fresh.source_name == "lax-source"
+    assert fresh.root_element.name == "demo"
+    assert fresh.root_element.string_value == "001.20ABAN"
+    assert [
+        node.string_value for node in fresh.root_element.children if node.kind is NodeKind.ELEMENT
+    ] == [
+        "001.20",
+        "A",
+        "B",
+        "A",
+        "N",
+    ]
+    assert fresh.source_index.content == b""
+    assert fresh.root_element.source_span() is None
+    assert constructed.root_element.string_value == "001.20ABAN"
+
+
+def test_constructed_xdm_strict_validates_actual_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyxsd.xdm.document import DocumentValidationError
+
+    constructed = _constructed_demo_document()
+    xsd = f"""<xs:schema xmlns:xs="{XSD_NS}">
+  <xs:element name="demo">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="amount" type="xs:decimal"/>
+        <xs:element name="item" type="xs:string" maxOccurs="unbounded"/>
+        <xs:element name="note" type="xs:string"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+    pool = SchemaPool.from_schema(Schema.compile(io.BytesIO(xsd.encode())))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("strict structural input must not reparse lexical bytes")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    fresh = parse_typed_document(constructed, schema_pool=pool, validation="strict")
+
+    assert fresh is not constructed
+    assert fresh.root_element.name == "demo"
+    assert fresh.root_element.string_value == "001.20ABAN"
+    amount = fresh.root_element.children[0]
+    assert amount.type_name == f"{{{XSD_NS}}}decimal"
+    assert amount.string_value == "001.20"
+
+    with pytest.raises(DocumentValidationError) as caught:
+        parse_typed_document(constructed, validation="strict")
+    assert caught.value.reason == "unknown"
+    assert "demo" in str(caught.value)
+    assert "'result'" not in str(caught.value)
+
+
+def test_constructed_xdm_named_type_copy_uses_actual_tree() -> None:
+    constructed = _constructed_demo_document()
+    for local in ("untyped", "anyType"):
+        fresh = parse_typed_document(constructed, type_name=f"{{{XSD_NS}}}{local}")
+        assert fresh is not constructed
+        assert fresh.root_element.name == "demo"
+        assert fresh.root_element.string_value == "001.20ABAN"
+        assert fresh.root_element.type_name == f"{{{XSD_NS}}}untyped"
+        assert fresh.root_element.annotation.governing_declaration is None
 
 
 # ---------------------------------------------------------------------------

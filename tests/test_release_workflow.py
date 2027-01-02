@@ -64,7 +64,7 @@ def test_core_coverage_and_xsts_run_as_concurrent_version_matrices():
     jobs = _workflow("ci.yml")["jobs"]
     supported = ["3.11", "3.12", "3.13", "3.14", "3.15"]
     test_job = jobs["test"]
-    assert test_job["timeout-minutes"] == "10"
+    assert test_job["timeout-minutes"] == "${{ matrix.group == 'examples' && 20 || 10 }}"
     assert test_job["strategy"]["fail-fast"] == "false"
     assert test_job["strategy"]["matrix"] == {
         "python-version": supported,

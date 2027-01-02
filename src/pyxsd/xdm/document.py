@@ -617,11 +617,11 @@ def _capture_source(
     charge_input: Callable[[int], None] | None = None,
     _xml_policy: XmlParserPolicy | None = None,
     _xml_limits: XmlLimits | None = None,
-) -> CaptureSource | _ElementCaptureDocument:
+) -> CaptureSource | XdmDocument:
     del _xml_policy  # The policy applies when _grounded_copy parses the capture.
-    if isinstance(source, _ElementCaptureDocument):
-        return source
     if isinstance(source, XdmDocument):
+        if source.source_index.content == b"":
+            return source
         return CaptureSource.from_content(
             source.source_index.content,
             source_name=source.source_name,
@@ -631,7 +631,7 @@ def _capture_source(
 
 
 def _grounded_copy(
-    captured: CaptureSource | _ElementCaptureDocument,
+    captured: CaptureSource | XdmDocument,
     *,
     schema_pool: SchemaPool | None,
     document_uri: str | None,
@@ -640,8 +640,8 @@ def _grounded_copy(
     _xml_policy: XmlParserPolicy | None = None,
     _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
-    if isinstance(captured, _ElementCaptureDocument):
-        return _copy_element_capture(
+    if isinstance(captured, XdmDocument):
+        return _copy_structural_document(
             captured,
             schema_pool=schema_pool,
             document_uri=document_uri,
@@ -813,8 +813,8 @@ def _untyped_copy(
     one ``Document`` must be able to use different annotation modes.
     """
     index = document.source_index
-    if isinstance(document, _ElementCaptureDocument):
-        return _copy_element_capture(
+    if index.content == b"":
+        return _copy_structural_document(
             document,
             schema_pool=document.schema_pool,
             document_uri=document.document_uri,
@@ -832,18 +832,18 @@ def _untyped_copy(
     )
 
 
-def _copy_element_capture(
-    source: _ElementCaptureDocument,
+def _copy_structural_document(
+    source: XdmDocument,
     *,
     schema_pool: SchemaPool | None,
     document_uri: str | None,
     base_uri: str | None,
     source_name: str,
 ) -> _ElementCaptureDocument:
-    """Copy a structural capture so annotation assessment cannot mutate it."""
+    """Copy an unindexed structural document so assessment cannot mutate it."""
     document = _ElementCaptureDocument(
         source_name=source_name,
-        source_index=_ElementSourceIndex(source_name),
+        source_index=SourceIndex._unindexed(source_name),
         document_uri=document_uri,
         base_uri=base_uri if base_uri is not None else document_uri,
         schema_pool=schema_pool,
@@ -881,7 +881,10 @@ def _copy_element_capture(
         parent._attributes = [copy_child(attr, parent) for attr in original.attributes]
         parent._namespace_nodes = [copy_child(node, parent) for node in original.namespace_nodes]
 
-    document._root_element = document._children[0]
+    document._root_element = next(
+        (child for child in document._children if child.kind is NodeKind.ELEMENT),
+        None,
+    )
     document._finalize_document_order()
     return document
 

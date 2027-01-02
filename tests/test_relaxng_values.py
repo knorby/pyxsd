@@ -8,6 +8,7 @@ process-randomized digest.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import subprocess
@@ -65,6 +66,7 @@ from pyxsd.relaxng.patterns import (
     List,
     NotAllowed,
     OneOrMore,
+    Pattern,
     Ref,
     Text,
     Value,
@@ -840,6 +842,58 @@ class TestGrammarFingerprint:
 
 
 class TestBoundedIdentityWork:
+    def test_pattern_encoding_reuses_cached_node_heads_and_reference_keys(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        from pyxsd.relaxng import contracts
+
+        leaf = Element(Name(None, "leaf"), Group(Text(), Empty()))
+        first_leaf_ref, second_leaf_ref = Ref(), Ref()
+        first_leaf_ref.bind(leaf)
+        second_leaf_ref.bind(leaf)
+        wrapper = Group(first_leaf_ref, Choice(second_leaf_ref, first_leaf_ref))
+        first_wrapper_ref, second_wrapper_ref = Ref(), Ref()
+        first_wrapper_ref.bind(wrapper)
+        second_wrapper_ref.bind(wrapper)
+        recursive_ref = Ref()
+        recursive_target = Element(Name(None, "item"), Choice(recursive_ref, first_wrapper_ref))
+        recursive_ref.bind(recursive_target)
+        root = Group(
+            first_wrapper_ref,
+            Group(second_wrapper_ref, Group(recursive_target, leaf)),
+        )
+
+        context = contracts._IdentityContext()
+        first = bytearray()
+        contracts._write_pattern(first, root, context, {})
+        assert context.work == 38
+        digest = hashlib.sha256(b"pyxsd.relaxng.pattern/1\x00" + bytes(first)).hexdigest()
+        assert digest == "da2d65bd19832353db4c0ca509abd753233c3fbf5cd221ed08bf3518943900f2"
+        assert _pattern_identity_and_work(root) == (
+            f"pyxsd.relaxng.pattern/1:{digest}",
+            38,
+        )
+
+        calls = {"head": 0, "ref_key": 0}
+        original_head = contracts._write_pattern_head
+        original_ref_key = contracts._ref_key
+
+        def count_head(out: bytearray, pattern: Pattern) -> tuple[Pattern, ...]:
+            calls["head"] += 1
+            return original_head(out, pattern)
+
+        def count_ref_key(target: Pattern, ctx: contracts._IdentityContext) -> bytes | int:
+            calls["ref_key"] += 1
+            return original_ref_key(target, ctx)
+
+        monkeypatch.setattr(contracts, "_write_pattern_head", count_head)
+        monkeypatch.setattr(contracts, "_ref_key", count_ref_key)
+        second = bytearray()
+        contracts._write_pattern(second, root, context, {})
+
+        assert second == first
+        assert calls == {"head": 0, "ref_key": 0}
+
     def test_cyclic_root_does_not_poison_shared_acyclic_descendants(self):
         for leaf_first in (True, False):
             shared = pattern_identity(cyclic_sharing_root(shared_leaf=True, leaf_first=leaf_first))
