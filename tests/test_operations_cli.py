@@ -8,6 +8,7 @@ import sys
 import tomllib
 from decimal import Decimal
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 from tests.catalog.test_extension_inventory import collection_entry, envelope_toml
@@ -23,6 +24,9 @@ CSS_OP = "demo:shapes@1#operation:view:count_rectangles"
 NATIVE_OP = "demo:data@1#operation:view:label"
 RNG = "catalog:demo/schema/rng@1"
 NATIVE_SCHEMA = "catalog:demo/schema/data@1"
+LEXICAL = "catalog:demo/format/lexical@1"
+LEXICAL_OP = "demo:lexical@1#operation:direct:scaled"
+LEXICAL_VIEW = "demo:lexical@1#operation:view:count_rectangles"
 PACKAGE = "t16_extension_fixture"
 XSD = b"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:complexType name="Rectangle">
@@ -115,6 +119,25 @@ def shapes():
     return extensions
 
 
+class LexicalRectangle:
+    @operation
+    def scaled(self, factor: Decimal) -> Decimal:
+        return Decimal(self.attribute_lexical("width")) * factor
+
+
+def lexical():
+    extensions = Extensions(collection="demo:lexical", revision="1")
+    extensions.for_element("rect", mixin=LexicalRectangle)
+    extensions.for_occurrence("/drawing", mixin=DrawingView)
+
+    @validation_rule("too-wide", requires="lexical")
+    def check_lexical_width(document):
+        return [ValidationIssue(IssueSeverity.ERROR, "too-wide", "The drawing is too wide.")]
+
+    extensions.for_document(check_lexical_width)
+    return extensions
+
+
 def data():
     extensions = Extensions(collection="demo:data", revision="1")
     for pointer in ("/items/0", "/items/1"):
@@ -136,7 +159,7 @@ def workspace(tmp_path, monkeypatch):
     marker = package / "imported"
     (package / "bindings.py").write_text(
         "from pathlib import Path\n"
-        f"from {__name__} import data, shapes\n"
+        f"from {__name__} import data, lexical, shapes\n"
         "Path(__file__).with_name('imported').touch()\n",
         encoding="ascii",
     )
@@ -153,6 +176,7 @@ def workspace(tmp_path, monkeypatch):
         for name, target, binding, factory in [
             ("shapes", XML, "xsd", shapes),
             ("data", JSON, "json", data),
+            ("lexical", LEXICAL, "xml", lexical),
         ]
     ]
     manifest = (
@@ -162,6 +186,7 @@ def workspace(tmp_path, monkeypatch):
                 "defaults": [
                     {"target": XML, "keys": ["demo:shapes@1"]},
                     {"target": JSON, "keys": ["demo:data@1"]},
+                    {"target": LEXICAL, "keys": ["demo:lexical@1"]},
                 ],
             }
         )
@@ -279,6 +304,12 @@ revision = "1"
 representation = "xdm-map"
 media_type = "application/toml"
 
+[formats.lexical]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo+xml"
+root_local_names = ["drawing"]
+
 [formats.pdf]
 revision = "1"
 representation = "binary"
@@ -300,7 +331,8 @@ actions = [{{ id = "check-shapes", kind = "validate", schema = "schema/shapes@1"
     (info / "METADATA").write_text("Name: t16-extension-fixture\nVersion: 1.0\n", encoding="ascii")
     (info / "entry_points.txt").write_text(
         f"[pyxsd.catalog]\nt16 = {PACKAGE}\n"
-        f"[pyxsd.bindings]\nshapes = {PACKAGE}.bindings:shapes\ndata = {PACKAGE}.bindings:data\n",
+        f"[pyxsd.bindings]\nshapes = {PACKAGE}.bindings:shapes\ndata = {PACKAGE}.bindings:data\n"
+        f"lexical = {PACKAGE}.bindings:lexical\n",
         encoding="ascii",
     )
     (info / "RECORD").write_text(
@@ -666,9 +698,10 @@ def test_metadata_descriptions_and_catalog_surfaces(workspace, capsys):
     listed = json.loads(text)
     assert [item["key"] for item in listed["extensions"]] == [
         "demo:data@1",
+        "demo:lexical@1",
         "demo:shapes@1",
     ]
-    assert listed["extensions"][0]["default"] is True
+    assert all(item["default"] for item in listed["extensions"])
     status, text, error = _run(capsys, "catalog", "list", "--installed-catalogs")
     assert status == 0, error
     assert "extension demo:shapes@1 (xsd) -> " + XML in text
@@ -2543,3 +2576,416 @@ def test_json_schema_native_validation_stays_outside_schema_source(workspace, ca
     )
     assert status == 0, error
     assert events == []
+
+
+def _binding_catalog(tmp_path, name, bindings):
+    from pyxsd.catalog import Catalog, FileCatalogSource
+
+    safe_name = "".join(character if character.isalnum() else "-" for character in name)
+    entries = []
+    factories = {"xml": lexical, "json": data}
+    for index, binding in enumerate(bindings):
+        collection_name = f"{binding}-{safe_name}-{index}"
+        entries.append(
+            collection_entry(
+                name=collection_name,
+                revision="1",
+                target=LEXICAL,
+                binding=binding,
+                supplier="t16-extension-fixture",
+                entry_point=collection_name,
+                inventory=tomllib.loads(factories[binding]().describe().to_manifest()),
+            )
+        )
+    manifest = (
+        envelope_toml(payload={"collections": entries})
+        + """
+[formats.lexical]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+"""
+    )
+    directory = tmp_path / safe_name
+    directory.mkdir()
+    path = directory / "catalog.toml"
+    path.write_text(manifest, encoding="utf-8")
+    catalog = Catalog.discover(sources=[FileCatalogSource(path)], installed=False)
+    keys = {
+        binding: tuple(
+            collection.key
+            for collection in catalog.extension_index.collections.values()
+            if collection.binding == binding
+        )
+        for binding in ("xml", "json")
+    }
+    return catalog, keys
+
+
+def _format_input(media_type, representation="xdm-document"):
+    return SimpleNamespace(id=LEXICAL, media_type=media_type, representation=representation)
+
+
+def test_xml_format_static_and_document_operations(workspace, capsys):
+    _package, marker, drawing, _native = workspace
+    common = ("--target", LEXICAL, "--installed-catalogs")
+    status, text, error = _run(capsys, "operations", "describe", *common, "--json")
+    assert status == 0, error
+    assert LEXICAL_VIEW in [op["operation_id"] for op in json.loads(text)["operations"]]
+    assert not marker.exists()
+
+    status, _text, _error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        *common,
+        "--select",
+        "/drawing",
+        "--operation",
+        LEXICAL_VIEW,
+        "--json",
+    )
+    assert status != 0 and not marker.exists()
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        *common,
+        "--select",
+        "/drawing",
+        *_trust("lexical"),
+        "--json",
+    )
+    assert status == 0, error
+    assert LEXICAL_VIEW in [op["operation_id"] for op in json.loads(text)["operations"]]
+    assert marker.exists()
+
+    marker.unlink()
+    sys.modules.pop(f"{PACKAGE}.bindings", None)
+    sys.modules.pop(PACKAGE, None)
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        *common,
+        "--select",
+        "/drawing",
+        "--operation",
+        LEXICAL_VIEW,
+        *_trust("lexical"),
+        "--json",
+    )
+    assert status == 0, error
+    item = json.loads(text)["items"][0]
+    assert item["value"] == 2
+    assert item["location"]["path"][0]["name"] == "drawing"
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        *common,
+        "--select",
+        "/drawing/rect[2]",
+        "--operation",
+        LEXICAL_OP,
+        "--arg",
+        "factor=2.00",
+        *_trust("lexical"),
+        "--json",
+    )
+    assert status == 0, (error, text)
+    batch = json.loads(text)
+    assert batch["items"][0]["error"] is None
+    assert [entry["value"] for entry in batch["items"]] == ["8.00"]
+    assert batch["items"][0]["location"]["path"][-1] == {"name": "rect", "index": 2}
+
+    status, text, error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        *common,
+        "--select",
+        "/drawing/rect",
+        "--many",
+        "--operation",
+        LEXICAL_OP,
+        "--arg",
+        "factor=2.00",
+        *_trust("lexical"),
+        "--json",
+    )
+    assert status == 0, error
+    items = json.loads(text)["items"]
+    assert [entry["value"] for entry in items] == ["4.00", "8.00"]
+    assert [entry["location"]["path"][-1]["index"] for entry in items] == [1, 2]
+    assert all(entry["location"]["path"][0]["name"] == "drawing" for entry in items)
+
+
+def test_xml_format_validation_has_no_base_schema_report(workspace, capsys, monkeypatch):
+    from pyxsd.catalog.registry import Catalog
+
+    _package, _marker, drawing, _native = workspace
+
+    def unexpected_schema_source(self, ref, **kwargs):
+        raise AssertionError(f"unexpected grammar acquisition: {ref}")
+
+    monkeypatch.setattr(Catalog, "schema_source", unexpected_schema_source)
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        LEXICAL,
+        "--installed-catalogs",
+        "--extension-validation",
+        "report",
+        *_trust("lexical"),
+        "--json",
+    )
+    assert status == 0, error
+    payload = json.loads(text)
+    assert payload["base_valid"] is None and payload["base_report"] is None
+    assert payload["rules_valid"] is False and "too-wide" in text
+
+
+def test_xml_format_binding_media_normalization(tmp_path):
+    from pyxsd import ExtensionPolicy
+    from pyxsd.operations_cli import _binding_for
+
+    catalog, _ = _binding_catalog(tmp_path, "media", ("xml",))
+    for media in (
+        "IMAGE/SVG+XML; charset=utf-8",
+        "application/xml",
+        "text/xml; charset=utf-8",
+        " application/vnd.example+XML ; profile=demo",
+    ):
+        assert (
+            _binding_for(_format_input(media), catalog=catalog, policy=ExtensionPolicy()) == "xml"
+        )
+
+
+def test_xml_format_binding_from_unique_declaration(tmp_path):
+    from pyxsd import ExtensionPolicy
+    from pyxsd.operations_cli import _binding_for
+
+    catalog, _ = _binding_catalog(tmp_path, "unique", ("xml",))
+    assert _binding_for(_format_input(None), catalog=catalog, policy=ExtensionPolicy()) == "xml"
+
+
+@pytest.mark.parametrize(
+    ("media", "representation", "bindings", "fragment"),
+    [
+        (None, "xdm-document", ("xml", "json"), "multiple extension bindings"),
+        ("application/json", "xdm-document", ("xml",), "conflict"),
+        ("application/xml", "xdm-document", ("json",), "conflict"),
+        ("application/xml", "xdm-map", ("xml",), "representation"),
+        ("", "xdm-document", ("xml",), "no supported"),
+        ("application/octet-stream", "binary", ("xml",), "no supported"),
+        (None, "binary", ("xml",), "representation"),
+        (None, "xdm-document", (), "no supported"),
+    ],
+)
+def test_xml_format_binding_ambiguity_and_conflicts(
+    tmp_path, media, representation, bindings, fragment
+):
+    from pyxsd import ExtensionPolicy
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.operations_cli import _binding_for
+
+    catalog, keys = _binding_catalog(tmp_path, f"case-{media}-{fragment}", bindings)
+    with pytest.raises(CatalogDefinitionError) as raised:
+        _binding_for(
+            _format_input(media, representation),
+            catalog=catalog,
+            policy=ExtensionPolicy(),
+        )
+    assert str(LEXICAL) in str(raised.value) and fragment in str(raised.value)
+
+    if bindings == ("xml", "json"):
+        assert (
+            _binding_for(
+                _format_input("IMAGE/TEST+XML; charset=utf-8"),
+                catalog=catalog,
+                policy=ExtensionPolicy(),
+            )
+            == "xml"
+        )
+        policy = ExtensionPolicy(collections=keys["json"])
+        with pytest.raises(CatalogDefinitionError, match="incompatible"):
+            _binding_for(_format_input("application/xml"), catalog=catalog, policy=policy)
+
+
+def test_xml_format_native_media_alias_stays_native(tmp_path):
+    from pyxsd import ExtensionPolicy
+    from pyxsd.operations_cli import _binding_for
+
+    catalog, _ = _binding_catalog(tmp_path, "native", ("json", "xml"))
+    assert (
+        _binding_for(
+            _format_input("APPLICATION/PROBLEM+JSON; charset=utf-8", "xdm-map"),
+            catalog=catalog,
+            policy=ExtensionPolicy(),
+        )
+        == "json"
+    )
+    undeclared, _ = _binding_catalog(tmp_path, "undeclared", ())
+    assert (
+        _binding_for(
+            _format_input("application/xml"),
+            catalog=undeclared,
+            policy=ExtensionPolicy(),
+        )
+        == "xml"
+    )
+
+
+def test_xml_format_loader_rejects_unknown_internal_binding(monkeypatch, tmp_path):
+    from pyxsd import ExtensionPolicy, operations_cli
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.operations_cli import _load_native_document
+
+    monkeypatch.setattr(operations_cli, "_binding_for", lambda *args, **kwargs: "unknown")
+    monkeypatch.setattr(operations_cli, "_extensions_for", lambda *args, **kwargs: (None, "off"))
+    path = tmp_path / "input.xml"
+    path.write_bytes(b"<drawing/>")
+    with pytest.raises(CatalogDefinitionError, match="unsupported reader"):
+        _load_native_document(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            SimpleNamespace(id=LEXICAL),
+            ExtensionPolicy(),
+            str(path),
+        )
+
+
+def test_xml_format_malformed_input_does_not_fall_back(workspace, capsys):
+    _package, _marker, drawing, _native = workspace
+    malformed = drawing.with_name("malformed-lexical.xml")
+    malformed.write_bytes(b"<drawing>\n")
+    for arguments in (
+        (
+            "operations",
+            "describe",
+            str(malformed),
+            "--target",
+            LEXICAL,
+            "--installed-catalogs",
+            "--select",
+            "/drawing",
+            *_trust("lexical"),
+            "--json",
+        ),
+        (
+            "operations",
+            "call",
+            str(malformed),
+            "--target",
+            LEXICAL,
+            "--installed-catalogs",
+            "--select",
+            "/drawing",
+            "--operation",
+            LEXICAL_VIEW,
+            *_trust("lexical"),
+            "--json",
+        ),
+        (
+            "validate",
+            str(malformed),
+            "--target",
+            LEXICAL,
+            "--installed-catalogs",
+            *_trust("lexical"),
+            "--json",
+        ),
+    ):
+        status, text, error = _run(capsys, *arguments)
+        assert status == 3 and text == ""
+        assert "native inspection binding" not in error and "too-wide" not in error
+        assert json.loads(error)["error"]["exit_code"] == 3
+
+
+def test_xml_format_selection_and_policy_errors(workspace, capsys):
+    _package, _marker, drawing, _native = workspace
+    common = ("--target", LEXICAL, "--installed-catalogs", *_trust("lexical"), "--json")
+    status, _, error = _run(
+        capsys,
+        "operations",
+        "describe",
+        str(drawing),
+        *common,
+        "--pointer",
+        "/drawing",
+    )
+    assert status == 2 and "use --select" in json.loads(error)["error"]["message"]
+
+    for selection in ("/missing", "{urn:other}drawing"):
+        status, _, _error = _run(
+            capsys,
+            "operations",
+            "call",
+            str(drawing),
+            *common,
+            "--select",
+            selection,
+            "--operation",
+            LEXICAL_VIEW,
+        )
+        assert status == 2
+
+    namespaced = drawing.with_name("other-namespace.xml")
+    namespaced.write_bytes(b'<drawing xmlns="urn:other"><rect width="2"/></drawing>')
+    status, _, _error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(namespaced),
+        *common,
+        "--select",
+        "/drawing",
+        "--operation",
+        LEXICAL_VIEW,
+    )
+    assert status == 2
+
+    status, text, error = _run(
+        capsys,
+        "validate",
+        str(drawing),
+        "--target",
+        LEXICAL,
+        "--installed-catalogs",
+        "--operations",
+        "off",
+        "--extension-validation",
+        "off",
+        "--json",
+    )
+    assert status == 0, error
+    assert json.loads(text)["base_valid"] is None
+    assert json.loads(text)["rules_valid"] is None
+
+    status, _, _error = _run(
+        capsys,
+        "operations",
+        "call",
+        str(drawing),
+        "--target",
+        LEXICAL,
+        "--installed-catalogs",
+        "--select",
+        "/drawing",
+        "--operation",
+        LEXICAL_VIEW,
+        "--operations",
+        "off",
+        "--json",
+    )
+    assert status == 2

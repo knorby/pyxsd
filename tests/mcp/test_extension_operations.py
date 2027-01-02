@@ -26,12 +26,18 @@ from pyxsd.validation import IssueSeverity, ValidationIssue
 
 XML = "catalog:demo/schema/shapes@1"
 JSON_TARGET = "catalog:demo/format/data@1"
+LEXICAL_TARGET = "catalog:demo/format/lexical@1"
+NS_LEXICAL_TARGET = "catalog:demo/format/ns-lexical@1"
 OVERRIDE_TARGET = "catalog:demo/schema/override@1"
 SPOOF_TARGET = "catalog:spoof/schema/shapes@1"
 OP = "demo:shapes@1#operation:direct:scaled"
 CSS_OP = "demo:shapes@1#operation:view:count_rectangles"
 NEW_OP = "demo:shapes@1#operation:direct:doubled"
 NATIVE_OP = "demo:data@1#operation:view:label"
+LEXICAL_OP = "demo:lexical@1#operation:direct:scaled"
+LEXICAL_VIEW = "demo:lexical@1#operation:view:count_rectangles"
+LEXICAL_RULE = "demo:lexical@1#too-wide"
+NS_LEXICAL_OP = "demo:ns-lexical@1#operation:direct:scaled"
 OVERRIDE_OP = "demo:override@1#operation:direct:doubled"
 SPOOF_OP = "spoof:shapes@1#operation:direct:doubled"
 PACKAGE = "t17_extension_fixture"
@@ -125,6 +131,32 @@ def shapes():
     return extensions
 
 
+class LexicalRectangle:
+    @operation
+    def scaled(self, factor: Decimal) -> Decimal:
+        return Decimal(self.attribute_lexical("width")) * factor
+
+
+def lexical():
+    extensions = Extensions(collection="demo:lexical", revision="1")
+    extensions.for_element("rect", mixin=LexicalRectangle)
+    extensions.for_occurrence("/drawing", mixin=DrawingView)
+
+    @validation_rule("too-wide", requires="lexical")
+    def check_lexical_width(document):
+        RULE_CALLS.append("too-wide")
+        return [ValidationIssue(IssueSeverity.ERROR, "too-wide", "The drawing is too wide.")]
+
+    extensions.for_document(check_lexical_width)
+    return extensions
+
+
+def ns_lexical():
+    extensions = Extensions(collection="demo:ns-lexical", revision="1")
+    extensions.for_element("{urn:drawing}rect", mixin=LexicalRectangle)
+    return extensions
+
+
 def data():
     extensions = Extensions(collection="demo:data", revision="1")
     for pointer in ("/items/0", "/items/1"):
@@ -165,6 +197,8 @@ def _manifest(
     inventory_data_schema: dict,
     inventory_yaml: dict,
     inventory_toml: dict,
+    inventory_lexical: dict,
+    inventory_ns_lexical: dict,
 ) -> str:
     entries = [
         collection_entry(
@@ -222,6 +256,24 @@ def _manifest(
             inventory=inventory_toml,
         ),
         collection_entry(
+            name="lexical",
+            revision="1",
+            target=LEXICAL_TARGET,
+            binding="xml",
+            supplier="t17-extension-fixture",
+            entry_point="lexical",
+            inventory=inventory_lexical,
+        ),
+        collection_entry(
+            name="ns-lexical",
+            revision="1",
+            target=NS_LEXICAL_TARGET,
+            binding="xml",
+            supplier="t17-extension-fixture",
+            entry_point="ns_lexical",
+            inventory=inventory_ns_lexical,
+        ),
+        collection_entry(
             name="unused",
             revision="1",
             target=XML,
@@ -240,6 +292,8 @@ def _manifest(
                     {"target": JSON_TARGET, "keys": ["demo:data@1"]},
                     {"target": "catalog:demo/format/yaml@1", "keys": ["demo:yaml@1"]},
                     {"target": "catalog:demo/format/toml@1", "keys": ["demo:toml@1"]},
+                    {"target": LEXICAL_TARGET, "keys": ["demo:lexical@1"]},
+                    {"target": NS_LEXICAL_TARGET, "keys": ["demo:ns-lexical@1"]},
                 ],
                 "selections": [
                     {
@@ -347,6 +401,18 @@ revision = "1"
 representation = "xdm-document"
 media_type = "application/xhtml+xml"
 
+[formats.lexical]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/vnd.demo+xml"
+root_local_names = ["drawing"]
+
+[formats.ns-lexical]
+revision = "1"
+representation = "xdm-document"
+media_type = "application/xml"
+root_local_names = ["ns-drawing"]
+
 [transforms.to-xhtml]
 revision = "1"
 input = "format/drawing@1"
@@ -420,7 +486,7 @@ def installed_catalog(tmp_path, monkeypatch):
     (package / "bindings.py").write_text(
         "from pathlib import Path\n"
         "from tests.mcp.test_extension_operations import "
-        "data, data_schema, override_shapes, shapes, toml_data, yaml_data\n"
+        "data, data_schema, lexical, ns_lexical, override_shapes, shapes, toml_data, yaml_data\n"
         "Path(__file__).with_name('imported').touch()\n",
         encoding="ascii",
     )
@@ -431,6 +497,8 @@ def installed_catalog(tmp_path, monkeypatch):
         _inventory(data_schema()),
         _inventory(yaml_data()),
         _inventory(toml_data()),
+        _inventory(lexical()),
+        _inventory(ns_lexical()),
     )
     (package / "catalog.toml").write_text(manifest, encoding="utf-8")
     (package / "shapes.xsd").write_bytes(XSD)
@@ -448,7 +516,9 @@ def installed_catalog(tmp_path, monkeypatch):
         f"data-schema = {PACKAGE}.bindings:data_schema\n"
         f"yaml = {PACKAGE}.bindings:yaml_data\n"
         f"toml = {PACKAGE}.bindings:toml_data\n"
-        f"override = {PACKAGE}.bindings:override_shapes\n",
+        f"override = {PACKAGE}.bindings:override_shapes\n"
+        f"lexical = {PACKAGE}.bindings:lexical\n"
+        f"ns_lexical = {PACKAGE}.bindings:ns_lexical\n",
         encoding="ascii",
     )
     (info / "RECORD").write_text(
@@ -504,10 +574,27 @@ class _InProcessOperations:
         except Exception as exc:
             raise ToolError("transform_failed", "Operation failed without a result") from exc
 
+    async def run_validation(self, request, *, deadline):
+        del deadline
+        self.calls.append(request)
+        from pyxsd.mcp.execution_main import decode_execution_request
+        from pyxsd.mcp.services.operations import execute_validation_request
+        from pyxsd.mcp.worker_protocol import encode_frame
+
+        frame = encode_frame(request, max_bytes=request.limits.request_bytes)
+        validated = decode_execution_request(frame, max_bytes=request.limits.request_bytes)
+        return execute_validation_request(validated)
+
 
 def _install_operations(services):
     services.operations.trusted_execution = _InProcessOperations(services.operations.limits)
     return services.operations.trusted_execution
+
+
+def _install_validation(services):
+    runtime = _InProcessOperations(services.inputs.limits)
+    services.exploration.trusted_execution = runtime
+    return runtime
 
 
 async def _upload(client, workspace, files):
@@ -1516,6 +1603,490 @@ def test_native_pointer_describe_call_and_schema_targets(tmp_path, installed_cat
             assert ambiguous["code"] == "invalid_argument"
 
     anyio.run(scenario)
+
+
+def test_mcp_xml_format_describe_call_and_validate(tmp_path, installed_catalog, monkeypatch):
+    from pyxsd.catalog.registry import Catalog
+
+    package, marker = installed_catalog
+
+    def unexpected_schema_source(self, ref, **kwargs):
+        raise AssertionError(f"unexpected schema acquisition: {ref}")
+
+    monkeypatch.setattr(Catalog, "schema_source", unexpected_schema_source)
+    namespaced = '<ns-drawing xmlns="urn:drawing"><rect width="3"/><rect width="5"/></ns-drawing>'
+    grants = {
+        "demo:lexical@1": f"{PACKAGE}.bindings:lexical",
+        "demo:ns-lexical@1": f"{PACKAGE}.bindings:ns_lexical",
+    }
+
+    async def scenario():
+        async with connected(
+            tmp_path / "xml-success",
+            execution_backend="trusted-local",
+            extension_grants=grants,
+        ) as (client, services):
+            _install_operations(services)
+            _install_validation(services)
+            static = await _ok(
+                client,
+                "pyxsd_describe_operations",
+                {"target": LEXICAL_TARGET},
+            )
+            static_ids = {op["operation_id"] for op in static["data"]["operations"]}
+            assert {LEXICAL_OP, LEXICAL_VIEW} <= static_ids
+            assert not marker.exists()
+
+            workspace = await create_workspace(client)
+            await _upload(
+                client,
+                workspace,
+                {"drawing.xml": _drawing(), "namespaced.xml": namespaced},
+            )
+            described = await _ok(
+                client,
+                "pyxsd_describe_operations",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[1]",
+                },
+            )
+            assert LEXICAL_OP in {op["operation_id"] for op in described["data"]["operations"]}
+            assert marker.exists()
+
+            single = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[2]",
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "2.50"},
+                },
+            )
+            assert [item["value"] for item in single["data"]["items"]] == ["10.00"]
+            assert single["data"]["items"][0]["location"]["path"] == [
+                {"name": "drawing", "index": 1},
+                {"name": "rect", "index": 2},
+            ]
+
+            many = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect",
+                    "many": True,
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "2.00"},
+                },
+            )
+            assert [item["value"] for item in many["data"]["items"]] == ["4.00", "8.00"]
+            assert [item["location"]["path"] for item in many["data"]["items"]] == [
+                [{"name": "drawing", "index": 1}, {"name": "rect", "index": 1}],
+                [{"name": "drawing", "index": 1}, {"name": "rect", "index": 2}],
+            ]
+
+            ns_called = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": NS_LEXICAL_TARGET,
+                    "document": {"path": "namespaced.xml"},
+                    "select": "/{urn:drawing}ns-drawing/{urn:drawing}rect",
+                    "many": True,
+                    "operation_id": NS_LEXICAL_OP,
+                    "arguments": {"factor": "2.00"},
+                },
+            )
+            assert [item["value"] for item in ns_called["data"]["items"]] == ["6.00", "10.00"]
+            assert [item["location"]["path"] for item in ns_called["data"]["items"]] == [
+                [
+                    {"name": "{urn:drawing}ns-drawing", "index": 1},
+                    {"name": "{urn:drawing}rect", "index": 1},
+                ],
+                [
+                    {"name": "{urn:drawing}ns-drawing", "index": 1},
+                    {"name": "{urn:drawing}rect", "index": 2},
+                ],
+            ]
+
+            validated = await _ok(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "drawing.xml"},
+                    "target": LEXICAL_TARGET,
+                    "extension_validation": "report",
+                },
+            )
+            data = validated["data"]
+            assert data["base_valid"] is None and data["report"] is None
+            assert data["valid"] is None and data["rules_valid"] is False
+            assert data["extension"]["outcome"] == "violations"
+            assert [issue["code"] for issue in data["extension"]["issues"]] == ["too-wide"]
+
+    anyio.run(scenario)
+    assert package.is_dir()
+
+
+def test_mcp_xml_format_requires_grant_and_rechecks_policy(tmp_path, installed_catalog):
+    from pyxsd.mcp.contracts import ExtensionPolicyConfig
+    from pyxsd.mcp.services.operations import (
+        execute_operation_request,
+        execute_validation_request,
+    )
+
+    _package, marker = installed_catalog
+    grants = {"demo:lexical@1": f"{PACKAGE}.bindings:lexical"}
+
+    def reset_supplier():
+        marker.unlink(missing_ok=True)
+        sys.modules.pop(f"{PACKAGE}.bindings", None)
+        sys.modules.pop(PACKAGE, None)
+
+    async def scenario():
+        async with connected(
+            tmp_path / "xml-ungranted",
+            execution_backend="trusted-local",
+        ) as (client, services):
+            operation_runtime = _install_operations(services)
+            workspace = await create_workspace(client)
+            await _upload(client, workspace, {"drawing.xml": _drawing()})
+            fault = await _fault(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[1]",
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "2.00"},
+                },
+            )
+            assert fault["code"] == "extension_blocked"
+            assert operation_runtime.calls == [] and not marker.exists()
+
+        async with connected(
+            tmp_path / "xml-policy",
+            execution_backend="trusted-local",
+            extension_grants=grants,
+        ) as (client, services):
+            operation_runtime = _install_operations(services)
+            validation_runtime = _install_validation(services)
+            workspace = await create_workspace(client)
+            await _upload(client, workspace, {"drawing.xml": _drawing()})
+            narrowing = await _fault(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[1]",
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "2.00"},
+                    "operations": "off",
+                    "extension_validation": "off",
+                },
+            )
+            assert narrowing["code"] == "invalid_argument"
+            assert operation_runtime.calls == [] and not marker.exists()
+
+            disabled = await _ok(
+                client,
+                "pyxsd_describe_operations",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing",
+                    "operations": "off",
+                    "extension_validation": "off",
+                },
+            )
+            assert disabled["data"]["operations"] == [] and not marker.exists()
+
+            off_validation = await _ok(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "drawing.xml"},
+                    "target": LEXICAL_TARGET,
+                    "operations": "off",
+                    "extension_validation": "off",
+                },
+            )
+            assert off_validation["data"]["base_valid"] is None
+            assert off_validation["data"]["rules_valid"] is None
+            assert off_validation["data"]["extension"]["outcome"] == "disabled"
+            assert not marker.exists()
+
+            called = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[1]",
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "2.00"},
+                },
+            )
+            assert called["data"]["items"][0]["value"] == "4.00"
+            reset_supplier()
+            frame = operation_runtime.calls[-1]
+            forged = frame.model_copy(
+                update={
+                    "catalog_grant": None,
+                    "extension_policy": ExtensionPolicyConfig(
+                        operations="off", extension_validation="off"
+                    ),
+                }
+            )
+            with pytest.raises(ToolError) as raised:
+                execute_operation_request(forged)
+            assert raised.value.fault.code == "invalid_argument"
+            assert not marker.exists()
+
+            await _ok(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "drawing.xml"},
+                    "target": LEXICAL_TARGET,
+                    "extension_validation": "report",
+                },
+            )
+            validation_frame = validation_runtime.calls[-1]
+            forged_validation = validation_frame.model_copy(
+                update={
+                    "catalog_grant": None,
+                    "host_extension_policy": ExtensionPolicyConfig(extension_validation="off"),
+                }
+            )
+            raw = execute_validation_request(forged_validation)
+            item_fault = raw["items"][0]["fault"]
+            assert item_fault["code"] == "invalid_argument"
+            assert "prohibits extension validation" in item_fault["message"]
+
+    anyio.run(scenario)
+
+
+def test_mcp_xml_format_parse_failures_and_limits(tmp_path, installed_catalog):
+    from pyxsd.mcp.config import Limits
+
+    _package, marker = installed_catalog
+    RULE_CALLS.clear()
+    grants = {"demo:lexical@1": f"{PACKAGE}.bindings:lexical"}
+
+    async def scenario():
+        async with connected(
+            tmp_path / "xml-malformed",
+            execution_backend="trusted-local",
+            extension_grants=grants,
+        ) as (client, services):
+            _install_operations(services)
+            _install_validation(services)
+            workspace = await create_workspace(client)
+            await _upload(
+                client,
+                workspace,
+                {"not-xml.xml": "rect: 3\n", "truncated.xml": "<drawing>\n"},
+            )
+            for path in ("not-xml.xml", "truncated.xml"):
+                described = await _fault(
+                    client,
+                    "pyxsd_describe_operations",
+                    {
+                        "workspace_id": workspace,
+                        "target": LEXICAL_TARGET,
+                        "document": {"path": path},
+                        "select": "/drawing",
+                        "operations": "off",
+                        "extension_validation": "off",
+                    },
+                )
+                assert described["code"] == "invalid_xml", described
+                assert "base_valid" not in described and "report" not in described
+            assert RULE_CALLS == [] and not marker.exists()
+
+            called = await _fault(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "not-xml.xml"},
+                    "select": "/drawing",
+                    "operation_id": LEXICAL_VIEW,
+                },
+            )
+            assert called["code"] == "invalid_xml"
+            validated = await _fault(
+                client,
+                "pyxsd_validate_document",
+                {
+                    "workspace_id": workspace,
+                    "document": {"path": "not-xml.xml"},
+                    "target": LEXICAL_TARGET,
+                    "extension_validation": "report",
+                },
+            )
+            assert validated["code"] == "invalid_xml"
+            assert RULE_CALLS == []
+
+        limit_cases = (
+            ("bytes", {"xml_file_bytes": len(_drawing().encode()) - 1}, _drawing()),
+            (
+                "depth",
+                {"xml_depth": 2},
+                '<drawing><group><rect width="2"/></group></drawing>',
+            ),
+            ("elements", {"xml_elements": 2}, _drawing()),
+        )
+        for name, fields, content in limit_cases:
+            async with connected(
+                tmp_path / f"xml-limit-{name}",
+                execution_backend="trusted-local",
+            ) as (client, services):
+                _install_operations(services)
+                workspace = await create_workspace(client)
+                await _upload(client, workspace, {"drawing.xml": content})
+                services.operations.limits = Limits(enforced=True, **fields)
+                fault = await _fault(
+                    client,
+                    "pyxsd_describe_operations",
+                    {
+                        "workspace_id": workspace,
+                        "target": LEXICAL_TARGET,
+                        "document": {"path": "drawing.xml"},
+                        "select": "/drawing",
+                        "operations": "off",
+                        "extension_validation": "off",
+                    },
+                )
+                assert fault["code"] == "limit_exceeded", (name, fault)
+                assert "base_valid" not in fault and "report" not in fault
+
+    anyio.run(scenario)
+
+
+def test_mcp_xml_format_uses_capture_bytes_only(tmp_path, installed_catalog, monkeypatch):
+    from pyxsd.xdm.document import CaptureSource
+
+    _package, marker = installed_catalog
+    seen_sources = []
+    original_from_input = CaptureSource.from_input
+
+    def memory_only(cls, source, **kwargs):
+        assert isinstance(source, bytes), f"unexpected path/stream reopening: {source!r}"
+        seen_sources.append(source)
+        return original_from_input(source, **kwargs)
+
+    monkeypatch.setattr(CaptureSource, "from_input", classmethod(memory_only))
+    grants = {"demo:lexical@1": f"{PACKAGE}.bindings:lexical"}
+
+    async def scenario():
+        async with connected(
+            tmp_path / "xml-capture-only",
+            execution_backend="trusted-local",
+            extension_grants=grants,
+        ) as (client, services):
+            _install_operations(services)
+            workspace = await create_workspace(client)
+            await _upload(
+                client,
+                workspace,
+                {
+                    "drawing.xml": _drawing(),
+                    "wrong-ns.xml": '<drawing xmlns="urn:other"><rect width="2"/></drawing>',
+                },
+            )
+            called = await _ok(
+                client,
+                "pyxsd_call_operation",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "select": "/drawing/rect[1]",
+                    "operation_id": LEXICAL_OP,
+                    "arguments": {"factor": "3.00"},
+                },
+            )
+            assert called["data"]["items"][0]["value"] == "6.00"
+            assert seen_sources and all(isinstance(item, bytes) for item in seen_sources)
+            assert marker.exists()
+
+            pointer_fault = await _fault(
+                client,
+                "pyxsd_describe_operations",
+                {
+                    "workspace_id": workspace,
+                    "target": LEXICAL_TARGET,
+                    "document": {"path": "drawing.xml"},
+                    "pointers": ["/drawing"],
+                },
+            )
+            assert pointer_fault["code"] == "invalid_argument"
+            assert "use select" in pointer_fault["message"]
+
+            for path, select in (
+                ("wrong-ns.xml", "/drawing/rect"),
+                ("drawing.xml", "/missing"),
+            ):
+                fault = await _fault(
+                    client,
+                    "pyxsd_call_operation",
+                    {
+                        "workspace_id": workspace,
+                        "target": LEXICAL_TARGET,
+                        "document": {"path": path},
+                        "select": select,
+                        "operation_id": LEXICAL_OP,
+                        "arguments": {"factor": "1"},
+                    },
+                )
+                assert fault["code"] == "invalid_argument"
+                assert "matched 0" in fault["message"]
+
+    anyio.run(scenario)
+
+
+def test_mcp_xml_format_unknown_internal_binding(monkeypatch):
+    from types import SimpleNamespace
+
+    from pyxsd import ExtensionPolicy, operations_cli
+    from pyxsd.catalog.errors import CatalogDefinitionError
+    from pyxsd.mcp.services import operations as operation_services
+
+    monkeypatch.setattr(operations_cli, "_binding_for", lambda *args, **kwargs: "unknown")
+    monkeypatch.setattr(operation_services, "_load_extensions", lambda *args, **kwargs: None)
+    capture_policy = SimpleNamespace(
+        read=lambda *args, **kwargs: SimpleNamespace(content=b"<drawing/>")
+    )
+    with pytest.raises(CatalogDefinitionError, match="unsupported reader"):
+        operation_services._load_capture_document(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            SimpleNamespace(id=LEXICAL_TARGET),
+            ExtensionPolicy(),
+            capture_policy,
+            "drawing.xml",
+        )
 
 
 def _direct_capture(root, files):
