@@ -17,8 +17,9 @@ The 1.0 slice includes 12 conformance cases and one host-policy control:
 `harold-55` cannot reach its expected result because a transitive resource
 has an external `DOCTYPE`, which the XInclude parser floor rejects.
 
-The 1.1 slice includes four specification cases and six annotation cases
-(`ndw-01`–`06`). The annotation suite's expected documents omit generated
+The 1.1 slice includes four specification cases, the explicit-endian
+`imaq-pex6-04` case, and six annotation cases (`ndw-01`–`06`).
+The annotation suite's expected documents omit generated
 `xml:base`; the test compares the other Infoset properties and asserts the
 imported chapter's effective base separately. `ndw-08` and `ndw-09` name
 the short `chap1.xml`, while their expected text comes from `data.txt`

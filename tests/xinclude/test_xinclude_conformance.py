@@ -29,6 +29,7 @@ CASES = {
         ),
     ),
     "1.1": (
+        "imaq-pex6-04",
         *(f"ndw-0{number}" for number in (1, 2, 3, 4, 5, 6, 8, 9)),
         "spec11-bad-parse",
         "spec11-multi-id",

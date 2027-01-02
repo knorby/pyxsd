@@ -58,6 +58,20 @@ def test_literal_text_decoding_is_strict():
     assert result.document.root_element.children[0].name == "safe"
 
 
+@pytest.mark.parametrize("encoding", ["UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"])
+def test_explicit_endian_text_preserves_leading_zero_width_no_break_space(encoding):
+    text = "\ufeff<t>chapter</t>"
+    result = _include(f'href="entry" parse="text" encoding="{encoding}"', text.encode(encoding))
+    assert result.document.root_element.string_value == text
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "unrecognized-encoding"])
+def test_non_mime_xml_bom_still_selects_generic_utf16(encoding):
+    text = "<t>chapter</t>"
+    result = _include(f'href="entry" parse="text" encoding="{encoding}"', text.encode("utf-16"))
+    assert result.document.root_element.string_value == text
+
+
 @pytest.mark.parametrize(
     ("attributes", "code"),
     [

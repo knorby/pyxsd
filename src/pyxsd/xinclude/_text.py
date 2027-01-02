@@ -104,6 +104,14 @@ def _encoding(resource: _Resource, version: Version, supplied: str | None) -> st
         if bom:
             prefix = data[:64].decode(bom, errors="ignore")
             if prefix.lstrip(" \t\r\n").startswith("<"):
+                if supplied is not None and bom in {"utf-16", "utf-32"}:
+                    try:
+                        explicit = codecs.lookup(supplied).name
+                    except LookupError:
+                        return bom
+                    if explicit in {f"{bom}-le", f"{bom}-be"}:
+                        # An explicit endian encoding treats U+FEFF as text.
+                        return explicit
                 return bom
         else:
             xml_encoding = _xml_encoding(data, None)
