@@ -66,7 +66,7 @@ XML_NS = "http://www.w3.org/XML/1998/namespace"
 XMLNS_NS = "http://www.w3.org/2000/xmlns/"
 
 _RESULT_SOURCE = "<result>"
-_RESULT_INDEX = SourceIndex(_RESULT_SOURCE, b"<result/>")
+_RESULT_INDEX = SourceIndex._unindexed(_RESULT_SOURCE)
 _DEFAULT_ANNOTATION = XdmAnnotation(None, None)
 _CONSTRUCTED_ANNOTATIONS = {
     NodeKind.ELEMENT: XdmAnnotation("{http://www.w3.org/2001/XMLSchema}untyped", False),
