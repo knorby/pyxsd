@@ -150,6 +150,22 @@
   in its own `CONTRIBUTING.md` and keeps a generated route matrix current with
   a `--check` that reads installed public declarations only.
 
+## pyxsd and pyxsd-catalog version separately
+
+- `pyxsd` and `pyxsd-catalog` are versioned and released separately. A
+  change to one cannot simply be made in the other: coordinated changes need
+  explicit version constraints, candidate-wheel verification, and merge and
+  release ordering.
+- Treat a sibling `pyxsd-catalog` checkout as read-only during core work
+  unless the user explicitly authorizes specific catalog work in the current
+  request. A plan, spec, or handoff listing a `pyxsd-catalog` task is not
+  authorization to modify that repository.
+- Without that explicit authorization, do not edit or create files, switch
+  branches, commit, push, or open, modify, or close PRs in `pyxsd-catalog` as
+  part of core work. Describe the needed catalog change and its compatibility
+  dependency, and leave the catalog repository and any concurrent work in it
+  untouched.
+
 ## Test in development stages
 
 - While editing, run the narrowest relevant file or node, for example
