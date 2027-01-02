@@ -465,6 +465,93 @@ def test_parsed_xdm_strip_retains_reparse_limits() -> None:
     assert fresh.root_element.source_span() is not None
 
 
+def test_constructed_xdm_lax_copy_uses_actual_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed = _constructed_demo_document()
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("lax structural input must not reparse lexical bytes")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    fresh = parse_typed_document(
+        constructed,
+        validation="lax",
+        document_uri="https://target.example/lax.xml",
+        base_uri="https://target.example/lax/",
+        source_name="lax-source",
+    )
+
+    assert fresh is not constructed
+    assert fresh.document_uri == "https://target.example/lax.xml"
+    assert fresh.root_element.base_uri == "https://target.example/lax/"
+    assert fresh.source_name == "lax-source"
+    assert fresh.root_element.name == "demo"
+    assert fresh.root_element.string_value == "001.20ABAN"
+    assert [
+        node.string_value for node in fresh.root_element.children if node.kind is NodeKind.ELEMENT
+    ] == [
+        "001.20",
+        "A",
+        "B",
+        "A",
+        "N",
+    ]
+    assert fresh.source_index.content == b""
+    assert fresh.root_element.source_span() is None
+    assert constructed.root_element.string_value == "001.20ABAN"
+
+
+def test_constructed_xdm_strict_validates_actual_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyxsd.xdm.document import DocumentValidationError
+
+    constructed = _constructed_demo_document()
+    xsd = f"""<xs:schema xmlns:xs="{XSD_NS}">
+  <xs:element name="demo">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="amount" type="xs:decimal"/>
+        <xs:element name="item" type="xs:string" maxOccurs="unbounded"/>
+        <xs:element name="note" type="xs:string"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>"""
+    pool = SchemaPool.from_schema(Schema.compile(io.BytesIO(xsd.encode())))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("strict structural input must not reparse lexical bytes")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    fresh = parse_typed_document(constructed, schema_pool=pool, validation="strict")
+
+    assert fresh is not constructed
+    assert fresh.root_element.name == "demo"
+    assert fresh.root_element.string_value == "001.20ABAN"
+    amount = fresh.root_element.children[0]
+    assert amount.type_name == f"{{{XSD_NS}}}decimal"
+    assert amount.string_value == "001.20"
+
+    with pytest.raises(DocumentValidationError) as caught:
+        parse_typed_document(constructed, validation="strict")
+    assert caught.value.reason == "unknown"
+    assert "demo" in str(caught.value)
+    assert "'result'" not in str(caught.value)
+
+
+def test_constructed_xdm_named_type_copy_uses_actual_tree() -> None:
+    constructed = _constructed_demo_document()
+    for local in ("untyped", "anyType"):
+        fresh = parse_typed_document(constructed, type_name=f"{{{XSD_NS}}}{local}")
+        assert fresh is not constructed
+        assert fresh.root_element.name == "demo"
+        assert fresh.root_element.string_value == "001.20ABAN"
+        assert fresh.root_element.type_name == f"{{{XSD_NS}}}untyped"
+        assert fresh.root_element.annotation.governing_declaration is None
+
+
 # ---------------------------------------------------------------------------
 # Typed source input
 

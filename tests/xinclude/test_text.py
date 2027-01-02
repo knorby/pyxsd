@@ -3,6 +3,7 @@ from io import BytesIO
 
 import pytest
 
+from pyxsd.xdm.document import parse_typed_document
 from pyxsd.xdm.nodes import XdmDocument
 from pyxsd.xinclude import AuthorizedResource, ResourceStream, Source, XIncludeError, compose
 
@@ -21,6 +22,22 @@ def test_editions_dispatch_xml_by_type_and_suffix(mode):
     assert (
         _include(f'href="entry" parse="{mode}"').document.root_element.children[0].name == "chapter"
     )
+
+
+def test_xinclude_result_supports_typed_input_copy(monkeypatch):
+    composed = _include('href="entry" parse="xml"', b"<chapter>001.20</chapter>")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("XInclude structural input must not reparse empty bytes")
+
+    monkeypatch.setattr(XdmDocument, "parse", refuse)
+    for validation in ("strip", "lax"):
+        fresh = parse_typed_document(composed.document, validation=validation)
+        assert fresh is not composed.document
+        assert fresh.root_element.local_name == "book"
+        assert fresh.root_element.children[0].local_name == "chapter"
+        assert fresh.root_element.children[0].string_value == "001.20"
+        assert fresh.source_index.content == b""
 
 
 def test_editions_switch_meaning_not_namespace():

@@ -617,11 +617,11 @@ def _capture_source(
     charge_input: Callable[[int], None] | None = None,
     _xml_policy: XmlParserPolicy | None = None,
     _xml_limits: XmlLimits | None = None,
-) -> CaptureSource | _ElementCaptureDocument:
+) -> CaptureSource | XdmDocument:
     del _xml_policy  # The policy applies when _grounded_copy parses the capture.
-    if isinstance(source, _ElementCaptureDocument):
-        return source
     if isinstance(source, XdmDocument):
+        if source.source_index.content == b"":
+            return source
         return CaptureSource.from_content(
             source.source_index.content,
             source_name=source.source_name,
@@ -631,7 +631,7 @@ def _capture_source(
 
 
 def _grounded_copy(
-    captured: CaptureSource | _ElementCaptureDocument,
+    captured: CaptureSource | XdmDocument,
     *,
     schema_pool: SchemaPool | None,
     document_uri: str | None,
@@ -640,7 +640,7 @@ def _grounded_copy(
     _xml_policy: XmlParserPolicy | None = None,
     _xml_limits: XmlLimits | None = None,
 ) -> XdmDocument:
-    if isinstance(captured, _ElementCaptureDocument):
+    if isinstance(captured, XdmDocument):
         return _copy_structural_document(
             captured,
             schema_pool=schema_pool,
