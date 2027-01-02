@@ -374,14 +374,14 @@ def _load_capture_document(
                 max_elements=limits.xml_elements,
             )
             if builder is None:
-                document = parse_xml(
+                xml_document = parse_xml(
                     data,
                     xml_policy=XmlParserPolicy.strict(),
                     xml_limits=xml_limits,
                     extension_policy="off",
                 )
             else:
-                document = parse_xml(
+                xml_document = parse_xml(
                     data,
                     xml_policy=XmlParserPolicy.strict(),
                     xml_limits=xml_limits,
@@ -393,7 +393,7 @@ def _load_capture_document(
             _raise_operational(exc, "invalid_xml", message_bytes)
         except ResourcePolicyError as exc:
             _raise_operational(exc, "limit_exceeded", message_bytes)
-        return document, binding
+        return xml_document, binding
 
     data = capture_policy.read(path, base=None, purpose="instance").content
     builder = _load_extensions(catalog, record, policy, binding)
