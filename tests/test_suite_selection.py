@@ -91,6 +91,7 @@ def test_xslt_engine_boundary(path: str) -> None:
         ("tests/schemaless/test_mapping.py", "schemaless"),
         ("tests/conformance/test_fetch.py", "conformance"),
         ("tests/test_conformance_runner.py", "conformance"),
+        ("tests/xinclude/test_xinclude_conformance.py", "conformance"),
         ("tests/test_arrow_integration.py", "integrations"),
         ("tests/test_projection_plan.py", "integrations"),
         ("tests/test_example_applications.py", "examples"),

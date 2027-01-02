@@ -170,7 +170,9 @@ def suite_for(path: str) -> str:
         return "xpath"
     if path.startswith("tests/relaxng/") or name.startswith("test_relaxng"):
         return "relaxng"
-    if path.startswith("tests/conformance/") or name.startswith("test_conformance"):
+    if path.startswith("tests/conformance/") or name.startswith(
+        ("test_conformance", "test_xinclude_conformance")
+    ):
         return "conformance"
     if path.startswith("tests/schemaless/"):
         return "schemaless"
