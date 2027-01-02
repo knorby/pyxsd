@@ -339,6 +339,7 @@ def _load_capture_document(
     *,
     relaxng_limits: Any = None,
 ) -> tuple[Any, str]:
+    from pyxsd.catalog.errors import CatalogDefinitionError
     from pyxsd.catalog.records import SchemaRecord
     from pyxsd.extension_policy import ExtensionPolicy
     from pyxsd.operations_cli import (
@@ -350,12 +351,50 @@ def _load_capture_document(
     from pyxsd.pipeline.documents import PipelineDocument
     from pyxsd.pipeline.native import RelaxNgValidator, XsdValidator
     from pyxsd.pipeline.values import DocumentProvenance, FormatRef, SourceRef
-    from pyxsd.schemaless import from_json, from_toml, from_yaml
+    from pyxsd.resource_policy import ResourcePolicyError
+    from pyxsd.schemaless import from_json, from_toml, from_yaml, parse_xml
+    from pyxsd.schemaless.errors import SchemalessParseError
     from pyxsd.xdm.nodes import XdmDocument
+    from pyxsd.xml_policy import XmlLimits, XmlParserPolicy
+
+    from ..worker_main import _raise_operational
 
     binding = _binding_for(
         record, catalog=catalog, policy=policy if policy is not None else ExtensionPolicy()
     )
+    if binding == "xml":
+        limits = capture_policy.limits
+        message_bytes = limits.message_bytes
+        try:
+            data = capture_policy.read(path, base=None, purpose="instance").content
+            builder = _load_extensions(catalog, record, policy, binding)
+            xml_limits = XmlLimits(
+                max_bytes=limits.xml_file_bytes,
+                max_depth=limits.xml_depth,
+                max_elements=limits.xml_elements,
+            )
+            if builder is None:
+                document = parse_xml(
+                    data,
+                    xml_policy=XmlParserPolicy.strict(),
+                    xml_limits=xml_limits,
+                    extension_policy="off",
+                )
+            else:
+                document = parse_xml(
+                    data,
+                    xml_policy=XmlParserPolicy.strict(),
+                    xml_limits=xml_limits,
+                    extensions=builder,
+                )
+        except InputPolicyError as exc:
+            _raise_operational(exc, "invalid_xml", message_bytes)
+        except SchemalessParseError as exc:
+            _raise_operational(exc, "invalid_xml", message_bytes)
+        except ResourcePolicyError as exc:
+            _raise_operational(exc, "limit_exceeded", message_bytes)
+        return document, binding
+
     data = capture_policy.read(path, base=None, purpose="instance").content
     builder = _load_extensions(catalog, record, policy, binding)
     document: Any
@@ -419,9 +458,11 @@ def _load_capture_document(
         if builder is None:
             return from_toml(data, extension_policy="off"), binding
         return from_toml(data, extensions=builder), binding
-    if builder is None:
-        return from_yaml(data, extension_policy="off"), binding
-    return from_yaml(data, extensions=builder), binding
+    if binding == "yaml":
+        if builder is None:
+            return from_yaml(data, extension_policy="off"), binding
+        return from_yaml(data, extensions=builder), binding
+    raise CatalogDefinitionError(f"format {record.id} unsupported reader {binding!r}")
 
 
 def collection_decisions(
