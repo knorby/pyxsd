@@ -88,6 +88,14 @@ def test_xpath_stringifies_non_finite_numbers():
     )
 
 
+@pytest.mark.parametrize("decimal", ["0.000001", "-0.000001"])
+def test_xpath_stringifies_small_numbers_in_decimal_notation(decimal):
+    document = XdmDocument.parse(b"<r/>")
+    assert select(document, f"xpath(/r[normalize-space({decimal}) = '{decimal}'])").nodes == (
+        document.root_element,
+    )
+
+
 def test_work_is_charged_inside_predicates():
     document = XdmDocument.parse(b"<r>" + b"<a>payload</a>" * 100 + b"</r>")
     with pytest.raises(XPointerLimitError, match="max_work"):

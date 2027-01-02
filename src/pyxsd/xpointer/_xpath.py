@@ -11,6 +11,7 @@ from elementpath import XPath1Parser
 from elementpath.exceptions import ElementPathError
 from elementpath.tdop import Parser
 
+from pyxsd.xdm.legacy import number_to_string
 from pyxsd.xdm.nodes import NodeKind, XdmDocument, XdmNode
 from pyxsd.xpointer._ids import _IdIndex
 
@@ -145,11 +146,7 @@ class _Evaluator:
         elif isinstance(value, bool):
             result = "true" if value else "false"
         elif isinstance(value, float):
-            if math.isnan(value):
-                return "NaN"
-            if math.isinf(value):
-                return "-Infinity" if value < 0 else "Infinity"
-            result = str(int(value)) if value.is_integer() else str(value)
+            result = number_to_string(value)
         else:
             result = value
         self.charge(len(result))
